@@ -29,7 +29,7 @@ fn collect_files(
     max_files: usize,
     depth: usize,
 ) {
-    if depth > 4 || out.len() >= max_files {
+    if depth > 5 || out.len() >= max_files {
         return;
     }
     let Ok(entries) = fs::read_dir(dir) else {
@@ -51,8 +51,31 @@ fn collect_files(
     }
 }
 
-/// Scan local macOS Adobe Lightroom / CameraRaw / Photoshop directories on the user's machine.
-/// Keeps zero proprietary assets in git while letting photographers import their installed presets in 1 click!
+fn candidate_home_dirs() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home);
+        if p.exists() && seen.insert(p.clone()) {
+            homes.push(p);
+        }
+    }
+    for var in ["USER", "LOGNAME"] {
+        if let Ok(user) = std::env::var(var) {
+            if !user.trim().is_empty() {
+                let p = PathBuf::from("/Users").join(user.trim());
+                if p.exists() && seen.insert(p.clone()) {
+                    homes.push(p);
+                }
+            }
+        }
+    }
+    homes
+}
+
+/// Scan local macOS Adobe Lightroom / CameraRaw / Photoshop / ON1 directories on the user's machine.
+/// Keeps zero proprietary assets in git while letting photographers auto-load their installed presets & LUTs!
 pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
     let mut preset_roots: Vec<PathBuf> = vec![PathBuf::from(
         "/Library/Application Support/Adobe/CameraRaw/Settings",
@@ -61,31 +84,35 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
         PathBuf::from("/Applications/Adobe Photoshop 2026/Presets/3DLUTs"),
         PathBuf::from("/Applications/Adobe Photoshop 2025/Presets/3DLUTs"),
         PathBuf::from("/Applications/Adobe Photoshop (Beta)/Presets/3DLUTs"),
+        PathBuf::from("/Library/Application Support/ON1/Extras 2026/LUTs"),
+        PathBuf::from("/Library/Application Support/ON1/Extras 2025/LUTs"),
+        PathBuf::from("/Library/Application Support/ON1/LUTs"),
     ];
 
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    for h in candidate_home_dirs() {
         preset_roots.push(h.join("Library/Application Support/Adobe/CameraRaw/Settings"));
         preset_roots.push(h.join("Library/Application Support/Adobe/Lightroom/Develop Presets"));
-        lut_roots.push(h.join("Library/Application Support/T-Photo/luts"));
         preset_roots.push(h.join("Library/Application Support/T-Photo/presets"));
+        lut_roots.push(h.join("Library/Application Support/T-Photo/luts"));
     }
 
     let mut scanned_roots = Vec::new();
     let mut preset_files = Vec::new();
+    let mut seen_preset_roots: HashSet<PathBuf> = HashSet::new();
     for root in &preset_roots {
-        if root.exists() {
+        if root.exists() && seen_preset_roots.insert(root.clone()) {
             scanned_roots.push(root.display().to_string());
             collect_files(
                 root,
                 &["xmp", "lrtemplate"],
                 &mut preset_files,
-                max_presets.saturating_mul(2).max(1200),
+                max_presets.saturating_mul(2).max(1600),
                 0,
             );
         }
     }
     preset_files.sort();
+    preset_files.dedup();
 
     let neutral = DevelopParams::default();
     let mut seen_ids: HashSet<String> = HashSet::new();
@@ -127,13 +154,15 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
     }
 
     let mut lut_files = Vec::new();
+    let mut seen_lut_roots: HashSet<PathBuf> = HashSet::new();
     for root in &lut_roots {
-        if root.exists() {
+        if root.exists() && seen_lut_roots.insert(root.clone()) {
             scanned_roots.push(root.display().to_string());
-            collect_files(root, &["cube", "3dl"], &mut lut_files, 160, 0);
+            collect_files(root, &["cube", "3dl", "look"], &mut lut_files, 400, 0);
         }
     }
     lut_files.sort();
+    lut_files.dedup();
 
     let mut luts = Vec::new();
     for file in lut_files {
@@ -143,11 +172,32 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
             .unwrap_or("Local LUT")
             .to_string();
         let path_str = file.display().to_string();
+        let source = if path_str.contains("/ON1/") {
+            "local-on1"
+        } else if path_str.contains("Photoshop") {
+            "local-photoshop"
+        } else {
+            "local-user"
+        };
+        let display_name = if source == "local-on1" {
+            if let Some(parent) = file
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|p| *p != "LUTs")
+            {
+                format!("ON1 · {parent} · {name}")
+            } else {
+                format!("ON1 · {name}")
+            }
+        } else {
+            name
+        };
         luts.push(LocalLutFile {
             id: path_str.clone(),
-            name,
+            name: display_name,
             path: path_str,
-            source: "local-photoshop".to_string(),
+            source: source.to_string(),
         });
     }
 

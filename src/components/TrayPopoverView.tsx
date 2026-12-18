@@ -15,15 +15,18 @@ export const TrayPopoverView: React.FC = () => {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [glass, setGlass] = useState<number>(0.56);
   const [photoCount, setPhotoCount] = useState<number>(0);
-  const [presetCount, setPresetCount] = useState<number>(96);
-  const [pluginCount, setPluginCount] = useState<number>(18);
+  const [presetCount, setPresetCount] = useState<number>(152);
+  const [pluginCount, setPluginCount] = useState<number>(24);
 
   const applyVisualVars = useCallback((t: "dark" | "light", g: number) => {
     document.documentElement.setAttribute("data-theme", t);
-    const alpha = g <= 0.04 ? 1 : Number((1 - g * 0.78).toFixed(2));
-    document.documentElement.style.setProperty("--window-alpha", String(alpha * 0.55));
-    document.documentElement.style.setProperty("--panel-alpha", String(Math.max(0.32, alpha * 0.82)));
-    document.documentElement.style.setProperty("--card-alpha", String(Math.max(0.36, alpha * 0.88)));
+    const solid = g <= 0.04;
+    const wAlpha = solid ? 1.0 : Number(Math.max(0.54, 0.94 - g * 0.42).toFixed(2));
+    const pAlpha = solid ? 1.0 : Number(Math.max(0.66, 0.96 - g * 0.30).toFixed(2));
+    const cAlpha = solid ? 1.0 : Number(Math.max(0.68, 0.96 - g * 0.28).toFixed(2));
+    document.documentElement.style.setProperty("--window-alpha", String(wAlpha));
+    document.documentElement.style.setProperty("--panel-alpha", String(pAlpha));
+    document.documentElement.style.setProperty("--card-alpha", String(cAlpha));
   }, []);
 
   const refreshCounts = useCallback(() => {

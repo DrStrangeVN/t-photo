@@ -122,6 +122,18 @@ export interface LocalMask {
   sharpness: number;
 }
 
+export interface HealSpot {
+  id: string;
+  x: number;
+  y: number;
+  source_x: number;
+  source_y: number;
+  radius: number;
+  feather: number;
+  opacity: number;
+  heal_mode: boolean;
+}
+
 export interface DevelopParams {
   temperature: number;
   tint: number;
@@ -148,6 +160,7 @@ export interface DevelopParams {
   lut_id: string | null;
   lut_intensity: number;
   masks: LocalMask[];
+  heal_spots: HealSpot[];
 }
 
 export interface ExifMetadata {
@@ -265,6 +278,22 @@ export interface LlmConfig {
   api_key: string;
   model: string;
   enabled: boolean;
+}
+
+export interface LlmDiscoveryResult {
+  reachable: boolean;
+  models_url: string;
+  models: string[];
+  selected_model: string | null;
+  error: string | null;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  resolved_model: string;
+  latency_ms: number;
+  explanation: string;
+  error: string | null;
 }
 
 export interface PhotoSnapshot {
@@ -401,6 +430,7 @@ export function defaultDevelopParams(): DevelopParams {
     lut_id: null,
     lut_intensity: 100,
     masks: [],
+    heal_spots: [],
   };
 }
 
@@ -491,5 +521,6 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
     },
     lut_intensity: clamp(src.lut_intensity * f, 0, 100),
     masks: src.masks.map((m) => ({ ...m, opacity: clamp(m.opacity * f, 0, 100) })),
+    heal_spots: src.heal_spots ? [...src.heal_spots] : [],
   };
 }

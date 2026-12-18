@@ -28,9 +28,9 @@ fn make_preset(
     }
 }
 
-/// Returns all 96 handcrafted pro studio presets across 12 curated collections.
+/// Returns all 152 handcrafted pro studio presets across 19 curated collections.
 pub fn builtin_presets() -> Vec<PhotoPreset> {
-    let mut list = Vec::with_capacity(96);
+    let mut list = Vec::with_capacity(152);
 
     // =========================================================================
     // 01. INSTANT CRISP & MASTER ENHANCE — "Ấn Là Đẹp Nét" (8)
@@ -2039,6 +2039,1151 @@ pub fn builtin_presets() -> Vec<PhotoPreset> {
             p.calibration.green_hue = -80.0;
             p.calibration.red_hue = -24.0;
             p.effects.grain_amount = 18.0;
+        },
+    ));
+
+    // =========================================================================
+    // 13. ANALOG MEDIUM FORMAT — HASSELBLAD & PENTAX (8)
+    // =========================================================================
+    let cat = "13. Medium Format (Hasselblad & Pentax)";
+    list.push(make_preset(
+        "mf-hasselblad-x2d",
+        "Hasselblad X2D Natural Color",
+        cat,
+        "Khoa học màu HNCS nổi tiếng của Hasselblad: da trung thực, chuyển sắc mượt 16-bit và vùng sáng dịu.",
+        &["medium-format", "hasselblad", "natural", "studio"],
+        |p| {
+            p.exposure = 0.08;
+            p.contrast = 12.0;
+            p.highlights = -26.0;
+            p.shadows = 22.0;
+            p.whites = 8.0;
+            p.blacks = -6.0;
+            p.texture = 14.0;
+            p.vibrance = 14.0;
+            p.hsl.hue.orange = 4.0;
+            p.hsl.luminance.orange = 8.0;
+            p.hsl.saturation.green = -14.0;
+            p.calibration.red_hue = 6.0;
+            p.calibration.blue_hue = -8.0;
+            p.detail.sharpen_amount = 38.0;
+            p.detail.sharpen_detail = 35.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-pentax67-portra160",
+        "Pentax 67 · Portra 160",
+        cat,
+        "Chất phim khổ trung 120 sáng mịn, tông da đào ấm nhẹ, bóng tối mở nhẹ nhàng và hạt cực mịn.",
+        &["medium-format", "pentax67", "portra", "portrait"],
+        |p| {
+            p.exposure = 0.24;
+            p.temperature = 9.0;
+            p.tint = 4.0;
+            p.contrast = -4.0;
+            p.highlights = -28.0;
+            p.shadows = 30.0;
+            p.blacks = 6.0;
+            p.vibrance = 12.0;
+            p.hsl.hue.green = 12.0;
+            p.hsl.saturation.green = -22.0;
+            p.hsl.luminance.orange = 14.0;
+            p.color_grading.shadows = ColorWheel::new(172.0, 8.0, 4.0);
+            p.color_grading.highlights = ColorWheel::new(42.0, 12.0, 2.0);
+            p.effects.grain_amount = 10.0;
+            p.effects.grain_roughness = 30.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-mamiya-rz67",
+        "Mamiya RZ67 Studio Warm",
+        cat,
+        "Chân dung studio khổ trung cổ điển với dải trung tông kem mịn và độ sâu trường ảnh sang trọng.",
+        &["medium-format", "mamiya", "studio", "warm"],
+        |p| {
+            p.temperature = 11.0;
+            p.contrast = 16.0;
+            p.highlights = -20.0;
+            p.shadows = 18.0;
+            p.blacks = -8.0;
+            p.clarity = 8.0;
+            p.vibrance = 10.0;
+            p.color_grading.midtones = ColorWheel::new(34.0, 10.0, 2.0);
+            p.color_grading.shadows = ColorWheel::new(210.0, 10.0, -2.0);
+            p.detail.skin_smooth = 22.0;
+            p.detail.sharpen_amount = 36.0;
+            p.effects.grain_amount = 14.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-contax-g2-flash",
+        "Contax G2 Direct Flash",
+        cat,
+        "Chất ảnh flash trực diện tạp chí indie: tương phản sắc, da sáng nổi bật và viền tối tròn cổ điển.",
+        &["medium-format", "contax", "flash", "editorial"],
+        |p| {
+            p.exposure = 0.16;
+            p.contrast = 26.0;
+            p.highlights = -12.0;
+            p.shadows = -10.0;
+            p.whites = 18.0;
+            p.blacks = -16.0;
+            p.clarity = 16.0;
+            p.saturation = -8.0;
+            p.effects.halation = 24.0;
+            p.effects.vignette_amount = -28.0;
+            p.effects.vignette_roundness = 45.0;
+            p.effects.grain_amount = 22.0;
+            p.effects.grain_roughness = 62.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-rolleiflex-classic",
+        "Rolleiflex 1962 Velvet",
+        cat,
+        "Sắc phim thập niên 60 dịu mắt: đen nâng nhẹ, xanh rêu trầm và ánh vàng hổ phách cổ kính.",
+        &["medium-format", "rolleiflex", "vintage", "film"],
+        |p| {
+            p.temperature = 14.0;
+            p.tint = -4.0;
+            p.contrast = 6.0;
+            p.highlights = -24.0;
+            p.shadows = 20.0;
+            p.saturation = -18.0;
+            p.effects.fade = 18.0;
+            p.effects.grain_amount = 24.0;
+            p.effects.grain_size = 36.0;
+            p.effects.grain_roughness = 68.0;
+            p.color_grading.shadows = ColorWheel::new(150.0, 14.0, 4.0);
+            p.color_grading.highlights = ColorWheel::new(46.0, 20.0, 0.0);
+        },
+    ));
+    list.push(make_preset(
+        "mf-ektar-100",
+        "Kodak Ektar 100 Micro-Grain",
+        cat,
+        "Phim âm bản màu rực sắc nét nhất thế giới: đỏ gạch sâu, trời xanh đậm và độ chi tiết siêu mịn.",
+        &["medium-format", "ektar", "vivid", "landscape"],
+        |p| {
+            p.temperature = 6.0;
+            p.contrast = 24.0;
+            p.highlights = -16.0;
+            p.shadows = 12.0;
+            p.blacks = -14.0;
+            p.clarity = 16.0;
+            p.vibrance = 28.0;
+            p.saturation = 8.0;
+            p.hsl.saturation.red = 22.0;
+            p.hsl.saturation.blue = 18.0;
+            p.hsl.luminance.blue = -14.0;
+            p.detail.sharpen_amount = 46.0;
+            p.effects.grain_amount = 8.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-fuji-pro400h",
+        "Fuji Pro 400H Overexposed",
+        cat,
+        "Huyền thoại phim cưới Pro 400H kéo sáng +1/3 stop: bóng tối ngả ngọc bích nhẹ, trời pastel trong trẻo.",
+        &["medium-format", "fuji", "wedding", "pastel"],
+        |p| {
+            p.exposure = 0.32;
+            p.temperature = -5.0;
+            p.tint = 6.0;
+            p.contrast = -8.0;
+            p.highlights = -32.0;
+            p.shadows = 34.0;
+            p.vibrance = 14.0;
+            p.hsl.hue.green = 18.0;
+            p.hsl.saturation.green = -26.0;
+            p.hsl.hue.blue = -12.0;
+            p.hsl.luminance.orange = 16.0;
+            p.color_grading.shadows = ColorWheel::new(168.0, 12.0, 6.0);
+            p.effects.grain_amount = 14.0;
+        },
+    ));
+    list.push(make_preset(
+        "mf-leica-q3-reporter",
+        "Leica Q3 Summilux Look",
+        cat,
+        "Độ chuyển tương phản đặc trưng ống kính Summilux: vùng tối giàu chi tiết, sắc đỏ trầm và micro-contrast sắc sảo.",
+        &["medium-format", "leica", "summilux", "street"],
+        |p| {
+            p.contrast = 22.0;
+            p.highlights = -22.0;
+            p.shadows = 16.0;
+            p.blacks = -16.0;
+            p.texture = 20.0;
+            p.clarity = 18.0;
+            p.saturation = -8.0;
+            p.vibrance = 16.0;
+            p.calibration.blue_hue = -18.0;
+            p.calibration.red_saturation = 12.0;
+            p.detail.sharpen_amount = 48.0;
+            p.detail.sharpen_detail = 42.0;
+            p.effects.vignette_amount = -18.0;
+        },
+    ));
+
+    // =========================================================================
+    // 14. FASHION & LUXURY EDITORIAL (8)
+    // =========================================================================
+    let cat = "14. Fashion & Luxury Editorial";
+    list.push(make_preset(
+        "fash-paris-runway",
+        "Paris Runway Crisp",
+        cat,
+        "Ánh sáng sàn diễn thời trang Paris sắc nét: trắng sạch, chất liệu vải nổi khối và tông da trung tính cao cấp.",
+        &["fashion", "runway", "crisp", "luxury"],
+        |p| {
+            p.exposure = 0.10;
+            p.contrast = 20.0;
+            p.highlights = -18.0;
+            p.shadows = 16.0;
+            p.whites = 16.0;
+            p.blacks = -14.0;
+            p.texture = 22.0;
+            p.clarity = 16.0;
+            p.vibrance = 10.0;
+            p.saturation = -6.0;
+            p.detail.sharpen_amount = 54.0;
+            p.detail.sharpen_masking = 32.0;
+            p.detail.skin_smooth = 24.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-milan-cashmere",
+        "Milan Warm Cashmere",
+        cat,
+        "Bảng màu be ấm, nâu espresso và kem sang trọng chuẩn chiến dịch thời trang Ý.",
+        &["fashion", "milan", "luxury", "beige"],
+        |p| {
+            p.temperature = 12.0;
+            p.contrast = 14.0;
+            p.highlights = -22.0;
+            p.shadows = 20.0;
+            p.saturation = -16.0;
+            p.hsl.hue.yellow = -16.0;
+            p.hsl.saturation.blue = -34.0;
+            p.hsl.saturation.green = -42.0;
+            p.color_grading.midtones = ColorWheel::new(36.0, 14.0, 0.0);
+            p.effects.fade = 8.0;
+            p.detail.skin_smooth = 28.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-harpers-ivory",
+        "Harper's Ivory Clean",
+        cat,
+        "Tông trắng ngà thanh lịch, bóng sáng mượt mà và độ sắc nét chuẩn bìa tạp chí thời trang.",
+        &["fashion", "ivory", "editorial", "clean"],
+        |p| {
+            p.exposure = 0.20;
+            p.temperature = 4.0;
+            p.contrast = 10.0;
+            p.highlights = -26.0;
+            p.shadows = 26.0;
+            p.whites = 14.0;
+            p.saturation = -12.0;
+            p.vibrance = 12.0;
+            p.hsl.luminance.orange = 14.0;
+            p.detail.skin_smooth = 34.0;
+            p.detail.sharpen_amount = 42.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-gq-espresso",
+        "GQ Deep Espresso",
+        cat,
+        "Phong cách chân dung nam lịch lãm: tương phản mạnh, khối gương mặt nổi bật và bóng tối nâu trầm.",
+        &["fashion", "gq", "men", "dramatic"],
+        |p| {
+            p.temperature = 6.0;
+            p.contrast = 28.0;
+            p.highlights = -20.0;
+            p.shadows = 12.0;
+            p.blacks = -20.0;
+            p.texture = 24.0;
+            p.clarity = 26.0;
+            p.saturation = -18.0;
+            p.color_grading.shadows = ColorWheel::new(28.0, 14.0, -6.0);
+            p.effects.vignette_amount = -24.0;
+            p.detail.sharpen_amount = 52.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-luxury-watch",
+        "Luxury Watch & Jewelry Metallic",
+        cat,
+        "Tối ưu ánh kim loại, pha lê và bề mặt đồng hồ cao cấp: micro-contrast cực sắc, đen sâu tuyệt đối.",
+        &["fashion", "luxury", "jewelry", "metallic"],
+        |p| {
+            p.temperature = -4.0;
+            p.contrast = 30.0;
+            p.highlights = -12.0;
+            p.whites = 22.0;
+            p.blacks = -24.0;
+            p.texture = 32.0;
+            p.clarity = 28.0;
+            p.dehaze = 14.0;
+            p.saturation = -10.0;
+            p.detail.sharpen_amount = 68.0;
+            p.detail.sharpen_detail = 55.0;
+            p.effects.chromatic_fix = 40.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-highkey-silk",
+        "Studio High-Key Silk",
+        cat,
+        "Ánh sáng high-key mềm như lụa, da phát sáng dịu nhẹ chuẩn lookbook mỹ phẩm cao cấp.",
+        &["fashion", "high-key", "beauty", "silk"],
+        |p| {
+            p.exposure = 0.36;
+            p.contrast = -6.0;
+            p.highlights = -24.0;
+            p.shadows = 38.0;
+            p.whites = 22.0;
+            p.vibrance = 10.0;
+            p.detail.skin_smooth = 44.0;
+            p.effects.orton_glow = 18.0;
+            p.detail.sharpen_amount = 34.0;
+            p.detail.sharpen_masking = 46.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-vogue-sculpt",
+        "Vogue Shadow Sculpt",
+        cat,
+        "Điêu khắc ánh sáng tương phản cao kiểu studio editorial, giữ màu sắc tinh giản quý phái.",
+        &["fashion", "vogue", "editorial", "sculpt"],
+        |p| {
+            p.contrast = 32.0;
+            p.highlights = -18.0;
+            p.shadows = -8.0;
+            p.whites = 18.0;
+            p.blacks = -22.0;
+            p.clarity = 22.0;
+            p.saturation = -20.0;
+            p.vibrance = 14.0;
+            p.tone_curve.rgb = curve(&[(0.0, 6.0), (54.0, 40.0), (200.0, 214.0), (255.0, 252.0)]);
+            p.detail.sharpen_amount = 50.0;
+        },
+    ));
+    list.push(make_preset(
+        "fash-skincare-dewy",
+        "Skincare Dewy Neutral",
+        cat,
+        "Căng bóng làn da tự nhiên không ám vàng, bảo toàn lỗ chân lông tinh tế cho ảnh beauty.",
+        &["fashion", "beauty", "skincare", "portrait"],
+        |p| {
+            p.exposure = 0.18;
+            p.temperature = -3.0;
+            p.tint = 4.0;
+            p.contrast = 8.0;
+            p.highlights = -16.0;
+            p.shadows = 28.0;
+            p.hsl.saturation.orange = -12.0;
+            p.hsl.luminance.orange = 16.0;
+            p.hsl.saturation.red = -8.0;
+            p.detail.skin_smooth = 46.0;
+            p.detail.sharpen_amount = 36.0;
+            p.detail.sharpen_masking = 52.0;
+        },
+    ));
+
+    // =========================================================================
+    // 15. NIGHT STREET & CYBERPUNK ASIA (8)
+    // =========================================================================
+    let cat = "15. Night Street & Cyberpunk Asia";
+    list.push(make_preset(
+        "night-shinjuku-rain",
+        "Shinjuku Rain Reflections",
+        cat,
+        "Phố đêm Tokyo sau mưa: phản chiếu mặt đường xanh điện, đèn bảng hiệu đỏ rực và halation 35mm.",
+        &["night", "tokyo", "shinjuku", "neon"],
+        |p| {
+            p.temperature = -16.0;
+            p.tint = 12.0;
+            p.contrast = 26.0;
+            p.highlights = -26.0;
+            p.shadows = 24.0;
+            p.blacks = -16.0;
+            p.clarity = 22.0;
+            p.vibrance = 28.0;
+            p.calibration.blue_hue = -34.0;
+            p.color_grading.shadows = ColorWheel::new(205.0, 28.0, -4.0);
+            p.color_grading.highlights = ColorWheel::new(345.0, 22.0, 2.0);
+            p.effects.halation = 48.0;
+            p.detail.noise_luminance = 24.0;
+            p.detail.noise_color = 32.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-wong-kar-wai",
+        "Hong Kong 1995 Wong Kar-wai",
+        cat,
+        "Tông điện ảnh Vương Gia Vệ kinh điển: bóng tối xanh lục bảo sâu, đèn dây tóc vàng cam và quầng phim nhựa.",
+        &["night", "hongkong", "cinema", "retro"],
+        |p| {
+            p.temperature = 10.0;
+            p.tint = -14.0;
+            p.contrast = 22.0;
+            p.highlights = -20.0;
+            p.shadows = 16.0;
+            p.vibrance = 20.0;
+            p.color_grading.shadows = ColorWheel::new(152.0, 34.0, -4.0);
+            p.color_grading.highlights = ColorWheel::new(36.0, 28.0, 4.0);
+            p.effects.halation = 56.0;
+            p.effects.fade = 14.0;
+            p.effects.grain_amount = 28.0;
+            p.effects.grain_roughness = 72.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-seoul-cobalt",
+        "Seoul Midnight Cobalt",
+        cat,
+        "Đêm Seoul lạnh sắc với bóng tối xanh cobalt sạch, đèn đường trắng trong và khử nhiễu mượt.",
+        &["night", "seoul", "cobalt", "street"],
+        |p| {
+            p.temperature = -22.0;
+            p.contrast = 24.0;
+            p.highlights = -28.0;
+            p.shadows = 26.0;
+            p.clarity = 20.0;
+            p.vibrance = 20.0;
+            p.hsl.hue.blue = -12.0;
+            p.hsl.saturation.blue = 26.0;
+            p.color_grading.shadows = ColorWheel::new(224.0, 24.0, -2.0);
+            p.detail.noise_luminance = 30.0;
+            p.detail.noise_color = 36.0;
+            p.detail.sharpen_amount = 42.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-taipei-market",
+        "Taipei Night Market Warm",
+        cat,
+        "Chợ đêm châu Á ấm áp rực rỡ ánh đèn lồng đỏ vàng, kéo rõ chi tiết món ăn và làn khói.",
+        &["night", "taipei", "warm", "street"],
+        |p| {
+            p.temperature = 14.0;
+            p.contrast = 20.0;
+            p.highlights = -30.0;
+            p.shadows = 32.0;
+            p.clarity = 18.0;
+            p.vibrance = 24.0;
+            p.hsl.saturation.orange = 20.0;
+            p.hsl.saturation.red = 18.0;
+            p.effects.halation = 34.0;
+            p.detail.noise_luminance = 22.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-bangkok-amber",
+        "Bangkok Amber Haze",
+        cat,
+        "Không khí phố đêm nhiệt đới đầy sương ánh đèn hổ phách và xanh lam mát phía hậu cảnh.",
+        &["night", "bangkok", "amber", "cinematic"],
+        |p| {
+            p.temperature = 8.0;
+            p.contrast = 18.0;
+            p.highlights = -24.0;
+            p.shadows = 24.0;
+            p.dehaze = -6.0;
+            p.vibrance = 22.0;
+            p.color_grading.shadows = ColorWheel::new(196.0, 24.0, 0.0);
+            p.color_grading.highlights = ColorWheel::new(38.0, 30.0, 2.0);
+            p.effects.halation = 44.0;
+            p.effects.orton_glow = 14.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-blade-cyan-pink",
+        "Blade Runner Cyan & Magenta",
+        cat,
+        "Tương lai Cyberpunk tương phản mạnh: xanh lam phát sáng kết hợp hồng magenta điện tử.",
+        &["night", "cyberpunk", "cyan", "magenta"],
+        |p| {
+            p.temperature = -18.0;
+            p.tint = 22.0;
+            p.contrast = 30.0;
+            p.highlights = -18.0;
+            p.blacks = -18.0;
+            p.clarity = 24.0;
+            p.vibrance = 32.0;
+            p.hsl.saturation.aqua = 38.0;
+            p.hsl.saturation.magenta = 36.0;
+            p.hsl.hue.blue = -22.0;
+            p.lut_id = Some("lut:cyber-neon".to_string());
+            p.lut_intensity = 65.0;
+            p.effects.halation = 42.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-windshield-glow",
+        "Rainy Windshield Bokeh Glow",
+        cat,
+        "Mềm mại mộng mơ qua kính xe đêm mưa với quầng sáng bokeh khuếch tán ấm áp.",
+        &["night", "rain", "glow", "moody"],
+        |p| {
+            p.temperature = -8.0;
+            p.contrast = 14.0;
+            p.highlights = -14.0;
+            p.shadows = 18.0;
+            p.vibrance = 18.0;
+            p.effects.halation = 50.0;
+            p.effects.orton_glow = 30.0;
+            p.effects.vignette_amount = -26.0;
+            p.effects.vignette_roundness = 35.0;
+        },
+    ));
+    list.push(make_preset(
+        "night-leica-grain",
+        "Midnight Leica ISO 3200",
+        cat,
+        "Nhiếp ảnh đường phố đêm phóng sự giàu hạt bạc thô, màu dịu trầm đầy cảm xúc.",
+        &["night", "leica", "grain", "documentary"],
+        |p| {
+            p.contrast = 26.0;
+            p.highlights = -22.0;
+            p.shadows = 20.0;
+            p.blacks = -18.0;
+            p.saturation = -24.0;
+            p.clarity = 20.0;
+            p.effects.grain_amount = 36.0;
+            p.effects.grain_size = 42.0;
+            p.effects.grain_roughness = 78.0;
+            p.effects.vignette_amount = -22.0;
+        },
+    ));
+
+    // =========================================================================
+    // 16. REAL ESTATE, DRONE & AERIAL (8)
+    // =========================================================================
+    let cat = "16. Real Estate, Drone & Aerial";
+    list.push(make_preset(
+        "drone-emerald-coast",
+        "Aerial Emerald Coast",
+        cat,
+        "Nước biển xanh ngọc bích trong vắt từ góc nhìn flycam, cát sáng mịn và khử mù khí quyển.",
+        &["drone", "aerial", "ocean", "travel"],
+        |p| {
+            p.contrast = 18.0;
+            p.highlights = -26.0;
+            p.shadows = 20.0;
+            p.clarity = 18.0;
+            p.dehaze = 24.0;
+            p.vibrance = 24.0;
+            p.hsl.hue.aqua = -10.0;
+            p.hsl.saturation.aqua = 28.0;
+            p.hsl.hue.blue = -14.0;
+            p.hsl.luminance.blue = -10.0;
+            p.detail.sharpen_amount = 46.0;
+        },
+    ));
+    list.push(make_preset(
+        "re-luxury-villa-hdr",
+        "Luxury Villa Bright HDR",
+        cat,
+        "Ảnh bất động sản cao cấp: cứu chi tiết ngoài cửa sổ, phòng sáng thoáng, trắng trung tính không ám vàng.",
+        &["real-estate", "interior", "hdr", "architecture"],
+        |p| {
+            p.exposure = 0.24;
+            p.temperature = -6.0;
+            p.contrast = 14.0;
+            p.highlights = -58.0;
+            p.shadows = 54.0;
+            p.whites = 14.0;
+            p.blacks = -10.0;
+            p.clarity = 16.0;
+            p.vibrance = 14.0;
+            p.hsl.saturation.yellow = -18.0;
+            p.detail.sharpen_amount = 48.0;
+            p.effects.chromatic_fix = 50.0;
+        },
+    ));
+    list.push(make_preset(
+        "drone-sunset-pano",
+        "Sunset Drone Panorama",
+        cat,
+        "Hoàng hôn trên cao rực rỡ cam tím, kéo rõ địa hình núi sông và giảm cháy vùng mặt trời.",
+        &["drone", "sunset", "landscape", "aerial"],
+        |p| {
+            p.temperature = 18.0;
+            p.tint = 10.0;
+            p.contrast = 20.0;
+            p.highlights = -46.0;
+            p.shadows = 36.0;
+            p.dehaze = 20.0;
+            p.vibrance = 26.0;
+            p.color_grading.highlights = ColorWheel::new(32.0, 24.0, 0.0);
+            p.color_grading.shadows = ColorWheel::new(235.0, 16.0, -2.0);
+            p.detail.sharpen_amount = 44.0;
+        },
+    ));
+    list.push(make_preset(
+        "re-nordic-cabin",
+        "Nordic Cabin Interior",
+        cat,
+        "Nội thất gỗ Bắc Âu ấm cúng tối giản: gỗ sồi tự nhiên, tường trắng thanh sạch và ánh sáng mềm.",
+        &["real-estate", "nordic", "interior", "minimal"],
+        |p| {
+            p.exposure = 0.14;
+            p.temperature = 4.0;
+            p.contrast = 10.0;
+            p.highlights = -32.0;
+            p.shadows = 28.0;
+            p.saturation = -14.0;
+            p.hsl.saturation.orange = 8.0;
+            p.hsl.saturation.blue = -22.0;
+            p.detail.sharpen_amount = 40.0;
+        },
+    ));
+    list.push(make_preset(
+        "re-brutalist-concrete",
+        "Brutalist Concrete Clean",
+        cat,
+        "Kiến trúc bê tông hiện đại sắc cạnh, khử ám màu thừa và nhấn kết cấu bề mặt vật liệu.",
+        &["architecture", "concrete", "minimal", "crisp"],
+        |p| {
+            p.temperature = -8.0;
+            p.contrast = 24.0;
+            p.highlights = -20.0;
+            p.shadows = 18.0;
+            p.texture = 28.0;
+            p.clarity = 26.0;
+            p.saturation = -28.0;
+            p.detail.sharpen_amount = 54.0;
+            p.effects.chromatic_fix = 45.0;
+        },
+    ));
+    list.push(make_preset(
+        "re-resort-turquoise",
+        "Resort Pool Turquoise",
+        cat,
+        "Hồ bơi resort xanh ngọc lung linh, kiến trúc trắng sáng và nắng nhiệt đới rạng rỡ.",
+        &["real-estate", "resort", "travel", "pool"],
+        |p| {
+            p.exposure = 0.18;
+            p.contrast = 16.0;
+            p.highlights = -30.0;
+            p.shadows = 26.0;
+            p.whites = 16.0;
+            p.vibrance = 24.0;
+            p.hsl.hue.aqua = -8.0;
+            p.hsl.saturation.aqua = 26.0;
+            p.hsl.luminance.aqua = 12.0;
+            p.detail.sharpen_amount = 42.0;
+        },
+    ));
+    list.push(make_preset(
+        "drone-rice-terraces",
+        "Golden Rice Terraces (Mù Cang Chải)",
+        cat,
+        "Ruộng bậc thang mùa lúa chín vàng óng ả, xen kẽ sắc xanh núi rừng sâu thẳm.",
+        &["drone", "vietnam", "landscape", "golden"],
+        |p| {
+            p.temperature = 10.0;
+            p.contrast = 20.0;
+            p.highlights = -28.0;
+            p.shadows = 24.0;
+            p.clarity = 18.0;
+            p.dehaze = 18.0;
+            p.vibrance = 24.0;
+            p.hsl.hue.yellow = -10.0;
+            p.hsl.saturation.yellow = 26.0;
+            p.hsl.hue.green = 12.0;
+            p.hsl.luminance.green = -10.0;
+            p.detail.sharpen_amount = 48.0;
+        },
+    ));
+    list.push(make_preset(
+        "drone-misty-mountain",
+        "Misty Mountain Aerial",
+        cat,
+        "Núi non biển mây huyền ảo từ trên cao: giữ lớp sương mịn trong khi tăng độ nổi khối đỉnh núi.",
+        &["drone", "mountain", "mist", "moody"],
+        |p| {
+            p.temperature = -8.0;
+            p.contrast = 16.0;
+            p.highlights = -24.0;
+            p.shadows = 22.0;
+            p.clarity = 20.0;
+            p.dehaze = 12.0;
+            p.saturation = -14.0;
+            p.color_grading.shadows = ColorWheel::new(208.0, 18.0, 2.0);
+            p.detail.sharpen_amount = 42.0;
+        },
+    ));
+
+    // =========================================================================
+    // 17. AUTOMOTIVE, WATCH & TECH MACRO (8)
+    // =========================================================================
+    let cat = "17. Automotive & Tech Product";
+    list.push(make_preset(
+        "auto-supercar-carbon",
+        "Supercar Carbon & Gloss",
+        cat,
+        "Sơn xe bóng loáng tương phản cao, sợi carbon sắc nét và nền đường nhựa tối trầm mạnh mẽ.",
+        &["automotive", "car", "crisp", "dramatic"],
+        |p| {
+            p.temperature = -6.0;
+            p.contrast = 30.0;
+            p.highlights = -18.0;
+            p.shadows = 16.0;
+            p.blacks = -22.0;
+            p.texture = 26.0;
+            p.clarity = 30.0;
+            p.dehaze = 16.0;
+            p.vibrance = 18.0;
+            p.detail.sharpen_amount = 60.0;
+            p.effects.vignette_amount = -24.0;
+            p.effects.chromatic_fix = 40.0;
+        },
+    ));
+    list.push(make_preset(
+        "auto-rolling-sunset",
+        "Rolling Shot Sunset Track",
+        cat,
+        "Ảnh panning xe chạy tốc độ lúc hoàng hôn: ánh phản xạ thân xe cam vàng rực và bóng tối xanh thép.",
+        &["automotive", "sunset", "cinematic", "motion"],
+        |p| {
+            p.temperature = 14.0;
+            p.contrast = 24.0;
+            p.highlights = -26.0;
+            p.shadows = 20.0;
+            p.clarity = 22.0;
+            p.vibrance = 20.0;
+            p.color_grading.shadows = ColorWheel::new(212.0, 22.0, -4.0);
+            p.color_grading.highlights = ColorWheel::new(34.0, 24.0, 2.0);
+            p.effects.halation = 24.0;
+        },
+    ));
+    list.push(make_preset(
+        "auto-garage-moody",
+        "Dark Garage Moody Steel",
+        cat,
+        "Xe trong hầm tối ánh đèn LED: xanh thép lạnh, sơn kim loại nổi bật và viền tối tròn sâu.",
+        &["automotive", "moody", "dark", "steel"],
+        |p| {
+            p.temperature = -14.0;
+            p.contrast = 28.0;
+            p.highlights = -16.0;
+            p.blacks = -24.0;
+            p.clarity = 26.0;
+            p.saturation = -22.0;
+            p.color_grading.shadows = ColorWheel::new(210.0, 20.0, -6.0);
+            p.effects.vignette_amount = -30.0;
+            p.effects.vignette_roundness = 30.0;
+        },
+    ));
+    list.push(make_preset(
+        "tech-apple-keynote",
+        "Tech Desk Apple Minimal",
+        cat,
+        "Ảnh setup bàn làm việc & thiết bị công nghệ sạch chuẩn Apple: nhôm bạc trung tính, chi tiết siêu sắc.",
+        &["tech", "desk", "minimal", "apple"],
+        |p| {
+            p.temperature = -4.0;
+            p.contrast = 16.0;
+            p.highlights = -16.0;
+            p.shadows = 22.0;
+            p.whites = 12.0;
+            p.blacks = -10.0;
+            p.texture = 20.0;
+            p.clarity = 16.0;
+            p.saturation = -8.0;
+            p.vibrance = 12.0;
+            p.detail.sharpen_amount = 52.0;
+            p.effects.chromatic_fix = 35.0;
+        },
+    ));
+    list.push(make_preset(
+        "tech-matte-black",
+        "Matte Black Hardware",
+        cat,
+        "Tôn thiết bị màu đen nhám, bàn phím cơ và lens máy ảnh với tương phản sâu nhưng không bệt chi tiết.",
+        &["tech", "dark", "hardware", "product"],
+        |p| {
+            p.contrast = 22.0;
+            p.highlights = -12.0;
+            p.shadows = 14.0;
+            p.blacks = -16.0;
+            p.texture = 28.0;
+            p.clarity = 24.0;
+            p.saturation = -14.0;
+            p.detail.sharpen_amount = 58.0;
+            p.detail.sharpen_detail = 48.0;
+        },
+    ));
+    list.push(make_preset(
+        "tech-macro-botanical",
+        "Macro Dew & Botanical Crisp",
+        cat,
+        "Cận cảnh giọt sương, côn trùng và hoa lá cực sắc nét, xanh thực vật sâu mọng và khử viền tím ống macro.",
+        &["macro", "nature", "crisp", "detail"],
+        |p| {
+            p.contrast = 18.0;
+            p.highlights = -18.0;
+            p.shadows = 16.0;
+            p.texture = 26.0;
+            p.clarity = 20.0;
+            p.vibrance = 22.0;
+            p.detail.sharpen_amount = 64.0;
+            p.detail.sharpen_detail = 55.0;
+            p.detail.sharpen_masking = 24.0;
+            p.effects.chromatic_fix = 65.0;
+        },
+    ));
+    list.push(make_preset(
+        "tech-sneaker-drop",
+        "Sneaker & Streetwear Drop",
+        cat,
+        "Nổi bật chất liệu da lộn, lưới và màu sắc rực rỡ của giày sneaker & đồ streetwear.",
+        &["product", "sneaker", "streetwear", "pop"],
+        |p| {
+            p.contrast = 24.0;
+            p.highlights = -16.0;
+            p.shadows = 20.0;
+            p.whites = 16.0;
+            p.blacks = -14.0;
+            p.texture = 30.0;
+            p.clarity = 24.0;
+            p.vibrance = 22.0;
+            p.detail.sharpen_amount = 56.0;
+        },
+    ));
+    list.push(make_preset(
+        "tech-audio-warm-tube",
+        "Hi-Fi Audio Warm Tube",
+        cat,
+        "Ánh đèn ampli bóng chân không ấm rực trong không gian trầm tinh tế.",
+        &["tech", "audio", "warm", "moody"],
+        |p| {
+            p.temperature = 14.0;
+            p.contrast = 20.0;
+            p.highlights = -14.0;
+            p.blacks = -18.0;
+            p.clarity = 16.0;
+            p.color_grading.highlights = ColorWheel::new(34.0, 26.0, 2.0);
+            p.color_grading.shadows = ColorWheel::new(220.0, 12.0, -4.0);
+            p.effects.halation = 34.0;
+            p.effects.vignette_amount = -24.0;
+        },
+    ));
+
+    // =========================================================================
+    // 18. GOLDEN SUNSET & TROPICAL TRAVEL (8)
+    // =========================================================================
+    let cat = "18. Golden Sunset & Tropical Travel";
+    list.push(make_preset(
+        "trav-bali-jungle",
+        "Bali Deep Jungle & Bronze",
+        cat,
+        "Rừng nhiệt đới xanh ngọc trầm sang trọng, làn da rám nắng đồng ấm và bóng sáng mượt.",
+        &["travel", "bali", "tropical", "bronze"],
+        |p| {
+            p.temperature = 10.0;
+            p.contrast = 18.0;
+            p.highlights = -28.0;
+            p.shadows = 24.0;
+            p.hsl.hue.green = 22.0;
+            p.hsl.saturation.green = -26.0;
+            p.hsl.luminance.green = -18.0;
+            p.hsl.hue.orange = -6.0;
+            p.hsl.saturation.orange = 16.0;
+            p.color_grading.shadows = ColorWheel::new(186.0, 16.0, -2.0);
+        },
+    ));
+    list.push(make_preset(
+        "trav-santorini-white",
+        "Santorini Cobalt & Pure White",
+        cat,
+        "Trắng tinh khôi dưới nắng Địa Trung Hải kết hợp mái vòm xanh cobalt rực rỡ trong vắt.",
+        &["travel", "santorini", "blue", "bright"],
+        |p| {
+            p.exposure = 0.22;
+            p.temperature = -6.0;
+            p.contrast = 16.0;
+            p.highlights = -22.0;
+            p.shadows = 26.0;
+            p.whites = 20.0;
+            p.vibrance = 22.0;
+            p.hsl.saturation.blue = 28.0;
+            p.hsl.luminance.blue = -8.0;
+            p.detail.sharpen_amount = 40.0;
+        },
+    ));
+    list.push(make_preset(
+        "trav-amalfi-lemon",
+        "Amalfi Coast Summer Film",
+        cat,
+        "Nắng hè nước Ý vui tươi: vàng chanh rực ấm, biển xanh ngọc và chất phim Kodak Gold nhẹ.",
+        &["travel", "italy", "summer", "warm"],
+        |p| {
+            p.temperature = 14.0;
+            p.contrast = 12.0;
+            p.highlights = -24.0;
+            p.shadows = 24.0;
+            p.vibrance = 20.0;
+            p.hsl.saturation.yellow = 22.0;
+            p.hsl.hue.aqua = -8.0;
+            p.color_grading.highlights = ColorWheel::new(44.0, 18.0, 2.0);
+            p.effects.grain_amount = 14.0;
+        },
+    ));
+    list.push(make_preset(
+        "trav-iceland-glacier",
+        "Iceland Glacier Slate",
+        cat,
+        "Băng hà và cát đen Iceland: tương phản kịch tính, xanh băng lạnh và xám đá sâu sắc.",
+        &["travel", "iceland", "cold", "landscape"],
+        |p| {
+            p.temperature = -18.0;
+            p.contrast = 24.0;
+            p.highlights = -22.0;
+            p.shadows = 18.0;
+            p.blacks = -16.0;
+            p.clarity = 24.0;
+            p.dehaze = 18.0;
+            p.saturation = -22.0;
+            p.hsl.saturation.aqua = 16.0;
+            p.color_grading.shadows = ColorWheel::new(212.0, 20.0, -4.0);
+        },
+    ));
+    list.push(make_preset(
+        "trav-desert-dunes",
+        "Sahara & Mũi Né Golden Dunes",
+        cat,
+        "Đồi cát vàng rực dưới ánh chiều nghiêng, vân cát nổi khối sắc nét và trời xanh đậm.",
+        &["travel", "desert", "golden", "landscape"],
+        |p| {
+            p.temperature = 16.0;
+            p.contrast = 22.0;
+            p.highlights = -26.0;
+            p.shadows = 18.0;
+            p.texture = 24.0;
+            p.clarity = 20.0;
+            p.vibrance = 22.0;
+            p.hsl.saturation.orange = 24.0;
+            p.hsl.luminance.blue = -18.0;
+            p.detail.sharpen_amount = 44.0;
+        },
+    ));
+    list.push(make_preset(
+        "trav-kyoto-autumn",
+        "Kyoto Maple Autumn Glow",
+        cat,
+        "Lá phong đỏ thẫm mùa thu Kyoto, gỗ đền trầm ấm và bầu không khí tĩnh lặng giàu chiều sâu.",
+        &["travel", "kyoto", "autumn", "red"],
+        |p| {
+            p.temperature = 12.0;
+            p.contrast = 18.0;
+            p.highlights = -24.0;
+            p.shadows = 22.0;
+            p.vibrance = 20.0;
+            p.hsl.hue.red = 8.0;
+            p.hsl.saturation.red = 26.0;
+            p.hsl.hue.orange = -8.0;
+            p.hsl.saturation.green = -30.0;
+            p.effects.orton_glow = 12.0;
+        },
+    ));
+    list.push(make_preset(
+        "trav-california-golden",
+        "California PCH Sunset",
+        cat,
+        "Nắng chiều bờ Tây nước Mỹ ngọt ngào, bóng sáng hồng đào và tương phản mượt như phim nhựa.",
+        &["travel", "california", "sunset", "warm"],
+        |p| {
+            p.temperature = 20.0;
+            p.tint = 10.0;
+            p.contrast = 10.0;
+            p.highlights = -26.0;
+            p.shadows = 28.0;
+            p.vibrance = 18.0;
+            p.color_grading.highlights = ColorWheel::new(26.0, 24.0, 2.0);
+            p.effects.halation = 28.0;
+            p.effects.fade = 8.0;
+        },
+    ));
+    list.push(make_preset(
+        "trav-swiss-alps-crisp",
+        "Swiss Alps Alpine Crisp",
+        cat,
+        "Không khí núi cao trong vắt tuyệt đối: tuyết trắng sạch, thông xanh đậm và bầu trời sâu.",
+        &["travel", "alps", "mountain", "crisp"],
+        |p| {
+            p.temperature = -6.0;
+            p.contrast = 20.0;
+            p.highlights = -24.0;
+            p.shadows = 20.0;
+            p.whites = 16.0;
+            p.clarity = 20.0;
+            p.dehaze = 24.0;
+            p.vibrance = 18.0;
+            p.detail.sharpen_amount = 52.0;
+        },
+    ));
+
+    // =========================================================================
+    // 19. DOCUMENTARY & LEICA REPORTAGE (8)
+    // =========================================================================
+    let cat = "19. Documentary & Reportage";
+    list.push(make_preset(
+        "doc-magnum-kodachrome",
+        "Magnum Kodachrome 64",
+        cat,
+        "Huyền thoại phóng sự Magnum Photos: sắc đỏ trầm mạnh mẽ, vàng mật ong và bóng tối sâu đặc trưng.",
+        &["documentary", "magnum", "kodachrome", "classic"],
+        |p| {
+            p.temperature = 8.0;
+            p.contrast = 24.0;
+            p.highlights = -20.0;
+            p.shadows = 12.0;
+            p.blacks = -16.0;
+            p.clarity = 16.0;
+            p.vibrance = 16.0;
+            p.hsl.saturation.red = 22.0;
+            p.hsl.luminance.red = -10.0;
+            p.hsl.saturation.green = -22.0;
+            p.calibration.blue_hue = -18.0;
+            p.effects.grain_amount = 18.0;
+        },
+    ));
+    list.push(make_preset(
+        "doc-natgeo-expedition",
+        "Expedition Field Sharp",
+        cat,
+        "Màu sắc trung thực giàu sức sống chuẩn phóng sự khám phá, giữ chi tiết hoàn hảo ở cả vùng sáng và tối.",
+        &["documentary", "expedition", "sharp", "natural"],
+        |p| {
+            p.contrast = 20.0;
+            p.highlights = -32.0;
+            p.shadows = 30.0;
+            p.whites = 10.0;
+            p.blacks = -12.0;
+            p.texture = 22.0;
+            p.clarity = 20.0;
+            p.dehaze = 12.0;
+            p.vibrance = 20.0;
+            p.detail.sharpen_amount = 52.0;
+        },
+    ));
+    list.push(make_preset(
+        "doc-ricoh-gr-positive",
+        "Ricoh GR Positive Film",
+        cat,
+        "Giả lập màu Positive Film trứ danh của Ricoh GR III: tương phản đanh, màu đậm sâu và cá tính đường phố.",
+        &["documentary", "ricoh", "street", "positive"],
+        |p| {
+            p.contrast = 28.0;
+            p.highlights = -16.0;
+            p.shadows = -6.0;
+            p.blacks = -18.0;
+            p.clarity = 18.0;
+            p.vibrance = 20.0;
+            p.saturation = 6.0;
+            p.hsl.luminance.blue = -16.0;
+            p.effects.vignette_amount = -22.0;
+            p.detail.sharpen_amount = 44.0;
+        },
+    ));
+    list.push(make_preset(
+        "doc-ricoh-hi-bw",
+        "Ricoh GR Hi-Contrast B&W",
+        cat,
+        "Đen trắng tương phản cực mạnh kiểu Daido Moriyama với hạt gai góc đường phố.",
+        &["documentary", "ricoh", "bw", "street"],
+        |p| {
+            p.black_and_white = true;
+            p.contrast = 54.0;
+            p.whites = 26.0;
+            p.blacks = -36.0;
+            p.clarity = 34.0;
+            p.bw_mix.red = 20.0;
+            p.bw_mix.blue = -38.0;
+            p.effects.grain_amount = 44.0;
+            p.effects.grain_size = 46.0;
+            p.effects.grain_roughness = 88.0;
+            p.effects.vignette_amount = -28.0;
+        },
+    ));
+    list.push(make_preset(
+        "doc-leica-m11-muted",
+        "Leica M11 Muted Reportage",
+        cat,
+        "Tông phóng sự trầm tinh tế: giảm bão hoà màu gắt, giữ kết cấu chân thực và ánh sáng điện ảnh.",
+        &["documentary", "leica", "muted", "street"],
+        |p| {
+            p.contrast = 18.0;
+            p.highlights = -24.0;
+            p.shadows = 18.0;
+            p.blacks = -12.0;
+            p.clarity = 14.0;
+            p.saturation = -22.0;
+            p.vibrance = 10.0;
+            p.color_grading.shadows = ColorWheel::new(204.0, 12.0, -2.0);
+            p.effects.grain_amount = 16.0;
+        },
+    ));
+    list.push(make_preset(
+        "doc-coffee-journal",
+        "Daily Journal Warm Matte",
+        cat,
+        "Nhật ký đời thường dịu mắt, nâu ấm gần gũi và vùng đen matte dễ chịu khi xem album dài.",
+        &["documentary", "daily", "warm", "matte"],
+        |p| {
+            p.temperature = 10.0;
+            p.contrast = 8.0;
+            p.highlights = -20.0;
+            p.shadows = 24.0;
+            p.saturation = -12.0;
+            p.effects.fade = 14.0;
+            p.effects.grain_amount = 14.0;
+            p.color_grading.midtones = ColorWheel::new(38.0, 10.0, 0.0);
+        },
+    ));
+    list.push(make_preset(
+        "doc-rainy-europe",
+        "European Rainy Cobblestone",
+        cat,
+        "Phố cổ châu Âu ngày mưa xám: xanh đá trầm, tương phản mặt đường ướt và nhấn ấm đèn quán.",
+        &["documentary", "europe", "rain", "moody"],
+        |p| {
+            p.temperature = -10.0;
+            p.contrast = 20.0;
+            p.highlights = -22.0;
+            p.shadows = 20.0;
+            p.clarity = 22.0;
+            p.saturation = -20.0;
+            p.hsl.saturation.orange = 16.0;
+            p.color_grading.shadows = ColorWheel::new(210.0, 18.0, -2.0);
+        },
+    ));
+    list.push(make_preset(
+        "doc-silver-gelatin-print",
+        "Darkroom Silver Gelatin Print",
+        cat,
+        "Bản in rọi phòng tối giấy bạc truyền thống: vùng trung tông giàu sắc thái xám và viền tối mềm cổ điển.",
+        &["documentary", "bw", "darkroom", "classic"],
+        |p| {
+            p.black_and_white = true;
+            p.contrast = 26.0;
+            p.highlights = -18.0;
+            p.shadows = 16.0;
+            p.whites = 14.0;
+            p.blacks = -18.0;
+            p.bw_mix.orange = 18.0;
+            p.bw_mix.yellow = 12.0;
+            p.bw_mix.blue = -30.0;
+            p.effects.fade = 8.0;
+            p.effects.grain_amount = 24.0;
+            p.effects.grain_roughness = 72.0;
+            p.effects.vignette_amount = -20.0;
+            p.effects.vignette_roundness = 35.0;
         },
     ));
 

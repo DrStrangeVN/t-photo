@@ -5,9 +5,9 @@ use std::collections::HashSet;
 use tphoto_engine::params::DevelopParams;
 
 #[test]
-fn all_18_builtin_plugins_exist_and_apply_cleanly() {
+fn all_24_builtin_plugins_exist_and_apply_cleanly() {
     let list = builtin_plugins();
-    assert_eq!(list.len(), 18);
+    assert_eq!(list.len(), 24);
 
     let img = RgbImage::from_pixel(32, 32, Rgb([90, 100, 120]));
     let base = DevelopParams::default();

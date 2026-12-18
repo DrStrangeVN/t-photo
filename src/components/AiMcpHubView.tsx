@@ -6,17 +6,32 @@ import {
   Check,
   Copy,
   Cpu,
+  PlugZap,
   RefreshCw,
   Send,
   Sparkles,
   Terminal,
 } from "lucide-react";
-import type { AiEditSuggestion, ImageAnalysis, LlmConfig, McpHubInfo } from "../types/photo";
+import { api } from "../engine/tauriApi";
+import type {
+  AiEditSuggestion,
+  ImageAnalysis,
+  LlmConfig,
+  LlmDiscoveryResult,
+  LlmTestResult,
+  McpHubInfo,
+} from "../types/photo";
 
 interface Props {
   activePhotoName: string | null;
+  presetCount: number;
+  pluginCount: number;
   analysis: ImageAnalysis | null;
   onRefreshAnalysis: () => void;
+  llmCfg: LlmConfig;
+  onLlmCfgChange: (cfg: LlmConfig) => void;
+  llmDiscovery: LlmDiscoveryResult | null;
+  onRefreshModels: () => Promise<void>;
   onRunAiPrompt: (prompt: string, llmCfg: LlmConfig) => Promise<AiEditSuggestion | null>;
   mcpInfo: McpHubInfo | null;
   onRefreshMcp: () => void;
@@ -35,8 +50,14 @@ const QUICK_PROMPTS = [
 
 export const AiMcpHubView: React.FC<Props> = ({
   activePhotoName,
+  presetCount,
+  pluginCount,
   analysis,
   onRefreshAnalysis,
+  llmCfg,
+  onLlmCfgChange,
+  llmDiscovery,
+  onRefreshModels,
   onRunAiPrompt,
   mcpInfo,
   onRefreshMcp,
@@ -44,14 +65,11 @@ export const AiMcpHubView: React.FC<Props> = ({
 }) => {
   const [prompt, setPrompt] = useState("");
   const [busy, setBusy] = useState(false);
+  const [testingLlm, setTestingLlm] = useState(false);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
   const [lastResult, setLastResult] = useState<AiEditSuggestion | null>(null);
   const [copied, setCopied] = useState(false);
-  const [llmCfg, setLlmCfg] = useState<LlmConfig>({
-    endpoint_url: "http://127.0.0.1:24180/v1/chat/completions",
-    api_key: "",
-    model: "auto",
-    enabled: false,
-  });
 
   const submit = async (text?: string) => {
     const q = (text ?? prompt).trim();
@@ -65,6 +83,37 @@ export const AiMcpHubView: React.FC<Props> = ({
     }
   };
 
+  const handleRefreshModels = async () => {
+    setRefreshingModels(true);
+    try {
+      await onRefreshModels();
+    } finally {
+      setRefreshingModels(false);
+    }
+  };
+
+  const handleTestBridge = async () => {
+    setTestingLlm(true);
+    setTestResult(null);
+    try {
+      const res = await api.testAiLlmBridge(llmCfg);
+      setTestResult(res);
+      if (res.ok && !llmCfg.enabled) {
+        onLlmCfgChange({ ...llmCfg, enabled: true, model: res.resolved_model });
+      }
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        resolved_model: llmCfg.model,
+        latency_ms: 0,
+        explanation: "",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingLlm(false);
+    }
+  };
+
   const copyConfig = () => {
     if (!mcpInfo) return;
     navigator.clipboard.writeText(mcpInfo.mcp_config_json).catch(() => {});
@@ -72,24 +121,45 @@ export const AiMcpHubView: React.FC<Props> = ({
     window.setTimeout(() => setCopied(false), 1800);
   };
 
+  const models = llmDiscovery?.models ?? [];
+
   return (
     <div className="flex-1 overflow-y-auto p-6">
       <div className="max-w-6xl mx-auto grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {/* LEFT COLUMN: AI PHOTO DIRECTOR + SCENE DIAGNOSIS */}
+        {/* LEFT COLUMN: AI PHOTO DIRECTOR + LIVE AGY-FORGE LLM BRIDGE + SCENE DIAGNOSIS */}
         <div className="space-y-4">
           <div className="glass-card p-5 space-y-3.5" style={{ border: "1px solid var(--hairline)" }}>
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <Bot className="w-4 h-4" style={{ color: "var(--accent-text)" }} />
                 <h2 className="text-sm font-semibold">T-Photo AI Director (Tiếng Việt &amp; English)</h2>
               </div>
-              <span className="text-[10px] font-mono-num px-2 py-0.5 rounded-full" style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}>
-                {llmCfg.enabled ? "LLM Bridge Active" : "Rust Local Instant"}
+              <span
+                className="flex items-center gap-1.5 text-[10px] font-mono-num px-2.5 py-0.5 rounded-full"
+                style={{
+                  background:
+                    llmCfg.enabled && llmDiscovery?.reachable
+                      ? "rgba(52, 211, 153, 0.16)"
+                      : "var(--control-bg)",
+                  color:
+                    llmCfg.enabled && llmDiscovery?.reachable ? "var(--ok)" : "var(--ink-2)",
+                }}
+              >
+                <span
+                  className="w-1.5 h-1.5 rounded-full"
+                  style={{
+                    background:
+                      llmCfg.enabled && llmDiscovery?.reachable ? "var(--ok)" : "var(--ink-3)",
+                  }}
+                />
+                {llmCfg.enabled && llmDiscovery?.reachable
+                  ? `LLM Live · ${llmCfg.model}`
+                  : "Rust Local Instant"}
               </span>
             </div>
 
             <p className="text-xs leading-relaxed" style={{ color: "var(--ink-2)" }}>
-              Mô tả phong cách bạn muốn cho <strong>{activePhotoName ?? "ảnh đang mở"}</strong>. T-Photo tự dịch thành công thức Lightroom Develop (Tone Curve, HSL, 3-Way Wheels, Calibration, Halation, Skin Smooth) và áp ngay lên GPU.
+              Mô tả phong cách bạn muốn cho <strong>{activePhotoName ?? "ảnh đang mở"}</strong>. T-Photo tự dịch thành công thức Lightroom Develop (Tone Curve, HSL, 3-Way Wheels, Calibration, 3D LUT, Halation, Skin Smooth) và áp ngay lên GPU. Nhấn <kbd className="px-1 py-0.5 rounded font-mono-num text-[10px]" style={{ background: "var(--control-bg)" }}>⌘K</kbd> ngay trong chế độ Chỉnh sửa để gọi nhanh.
             </p>
 
             <div className="flex gap-2">
@@ -132,8 +202,13 @@ export const AiMcpHubView: React.FC<Props> = ({
 
             {lastResult && (
               <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--accent-soft)" }}>
-                <div className="text-xs font-medium" style={{ color: "var(--accent-text)" }}>
-                  {lastResult.explanation}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-medium" style={{ color: "var(--accent-text)" }}>
+                    {lastResult.explanation}
+                  </div>
+                  <span className="text-[10px] font-mono-num shrink-0 px-1.5 py-0.5 rounded" style={{ background: "var(--panel-bg)", color: "var(--ink-2)" }}>
+                    {lastResult.provider}
+                  </span>
                 </div>
                 {lastResult.recommended_preset_ids.length > 0 && (
                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -154,48 +229,107 @@ export const AiMcpHubView: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Optional Live LLM / agy-forge Bridge Configuration */}
-            <details className="pt-1">
-              <summary className="text-[11px] cursor-pointer font-medium" style={{ color: "var(--ink-3)" }}>
-                Cấu hình kết nối LLM Bridge tuỳ chọn (agy-forge / Ollama / OpenAI)
-              </summary>
-              <div className="mt-2.5 p-3 rounded-xl space-y-2" style={{ background: "var(--well-bg)" }}>
-                <label className="flex items-center gap-2 text-xs cursor-pointer">
+            {/* Live LLM Bridge Configuration (agy-forge 127.0.0.1:24180 / Ollama / OpenAI) */}
+            <div className="p-3 rounded-xl space-y-2.5" style={{ background: "var(--well-bg)", border: "1px solid var(--hairline)" }}>
+              <div className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2 text-xs font-medium cursor-pointer">
                   <input
                     type="checkbox"
                     checked={llmCfg.enabled}
-                    onChange={(e) => setLlmCfg({ ...llmCfg, enabled: e.target.checked })}
+                    onChange={(e) => onLlmCfgChange({ ...llmCfg, enabled: e.target.checked })}
                   />
-                  Bật gọi LLM Bridge (tự fallback về Rust Local nếu offline)
+                  Live LLM Bridge (agy-forge / Ollama / OpenAI)
                 </label>
+                <span
+                  className="text-[10px] font-mono-num"
+                  style={{ color: llmDiscovery?.reachable ? "var(--ok)" : "var(--ink-3)" }}
+                >
+                  {llmDiscovery?.reachable
+                    ? `Online · ${models.length} models`
+                    : "Offline (Rust Local fallback)"}
+                </span>
+              </div>
+
+              <div className="flex gap-1.5">
                 <input
                   type="text"
                   value={llmCfg.endpoint_url}
-                  onChange={(e) => setLlmCfg({ ...llmCfg, endpoint_url: e.target.value })}
-                  placeholder="Endpoint URL (vd: http://127.0.0.1:24180/v1/chat/completions)"
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
+                  onChange={(e) => onLlmCfgChange({ ...llmCfg, endpoint_url: e.target.value })}
+                  placeholder="http://127.0.0.1:24180/v1/chat/completions"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
                   style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
                 />
-                <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  disabled={refreshingModels}
+                  onClick={handleRefreshModels}
+                  className="px-2.5 py-1.5 rounded-lg text-xs flex items-center gap-1 cursor-pointer"
+                  style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                  title="Quét /v1/models"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${refreshingModels ? "animate-spin" : ""}`} />
+                </button>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                {models.length > 0 ? (
+                  <select
+                    value={llmCfg.model}
+                    onChange={(e) => onLlmCfgChange({ ...llmCfg, model: e.target.value })}
+                    className="px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                  >
+                    <option value="auto">auto ({llmDiscovery?.selected_model ?? models[0]})</option>
+                    {models.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
                   <input
                     type="text"
                     value={llmCfg.model}
-                    onChange={(e) => setLlmCfg({ ...llmCfg, model: e.target.value })}
-                    placeholder="Model (vd: auto, gpt-4o)"
+                    onChange={(e) => onLlmCfgChange({ ...llmCfg, model: e.target.value })}
+                    placeholder="Model (auto / codex-gpt-6.1-terra)"
                     className="px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
                     style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
                   />
-                  <input
-                    type="password"
-                    value={llmCfg.api_key}
-                    onChange={(e) => setLlmCfg({ ...llmCfg, api_key: e.target.value })}
-                    placeholder="API Key (nếu cần)"
-                    className="px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
-                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
-                  />
-                </div>
+                )}
+                <input
+                  type="password"
+                  value={llmCfg.api_key}
+                  onChange={(e) => onLlmCfgChange({ ...llmCfg, api_key: e.target.value })}
+                  placeholder="API Key (trống với agy-forge)"
+                  className="px-2.5 py-1.5 rounded-lg text-xs font-mono-num outline-none"
+                  style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                />
               </div>
-            </details>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <button
+                  type="button"
+                  disabled={testingLlm}
+                  onClick={handleTestBridge}
+                  className="px-3 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                >
+                  <PlugZap className="w-3.5 h-3.5" />
+                  {testingLlm ? "Đang gọi thử LLM..." : "Test Live LLM Bridge"}
+                </button>
+                {testResult && (
+                  <span
+                    className="text-[11px] font-mono-num truncate"
+                    style={{ color: testResult.ok ? "var(--ok)" : "var(--err)" }}
+                    title={testResult.error ?? testResult.explanation}
+                  >
+                    {testResult.ok
+                      ? `OK · ${testResult.resolved_model} · ${testResult.latency_ms}ms`
+                      : `Lỗi: ${testResult.error}`}
+                  </span>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Scene Optical & Histogram Diagnosis */}
@@ -266,7 +400,7 @@ export const AiMcpHubView: React.FC<Props> = ({
               </div>
               <span
                 className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono-num"
-                style={{ background: "rgba(52, 211, 153, 0.14)", color: "var(--ok)" }}
+                style={{ background: "rgba(52, 211, 153, 0.16)", color: "var(--ok)" }}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
                 Bridge Online · 37421
@@ -274,7 +408,7 @@ export const AiMcpHubView: React.FC<Props> = ({
             </div>
 
             <p className="text-xs leading-relaxed" style={{ color: "var(--ink-2)" }}>
-              Kết nối trực tiếp <strong>Antigravity, Claude Desktop, Cursor hoặc Codex</strong> với T-Photo qua giao thức chuẩn MCP JSON-RPC 2.0 để phân tích ảnh, áp 96 preset, chạy 18 plugin, xử lý hàng loạt bằng Rust Rayon hoặc điều khiển trực tiếp cửa sổ Studio.
+              Kết nối trực tiếp <strong>Antigravity, Claude Desktop, Cursor hoặc Codex</strong> với T-Photo qua giao thức chuẩn MCP JSON-RPC 2.0 để phân tích ảnh, áp {presetCount} preset, chạy {pluginCount} plugin, xử lý hàng loạt bằng Rust Rayon hoặc điều khiển trực tiếp cửa sổ Studio.
             </p>
 
             {mcpInfo && (

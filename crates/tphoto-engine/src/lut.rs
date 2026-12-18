@@ -204,6 +204,117 @@ impl Lut3D {
         })
     }
 
+    /// Parse an Adobe Photoshop / SpeedGrade `.look` XML 3D LUT file (`<LUT><size>` + little-endian hex `f32` `<data>`).
+    pub fn from_look_str(content: &str, fallback_title: &str) -> Result<Self> {
+        fn extract_xml_body<'a>(haystack: &'a str, tag: &str) -> Option<&'a str> {
+            let open = format!("<{tag}>");
+            let close = format!("</{tag}>");
+            let s = haystack.find(&open)? + open.len();
+            let e = haystack[s..].find(&close)? + s;
+            Some(&haystack[s..e])
+        }
+
+        fn hex_nibble(b: u8) -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        }
+
+        let mut cursor = content;
+        let mut last_err: Option<String> = None;
+
+        while let Some(lut_pos) = cursor.find("<LUT>") {
+            let after = &cursor[lut_pos + 5..];
+            let Some(end_pos) = after.find("</LUT>") else {
+                break;
+            };
+            let block = &after[..end_pos];
+            cursor = &after[end_pos + 6..];
+
+            let Some(raw_size) = extract_xml_body(block, "size") else {
+                last_err = Some("Missing <size> inside <LUT> block".to_string());
+                continue;
+            };
+            let size_clean = raw_size.trim().trim_matches('"').trim_matches('\'');
+            let Ok(size) = size_clean.parse::<usize>() else {
+                last_err = Some(format!("Invalid .look <size>: {size_clean}"));
+                continue;
+            };
+            if !(2..=129).contains(&size) {
+                last_err = Some(format!("Unsupported .look LUT size: {size}"));
+                continue;
+            }
+
+            let Some(raw_data) = extract_xml_body(block, "data") else {
+                last_err = Some("Missing <data> inside <LUT> block".to_string());
+                continue;
+            };
+
+            let hex_bytes: Vec<u8> = raw_data.bytes().filter(|b| b.is_ascii_hexdigit()).collect();
+            let expected_floats = size * size * size * 3;
+            let expected_hex = expected_floats * 8;
+
+            if hex_bytes.len() < expected_hex || !hex_bytes.len().is_multiple_of(8) {
+                last_err = Some(format!(
+                    "Unexpected .look hex length: {} bytes (expected {} for size {})",
+                    hex_bytes.len(),
+                    expected_hex,
+                    size
+                ));
+                continue;
+            }
+
+            let mut floats = Vec::with_capacity(expected_floats);
+            let mut valid = true;
+            for chunk in hex_bytes[..expected_hex].as_chunks::<8>().0 {
+                let mut le = [0u8; 4];
+                for i in 0..4 {
+                    let Some(hi) = hex_nibble(chunk[i * 2]) else {
+                        valid = false;
+                        break;
+                    };
+                    let Some(lo) = hex_nibble(chunk[i * 2 + 1]) else {
+                        valid = false;
+                        break;
+                    };
+                    le[i] = (hi << 4) | lo;
+                }
+                if !valid {
+                    break;
+                }
+                let val = f32::from_le_bytes(le);
+                floats.push(if val.is_finite() {
+                    val.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                });
+            }
+
+            if !valid || floats.len() != expected_floats {
+                last_err = Some("Failed decoding little-endian f32 values from .look".to_string());
+                continue;
+            }
+
+            let mut data = Vec::with_capacity(size * size * size);
+            for rgb in floats.as_chunks::<3>().0 {
+                data.push(*rgb);
+            }
+
+            return Ok(Self {
+                title: fallback_title.to_string(),
+                size,
+                data,
+            });
+        }
+
+        Err(EngineError::InvalidLut(last_err.unwrap_or_else(|| {
+            "No valid <LUT> block found in .look file".to_string()
+        })))
+    }
+
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)?;
         let title = path
@@ -217,6 +328,8 @@ impl Lut3D {
             .unwrap_or_default();
         if ext == "3dl" {
             Self::from_3dl_str(&content, title)
+        } else if ext == "look" {
+            Self::from_look_str(&content, title)
         } else {
             Self::from_cube_str(&content, title)
         }

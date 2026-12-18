@@ -1,6 +1,7 @@
 // language: TypeScript, file: src/components/ViewportCanvas.tsx, target: React 19 + WebGL2
 import React, { useEffect, useRef, useState } from "react";
 import {
+  Bandage,
   Check,
   Columns2,
   Crop,
@@ -10,6 +11,10 @@ import {
   Pipette,
   RotateCcw,
   Rows2,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -17,6 +22,7 @@ import type {
   CanvasBackdrop,
   CompareMode,
   DevelopParams,
+  HealSpot,
   LocalMask,
   LutTexturePayload,
 } from "../types/photo";
@@ -38,6 +44,14 @@ interface Props {
   wbPickerActive: boolean;
   onToggleWbPicker: () => void;
   onWbPickAbsolute: (temperature: number, tint: number) => void;
+  healMode: boolean;
+  onToggleHealMode: () => void;
+  onHealSpotsChange: (spots: HealSpot[], commitLabel?: string) => void;
+  quickAiOpen: boolean;
+  onToggleQuickAi: () => void;
+  quickAiBusy: boolean;
+  quickAiModelLabel: string;
+  onQuickAiSubmit: (prompt: string) => Promise<void>;
   backdrop: CanvasBackdrop;
   onBackdropChange: (b: CanvasBackdrop) => void;
   onHistogramUpdate: (h: LiveHistogram) => void;
@@ -56,6 +70,7 @@ const BACKDROP_COLOR: Record<CanvasBackdrop, string> = {
 
 type CropHandle = "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e";
 type MaskHandle = "lin-start" | "lin-end" | "rad-center" | "rad-rx" | "rad-ry" | "sky-horizon";
+type HealDragState = { spotId: string; part: "target" | "source" };
 
 const MIN_CROP_SPAN = 0.08;
 
@@ -71,6 +86,14 @@ export const ViewportCanvas: React.FC<Props> = ({
   wbPickerActive,
   onToggleWbPicker,
   onWbPickAbsolute,
+  healMode,
+  onToggleHealMode,
+  onHealSpotsChange,
+  quickAiOpen,
+  onToggleQuickAi,
+  quickAiBusy,
+  quickAiModelLabel,
+  onQuickAiSubmit,
   backdrop,
   onBackdropChange,
   onHistogramUpdate,
@@ -84,6 +107,10 @@ export const ViewportCanvas: React.FC<Props> = ({
   const engineRef = useRef<WebGLPhotoEngine | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
 
+  const [engineReady, setEngineReady] = useState(false);
+  const [imageLoadedSeq, setImageLoadedSeq] = useState(0);
+  const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 820, h: 620 });
+
   const [zoom, setZoom] = useState<number>(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [panning, setPanning] = useState(false);
@@ -94,6 +121,16 @@ export const ViewportCanvas: React.FC<Props> = ({
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
   const [webglError, setWebglError] = useState<string | null>(null);
   const histTimerRef = useRef<number | null>(null);
+
+  // Spot Healing interactive state
+  const [healRadius, setHealRadius] = useState<number>(0.038);
+  const [healFeather, setHealFeather] = useState<number>(55);
+  const [healSeamless, setHealSeamless] = useState<boolean>(true);
+  const [selectedHealId, setSelectedHealId] = useState<string | null>(null);
+  const healDragRef = useRef<HealDragState | null>(null);
+
+  // Inline Quick AI Director prompt state
+  const [quickPrompt, setQuickPrompt] = useState("");
 
   // Interactive Crop Drag State
   const cropDragRef = useRef<{
@@ -106,62 +143,101 @@ export const ViewportCanvas: React.FC<Props> = ({
   // Interactive Mask Handle Drag State
   const maskDragRef = useRef<MaskHandle | null>(null);
 
-  // Init WebGL2 multi-pass FBO engine once
+  // Track exact container pixel dimensions via ResizeObserver (prevents WKWebView flex aspectRatio collapse!)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 10 && rect.height > 10) {
+        setContainerSize({ w: Math.round(rect.width), h: Math.round(rect.height) });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // Init WebGL2 multi-pass FBO engine reliably on mount (canvas is ALWAYS mounted!)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     try {
-      engineRef.current = new WebGLPhotoEngine(canvas);
+      const eng = new WebGLPhotoEngine(canvas);
+      engineRef.current = eng;
       setWebglError(null);
+      setEngineReady(true);
+      if (imgRef.current) {
+        eng.setImage(imgRef.current);
+      }
     } catch (err) {
       engineRef.current = null;
+      setEngineReady(false);
       setWebglError(err instanceof Error ? err.message : "WebGL2 init failed");
     }
     return () => {
+      if (histTimerRef.current !== null) {
+        window.clearTimeout(histTimerRef.current);
+        histTimerRef.current = null;
+      }
       engineRef.current?.dispose();
       engineRef.current = null;
+      setEngineReady(false);
     };
   }, []);
 
-  // Load source image texture whenever photo changes
+  // Load source image texture whenever active photo changes
   useEffect(() => {
-    if (!imageDataUrl) return;
+    if (!imageDataUrl) {
+      imgRef.current = null;
+      return;
+    }
+    let cancelled = false;
     const img = new Image();
     img.onload = () => {
+      if (cancelled) return;
       imgRef.current = img;
-      setImgSize({ w: img.naturalWidth, h: img.naturalHeight });
-      engineRef.current?.setImage(img);
-      engineRef.current?.setLut3D(lutTexture);
-      engineRef.current?.render(params, compareMode, splitPos, showClipping, cropMode);
+      setImgSize({ w: img.naturalWidth || 1200, h: img.naturalHeight || 800 });
       if (engineRef.current) {
+        engineRef.current.setImage(img);
+        engineRef.current.setLut3D(lutTexture);
+        engineRef.current.render(params, compareMode, splitPos, showClipping, cropMode);
         onHistogramUpdate(engineRef.current.sampleHistogram());
       }
+      setImageLoadedSeq((s) => s + 1);
     };
     img.src = imageDataUrl;
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [imageDataUrl]);
 
-  // Upload 3D LUT texture when active LUT changes
+  // Upload 3D LUT texture whenever active LUT changes or engine becomes ready
   useEffect(() => {
-    if (!engineRef.current) return;
+    if (!engineReady || !engineRef.current) return;
     engineRef.current.setLut3D(lutTexture);
-  }, [lutTexture]);
+  }, [engineReady, lutTexture]);
 
-  // Re-render at 60-120fps whenever Develop params / split / clipping / cropMode change
+  // Re-render at 60-120fps whenever Develop params / split / clipping / cropMode / image load / engine ready change
   useEffect(() => {
     const engine = engineRef.current;
-    if (!engine || !imgRef.current) return;
+    const img = imgRef.current;
+    if (!engineReady || !engine || !img) return;
+    engine.setImage(img);
+    engine.setLut3D(lutTexture);
     engine.render(params, compareMode, splitPos, showClipping, cropMode);
 
     if (histTimerRef.current !== null) {
       window.clearTimeout(histTimerRef.current);
     }
     histTimerRef.current = window.setTimeout(() => {
-      if (engineRef.current) {
+      if (engineRef.current && imgRef.current) {
         onHistogramUpdate(engineRef.current.sampleHistogram());
       }
-    }, 80);
-  }, [params, compareMode, splitPos, showClipping, cropMode, lutTexture, onHistogramUpdate]);
+    }, 60);
+  }, [engineReady, imageLoadedSeq, params, compareMode, splitPos, showClipping, cropMode, lutTexture, onHistogramUpdate]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
@@ -172,16 +248,17 @@ export const ViewportCanvas: React.FC<Props> = ({
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    if (wbPickerActive && canvasRef.current && engineRef.current) {
-      const rect = canvasRef.current.getBoundingClientRect();
-      const vx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
-      const vy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+    if (!canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const vx = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const vy = Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height)));
+
+    if (wbPickerActive && engineRef.current) {
       const patch = engineRef.current.sampleSourcePatchRgb(vx, vy, params.crop, cropMode);
       if (patch) {
         const r = Math.max(0.02, patch.r);
         const g = Math.max(0.02, patch.g);
         const b = Math.max(0.02, patch.b);
-        // Exact analytical inverse of Rust & WebGL2 White Balance gains
         const tRaw = (b - r) / (0.28 * Math.max(0.05, r + b));
         const tClamped = Math.max(-1, Math.min(1, tRaw));
         const avgRB = 0.5 * (r * (1 + 0.28 * tClamped) + b * (1 - 0.28 * tClamped));
@@ -189,6 +266,28 @@ export const ViewportCanvas: React.FC<Props> = ({
         const iClamped = Math.max(-1, Math.min(1, iRaw));
         onWbPickAbsolute(Math.round(tClamped * 100), Math.round(iClamped * 100));
       }
+      return;
+    }
+
+    if (healMode && !cropMode) {
+      // Pick clean nearby donor automatically (flip left if near right border)
+      const offset = Math.max(0.06, healRadius * 2.2);
+      const sx = vx + offset <= 0.96 ? vx + offset : Math.max(0.04, vx - offset);
+      const sy = Math.max(0.04, Math.min(0.96, vy - offset * 0.25));
+      const newSpot: HealSpot = {
+        id: `heal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+        x: Number(vx.toFixed(4)),
+        y: Number(vy.toFixed(4)),
+        source_x: Number(sx.toFixed(4)),
+        source_y: Number(sy.toFixed(4)),
+        radius: healRadius,
+        feather: healFeather,
+        opacity: 100,
+        heal_mode: healSeamless,
+      };
+      const existing = params.heal_spots ?? [];
+      onHealSpotsChange([...existing.slice(-15), newSpot], "Spot Heal · Xoá khuyết điểm");
+      setSelectedHealId(newSpot.id);
       return;
     }
 
@@ -216,6 +315,22 @@ export const ViewportCanvas: React.FC<Props> = ({
       } else if (compareMode === "split-h") {
         setSplitPos(Math.max(0.05, Math.min(0.95, (e.clientY - rect.top) / Math.max(1, rect.height))));
       }
+      return;
+    }
+
+    if (healDragRef.current && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const nx = Number(Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / Math.max(1, rect.width))).toFixed(4));
+      const ny = Number(Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / Math.max(1, rect.height))).toFixed(4));
+      const { spotId, part } = healDragRef.current;
+      const updated = (params.heal_spots ?? []).map((s) =>
+        s.id === spotId
+          ? part === "target"
+            ? { ...s, x: nx, y: ny }
+            : { ...s, source_x: nx, source_y: ny }
+          : s,
+      );
+      onHealSpotsChange(updated);
       return;
     }
 
@@ -299,6 +414,10 @@ export const ViewportCanvas: React.FC<Props> = ({
       cropDragRef.current = null;
       onCropRectChange(params.crop.left, params.crop.top, params.crop.right, params.crop.bottom, true);
     }
+    if (healDragRef.current) {
+      healDragRef.current = null;
+      onHealSpotsChange(params.heal_spots ?? [], "Chỉnh vị trí Spot Heal");
+    }
     maskDragRef.current = null;
   };
 
@@ -322,12 +441,22 @@ export const ViewportCanvas: React.FC<Props> = ({
     setPan({ x: 0, y: 0 });
   };
 
-  // True aspect-aware output dimensions (fixes cropped/rotated aspect distortion!)
+  // True aspect-aware output dimensions + exact pixel stage fitting via ResizeObserver
   const outDims = computeCroppedDimensions(imgSize.w, imgSize.h, params.crop, cropMode);
   const aspectRatio = outDims.width / Math.max(1, outDims.height);
   const rotAspect = outDims.rotW / Math.max(1, outDims.rotH);
 
-  // Compute exact centered normalized crop box for ANY photo aspect ratio (landscape, portrait, or square!)
+  const availW = Math.max(160, containerSize.w - 48);
+  const availH = Math.max(160, containerSize.h - (quickAiOpen ? 148 : 96));
+  let stageW = availW;
+  let stageH = stageW / Math.max(0.05, aspectRatio);
+  if (stageH > availH) {
+    stageH = availH;
+    stageW = stageH * aspectRatio;
+  }
+  stageW = Math.max(80, Math.round(stageW));
+  stageH = Math.max(80, Math.round(stageH));
+
   const applyAspectPreset = (targetRatio: number | null) => {
     if (targetRatio === null) {
       onCropRectChange(0, 0, 1, 1, true);
@@ -349,6 +478,14 @@ export const ViewportCanvas: React.FC<Props> = ({
   const ct = params.crop.top * 100;
   const cw = (params.crop.right - params.crop.left) * 100;
   const ch = (params.crop.bottom - params.crop.top) * 100;
+  const healSpots = params.heal_spots ?? [];
+
+  const submitQuickAi = async () => {
+    const q = quickPrompt.trim();
+    if (!q || quickAiBusy) return;
+    await onQuickAiSubmit(q);
+    setQuickPrompt("");
+  };
 
   return (
     <div
@@ -369,8 +506,55 @@ export const ViewportCanvas: React.FC<Props> = ({
         </div>
       )}
 
+      {/* Inline Quick AI Director Floating Bar inside Develop Mode (⌘K) */}
+      {quickAiOpen && (
+        <div
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-30 w-[min(560px,calc(100%-32px))] px-3 py-2 rounded-2xl flex items-center gap-2 glass-panel"
+          style={{ border: "1px solid var(--accent-soft-hover)" }}
+        >
+          <Sparkles className="w-4 h-4 shrink-0" style={{ color: "var(--accent-text)" }} />
+          <input
+            type="text"
+            autoFocus
+            value={quickPrompt}
+            onChange={(e) => setQuickPrompt(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submitQuickAi();
+              if (e.key === "Escape") onToggleQuickAi();
+            }}
+            placeholder="Nhập lệnh AI trực tiếp (VD: nét căng HD, màu phim Đà Lạt ấm nhẹ, mịn da...)"
+            className="flex-1 bg-transparent text-xs outline-none"
+            style={{ color: "var(--ink-1)" }}
+          />
+          <span
+            className="text-[10px] font-mono-num px-1.5 py-0.5 rounded-md shrink-0 hidden sm:inline"
+            style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+          >
+            {quickAiModelLabel}
+          </span>
+          <button
+            type="button"
+            disabled={quickAiBusy || !quickPrompt.trim()}
+            onClick={submitQuickAi}
+            className="px-2.5 py-1 rounded-lg text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40"
+            style={{ background: "var(--accent)", color: "#FFFFFF" }}
+          >
+            <Send className="w-3 h-3" /> {quickAiBusy ? "..." : "Áp"}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleQuickAi}
+            className="p-1 rounded-lg cursor-pointer"
+            style={{ color: "var(--ink-3)" }}
+            title="Đóng thanh AI (Esc)"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Top Floating Status Pill */}
-      {(hoverPresetName || wbPickerActive || cropMode || compareMode !== "off") && !webglError && (
+      {!quickAiOpen && (hoverPresetName || wbPickerActive || cropMode || healMode || compareMode !== "off") && !webglError && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 glass-pill text-xs">
           {hoverPresetName && (
             <span style={{ color: "var(--accent-text)" }}>
@@ -382,12 +566,17 @@ export const ViewportCanvas: React.FC<Props> = ({
               Chấm vùng xám/trắng trung tính (5×5 nguồn gốc) để cân bằng trắng · Esc để thoát
             </span>
           )}
-          {cropMode && !wbPickerActive && !hoverPresetName && (
+          {healMode && !wbPickerActive && !hoverPresetName && (
+            <span style={{ color: "var(--accent-text)" }}>
+              Spot Healing ({healSpots.length}) — Bấm vào mụn/vật thừa để xoá, kéo vòng tròn để chỉnh vùng lấy mẫu
+            </span>
+          )}
+          {cropMode && !wbPickerActive && !hoverPresetName && !healMode && (
             <span style={{ color: "var(--accent-text)" }}>
               Chế độ Cắt ảnh — Kéo 8 góc/cạnh hoặc chọn tỷ lệ bên dưới · Enter để áp dụng
             </span>
           )}
-          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && (
+          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && !healMode && (
             <span style={{ color: "var(--ink-2)" }}>
               {compareMode === "before"
                 ? "Ảnh gốc (Before)"
@@ -399,350 +588,511 @@ export const ViewportCanvas: React.FC<Props> = ({
         </div>
       )}
 
-      {/* Main WebGL2 Viewport Stage */}
-      {imageDataUrl ? (
-        <div
-          className="relative flex items-center justify-center"
+      {/* Main WebGL2 Viewport Stage — <canvas> is ALWAYS mounted so WebGLPhotoEngine initializes reliably! */}
+      <div
+        className="relative flex items-center justify-center shrink-0"
+        style={{
+          width: `${stageW}px`,
+          height: `${stageH}px`,
+          transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+          transition: panning ? "none" : "transform 0.08s ease-out",
+          opacity: imageDataUrl ? 1 : 0,
+          pointerEvents: imageDataUrl ? "auto" : "none",
+        }}
+      >
+        <canvas
+          ref={canvasRef}
+          onPointerDown={handleCanvasPointerDown}
+          onPointerMove={handleCanvasPointerMove}
+          onPointerUp={() => setPanning(false)}
+          className="w-full h-full block rounded-sm"
           style={{
-            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
-            transition: panning ? "none" : "transform 0.08s ease-out",
-            maxWidth: "calc(100% - 48px)",
-            maxHeight: "calc(100% - 88px)",
-            aspectRatio: `${aspectRatio}`,
+            cursor: wbPickerActive || healMode
+              ? "crosshair"
+              : zoom > 1.02 && !cropMode
+                ? panning
+                  ? "grabbing"
+                  : "grab"
+                : "default",
           }}
-        >
-          <canvas
-            ref={canvasRef}
-            onPointerDown={handleCanvasPointerDown}
-            onPointerMove={handleCanvasPointerMove}
-            onPointerUp={() => setPanning(false)}
-            className="w-full h-full block rounded-sm"
-            style={{
-              cursor: wbPickerActive ? "crosshair" : zoom > 1.02 && !cropMode ? (panning ? "grabbing" : "grab") : "default",
-            }}
-          />
+        />
 
-          {/* Interactive Split-Screen Before/After Draggable Divider */}
-          {(compareMode === "split-v" || compareMode === "split-h") && !cropMode && (
-            <>
+        {/* Interactive Spot Healing Pins (Target + Source Donor Circles) */}
+        {healMode && !cropMode && healSpots.length > 0 && (
+          <div className="absolute inset-0 z-20 pointer-events-none">
+            <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+              {healSpots.map((spot) => (
+                <line
+                  key={`line-${spot.id}`}
+                  x1={spot.x * 100}
+                  y1={spot.y * 100}
+                  x2={spot.source_x * 100}
+                  y2={spot.source_y * 100}
+                  stroke={selectedHealId === spot.id ? "rgba(244,63,94,0.9)" : "rgba(255,255,255,0.6)"}
+                  strokeDasharray="1.6 1.6"
+                  strokeWidth="0.35"
+                />
+              ))}
+            </svg>
+            {healSpots.map((spot) => {
+              const rxPct = (spot.radius / Math.max(0.1, aspectRatio)) * 100;
+              const ryPct = spot.radius * 100;
+              const isSel = selectedHealId === spot.id;
+              return (
+                <React.Fragment key={spot.id}>
+                  {/* Target Circle */}
+                  <div
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setSelectedHealId(spot.id);
+                      healDragRef.current = { spotId: spot.id, part: "target" };
+                    }}
+                    title="Kéo vùng cần xoá"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-move flex items-center justify-center"
+                    style={{
+                      left: `${spot.x * 100}%`,
+                      top: `${spot.y * 100}%`,
+                      width: `${Math.max(2.6, rxPct * 2)}%`,
+                      height: `${Math.max(2.6, ryPct * 2)}%`,
+                      border: `1.5px solid ${isSel ? "#F43F5E" : "#FFFFFF"}`,
+                      background: isSel ? "rgba(244,63,94,0.12)" : "transparent",
+                    }}
+                  >
+                    {isSel && (
+                      <button
+                        type="button"
+                        onPointerDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onHealSpotsChange(
+                            healSpots.filter((s) => s.id !== spot.id),
+                            "Xoá điểm Spot Heal",
+                          );
+                          setSelectedHealId(null);
+                        }}
+                        className="absolute -top-2.5 -right-2.5 w-4 h-4 rounded-full flex items-center justify-center cursor-pointer"
+                        style={{ background: "#F43F5E", color: "#FFFFFF" }}
+                        title="Xoá điểm này"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    )}
+                  </div>
+                  {/* Donor Source Circle */}
+                  <div
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      setSelectedHealId(spot.id);
+                      healDragRef.current = { spotId: spot.id, part: "source" };
+                    }}
+                    title="Kéo vùng mẫu thay thế (Donor)"
+                    className="absolute -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-grab"
+                    style={{
+                      left: `${spot.source_x * 100}%`,
+                      top: `${spot.source_y * 100}%`,
+                      width: `${Math.max(2.2, rxPct * 2)}%`,
+                      height: `${Math.max(2.2, ryPct * 2)}%`,
+                      border: `1.5px dashed ${isSel ? "#34D399" : "rgba(255,255,255,0.7)"}`,
+                    }}
+                  />
+                </React.Fragment>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Interactive Split-Screen Before/After Draggable Divider */}
+        {(compareMode === "split-v" || compareMode === "split-h") && !cropMode && (
+          <>
+            <div
+              onPointerDown={(e) => {
+                e.stopPropagation();
+                setDraggingSplit(true);
+              }}
+              className="absolute z-20 flex items-center justify-center"
+              style={
+                compareMode === "split-v"
+                  ? {
+                      left: `${splitPos * 100}%`,
+                      top: 0,
+                      bottom: 0,
+                      width: "18px",
+                      transform: "translateX(-50%)",
+                      cursor: "ew-resize",
+                    }
+                  : {
+                      top: `${splitPos * 100}%`,
+                      left: 0,
+                      right: 0,
+                      height: "18px",
+                      transform: "translateY(-50%)",
+                      cursor: "ns-resize",
+                    }
+              }
+            >
               <div
-                onPointerDown={(e) => {
-                  e.stopPropagation();
-                  setDraggingSplit(true);
-                }}
-                className="absolute z-20 flex items-center justify-center"
                 style={
                   compareMode === "split-v"
-                    ? {
-                        left: `${splitPos * 100}%`,
-                        top: 0,
-                        bottom: 0,
-                        width: "18px",
-                        transform: "translateX(-50%)",
-                        cursor: "ew-resize",
-                      }
-                    : {
-                        top: `${splitPos * 100}%`,
-                        left: 0,
-                        right: 0,
-                        height: "18px",
-                        transform: "translateY(-50%)",
-                        cursor: "ns-resize",
-                      }
+                    ? { width: "1.5px", height: "100%", background: "rgba(255,255,255,0.88)" }
+                    : { height: "1.5px", width: "100%", background: "rgba(255,255,255,0.88)" }
                 }
-              >
-                <div
-                  style={
-                    compareMode === "split-v"
-                      ? { width: "1.5px", height: "100%", background: "rgba(255,255,255,0.88)" }
-                      : { height: "1.5px", width: "100%", background: "rgba(255,255,255,0.88)" }
-                  }
-                />
-                <div
-                  className="absolute w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold"
-                  style={{
-                    background: "rgba(15, 17, 22, 0.84)",
-                    border: "1.5px solid rgba(255,255,255,0.88)",
-                    color: "#FFFFFF",
-                  }}
-                >
-                  {compareMode === "split-v" ? "↔" : "↕"}
-                </div>
-              </div>
-              <span
-                className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded text-[10px] font-medium pointer-events-none"
-                style={{ background: "rgba(0,0,0,0.58)", color: "#F8FAFC" }}
-              >
-                BEFORE
-              </span>
-              <span
-                className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded text-[10px] font-medium pointer-events-none"
-                style={{ background: "rgba(244,63,94,0.72)", color: "#FFFFFF" }}
-              >
-                AFTER
-              </span>
-            </>
-          )}
-
-          {/* Lightroom Interactive 8-Handle Draggable Crop Box */}
-          {cropMode && (
-            <div className="absolute inset-0 z-20 select-none">
-              {/* Darkened Exterior Mask (4 bands around active crop box) */}
-              <div className="absolute left-0 right-0 top-0 pointer-events-none" style={{ height: `${ct}%`, background: "rgba(0,0,0,0.58)" }} />
-              <div className="absolute left-0 right-0 bottom-0 pointer-events-none" style={{ top: `${ct + ch}%`, background: "rgba(0,0,0,0.58)" }} />
-              <div className="absolute left-0 pointer-events-none" style={{ top: `${ct}%`, height: `${ch}%`, width: `${cl}%`, background: "rgba(0,0,0,0.58)" }} />
-              <div className="absolute right-0 pointer-events-none" style={{ top: `${ct}%`, height: `${ch}%`, left: `${cl + cw}%`, background: "rgba(0,0,0,0.58)" }} />
-
-              {/* Draggable Crop Box */}
+              />
               <div
-                onPointerDown={(e) => startCropDrag("move", e)}
-                className="absolute cursor-move"
+                className="absolute w-6 h-6 rounded-full flex items-center justify-center text-[10px] font-bold"
                 style={{
-                  left: `${cl}%`,
-                  top: `${ct}%`,
-                  width: `${cw}%`,
-                  height: `${ch}%`,
-                  border: "1.5px solid rgba(255,255,255,0.92)",
+                  background: "rgba(15, 17, 22, 0.84)",
+                  border: "1.5px solid rgba(255,255,255,0.88)",
+                  color: "#FFFFFF",
                 }}
               >
-                {/* Rule-of-Thirds Grid Inside Crop Box */}
-                <svg className="w-full h-full pointer-events-none" viewBox="0 0 100 100" preserveAspectRatio="none">
-                  <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
-                  <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
-                  <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
-                  <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
-                </svg>
-
-                {/* 4 Corner Handles */}
-                {(
-                  [
-                    ["nw", "-top-1.5 -left-1.5 cursor-nwse-resize"],
-                    ["ne", "-top-1.5 -right-1.5 cursor-nesw-resize"],
-                    ["sw", "-bottom-1.5 -left-1.5 cursor-nesw-resize"],
-                    ["se", "-bottom-1.5 -right-1.5 cursor-nwse-resize"],
-                  ] as const
-                ).map(([h, cls]) => (
-                  <div
-                    key={h}
-                    onPointerDown={(e) => startCropDrag(h, e)}
-                    className={`absolute w-3.5 h-3.5 rounded-sm ${cls}`}
-                    style={{ background: "var(--accent)", border: "1.5px solid #FFFFFF" }}
-                  />
-                ))}
-
-                {/* 4 Edge Handles */}
-                {(
-                  [
-                    ["n", "-top-1 left-1/2 -translate-x-1/2 w-7 h-2 cursor-ns-resize"],
-                    ["s", "-bottom-1 left-1/2 -translate-x-1/2 w-7 h-2 cursor-ns-resize"],
-                    ["w", "-left-1 top-1/2 -translate-y-1/2 w-2 h-7 cursor-ew-resize"],
-                    ["e", "-right-1 top-1/2 -translate-y-1/2 w-2 h-7 cursor-ew-resize"],
-                  ] as const
-                ).map(([h, cls]) => (
-                  <div
-                    key={h}
-                    onPointerDown={(e) => startCropDrag(h, e)}
-                    className={`absolute rounded-full ${cls}`}
-                    style={{ background: "#FFFFFF", border: "1px solid var(--accent)" }}
-                  />
-                ))}
+                {compareMode === "split-v" ? "↔" : "↕"}
               </div>
             </div>
-          )}
+            <span
+              className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded text-[10px] font-medium pointer-events-none"
+              style={{ background: "rgba(0,0,0,0.62)", color: "#F8FAFC" }}
+            >
+              BEFORE
+            </span>
+            <span
+              className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded text-[10px] font-medium pointer-events-none"
+              style={{ background: "rgba(244,63,94,0.80)", color: "#FFFFFF" }}
+            >
+              AFTER
+            </span>
+          </>
+        )}
 
-          {/* Interactive Local Mask Overlay Pins (Linear / Radial / Subject / Sky Horizon) */}
-          {!cropMode && !wbPickerActive && activeMask && activeMask.enabled && (
-            <div className="absolute inset-0 z-10 pointer-events-none">
-              {activeMask.shape.type === "linear_gradient" && (
-                <>
-                  <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    <line
-                      x1={activeMask.shape.start_x * 100}
-                      y1={activeMask.shape.start_y * 100}
-                      x2={activeMask.shape.end_x * 100}
-                      y2={activeMask.shape.end_y * 100}
-                      stroke="rgba(244,63,94,0.85)"
-                      strokeDasharray="2 2"
-                      strokeWidth="0.45"
-                    />
-                  </svg>
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "lin-start";
-                    }}
-                    title="Kéo điểm bắt đầu Linear Mask (100%)"
-                    className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-grab"
-                    style={{
-                      left: `${activeMask.shape.start_x * 100}%`,
-                      top: `${activeMask.shape.start_y * 100}%`,
-                      background: "var(--accent)",
-                      border: "2px solid #FFFFFF",
-                    }}
-                  />
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "lin-end";
-                    }}
-                    title="Kéo điểm kết thúc Linear Mask (0%)"
-                    className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-grab"
-                    style={{
-                      left: `${activeMask.shape.end_x * 100}%`,
-                      top: `${activeMask.shape.end_y * 100}%`,
-                      background: "rgba(15,17,22,0.8)",
-                      border: "2px solid #FFFFFF",
-                    }}
-                  />
-                </>
-              )}
+        {/* Lightroom Interactive 8-Handle Draggable Crop Box */}
+        {cropMode && (
+          <div className="absolute inset-0 z-20 select-none">
+            <div className="absolute left-0 right-0 top-0 pointer-events-none" style={{ height: `${ct}%`, background: "rgba(0,0,0,0.58)" }} />
+            <div className="absolute left-0 right-0 bottom-0 pointer-events-none" style={{ top: `${ct + ch}%`, background: "rgba(0,0,0,0.58)" }} />
+            <div className="absolute left-0 pointer-events-none" style={{ top: `${ct}%`, height: `${ch}%`, width: `${cl}%`, background: "rgba(0,0,0,0.58)" }} />
+            <div className="absolute right-0 pointer-events-none" style={{ top: `${ct}%`, height: `${ch}%`, left: `${cl + cw}%`, background: "rgba(0,0,0,0.58)" }} />
 
-              {activeMask.shape.type === "radial_gradient" && (
-                <>
-                  <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    <ellipse
-                      cx={activeMask.shape.center_x * 100}
-                      cy={activeMask.shape.center_y * 100}
-                      rx={activeMask.shape.radius_x * 100}
-                      ry={activeMask.shape.radius_y * 100}
-                      fill="none"
-                      stroke="rgba(244,63,94,0.82)"
-                      strokeDasharray="2 2"
-                      strokeWidth="0.45"
-                    />
-                  </svg>
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "rad-center";
-                    }}
-                    title="Kéo tâm Radial Mask"
-                    className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-move"
-                    style={{
-                      left: `${activeMask.shape.center_x * 100}%`,
-                      top: `${activeMask.shape.center_y * 100}%`,
-                      background: "var(--accent)",
-                      border: "2px solid #FFFFFF",
-                    }}
-                  />
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "rad-rx";
-                    }}
-                    title="Kéo bán kính ngang"
-                    className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ew-resize"
-                    style={{
-                      left: `${Math.min(98, (activeMask.shape.center_x + activeMask.shape.radius_x) * 100)}%`,
-                      top: `${activeMask.shape.center_y * 100}%`,
-                      background: "#FFFFFF",
-                      border: "1.5px solid var(--accent)",
-                    }}
-                  />
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "rad-ry";
-                    }}
-                    title="Kéo bán kính dọc"
-                    className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ns-resize"
-                    style={{
-                      left: `${activeMask.shape.center_x * 100}%`,
-                      top: `${Math.min(98, (activeMask.shape.center_y + activeMask.shape.radius_y) * 100)}%`,
-                      background: "#FFFFFF",
-                      border: "1.5px solid var(--accent)",
-                    }}
-                  />
-                </>
-              )}
+            <div
+              onPointerDown={(e) => startCropDrag("move", e)}
+              className="absolute cursor-move"
+              style={{
+                left: `${cl}%`,
+                top: `${ct}%`,
+                width: `${cw}%`,
+                height: `${ch}%`,
+                border: "1.5px solid rgba(255,255,255,0.92)",
+              }}
+            >
+              <svg className="w-full h-full pointer-events-none" viewBox="0 0 100 100" preserveAspectRatio="none">
+                <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
+                <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
+                <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
+                <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(255,255,255,0.42)" strokeWidth="0.4" />
+              </svg>
 
-              {activeMask.shape.type === "subject_radial" && (
-                <>
-                  <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                    <ellipse
-                      cx={activeMask.shape.center_x * 100}
-                      cy={activeMask.shape.center_y * 100}
-                      rx={activeMask.shape.radius * 100}
-                      ry={activeMask.shape.radius * 120}
-                      fill="none"
-                      stroke="rgba(52,211,153,0.82)"
-                      strokeDasharray="2 2"
-                      strokeWidth="0.45"
-                    />
-                  </svg>
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "rad-center";
-                    }}
-                    title="Kéo tâm Subject Mask"
-                    className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-move"
-                    style={{
-                      left: `${activeMask.shape.center_x * 100}%`,
-                      top: `${activeMask.shape.center_y * 100}%`,
-                      background: "var(--ok)",
-                      border: "2px solid #FFFFFF",
-                    }}
-                  />
-                  <div
-                    onPointerDown={(e) => {
-                      e.stopPropagation();
-                      maskDragRef.current = "rad-rx";
-                    }}
-                    title="Kéo kích thước vùng Subject"
-                    className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ew-resize"
-                    style={{
-                      left: `${Math.min(98, (activeMask.shape.center_x + activeMask.shape.radius) * 100)}%`,
-                      top: `${activeMask.shape.center_y * 100}%`,
-                      background: "#FFFFFF",
-                      border: "1.5px solid var(--ok)",
-                    }}
-                  />
-                </>
-              )}
+              {(
+                [
+                  ["nw", "-top-1.5 -left-1.5 cursor-nwse-resize"],
+                  ["ne", "-top-1.5 -right-1.5 cursor-nesw-resize"],
+                  ["sw", "-bottom-1.5 -left-1.5 cursor-nesw-resize"],
+                  ["se", "-bottom-1.5 -right-1.5 cursor-nwse-resize"],
+                ] as const
+              ).map(([h, cls]) => (
+                <div
+                  key={h}
+                  onPointerDown={(e) => startCropDrag(h, e)}
+                  className={`absolute w-3.5 h-3.5 rounded-sm ${cls}`}
+                  style={{ background: "var(--accent)", border: "1.5px solid #FFFFFF" }}
+                />
+              ))}
 
-              {activeMask.shape.type === "sky_auto" && (
+              {(
+                [
+                  ["n", "-top-1 left-1/2 -translate-x-1/2 w-7 h-2 cursor-ns-resize"],
+                  ["s", "-bottom-1 left-1/2 -translate-x-1/2 w-7 h-2 cursor-ns-resize"],
+                  ["w", "-left-1 top-1/2 -translate-y-1/2 w-2 h-7 cursor-ew-resize"],
+                  ["e", "-right-1 top-1/2 -translate-y-1/2 w-2 h-7 cursor-ew-resize"],
+                ] as const
+              ).map(([h, cls]) => (
+                <div
+                  key={h}
+                  onPointerDown={(e) => startCropDrag(h, e)}
+                  className={`absolute rounded-full ${cls}`}
+                  style={{ background: "#FFFFFF", border: "1px solid var(--accent)" }}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Interactive Local Mask Overlay Pins */}
+        {!cropMode && !wbPickerActive && !healMode && activeMask && activeMask.enabled && (
+          <div className="absolute inset-0 z-10 pointer-events-none">
+            {activeMask.shape.type === "linear_gradient" && (
+              <>
+                <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <line
+                    x1={activeMask.shape.start_x * 100}
+                    y1={activeMask.shape.start_y * 100}
+                    x2={activeMask.shape.end_x * 100}
+                    y2={activeMask.shape.end_y * 100}
+                    stroke="rgba(244,63,94,0.85)"
+                    strokeDasharray="2 2"
+                    strokeWidth="0.45"
+                  />
+                </svg>
                 <div
                   onPointerDown={(e) => {
                     e.stopPropagation();
-                    maskDragRef.current = "sky-horizon";
+                    maskDragRef.current = "lin-start";
                   }}
-                  title="Kéo đường chân trời AI Sky Mask"
-                  className="absolute left-0 right-0 h-4 -translate-y-1/2 flex items-center justify-center pointer-events-auto cursor-ns-resize"
-                  style={{ top: `${activeMask.shape.horizon_y * 100}%` }}
-                >
-                  <div className="w-full h-px" style={{ background: "rgba(56,189,248,0.85)" }} />
-                  <span
-                    className="absolute px-2 py-0.5 rounded-full text-[9px] font-mono-num"
-                    style={{ background: "rgba(15,17,22,0.82)", color: "#38BDF8", border: "1px solid rgba(56,189,248,0.6)" }}
-                  >
-                    Sky Horizon {Math.round(activeMask.shape.horizon_y * 100)}%
-                  </span>
-                </div>
-              )}
-            </div>
-          )}
+                  title="Kéo điểm bắt đầu Linear Mask (100%)"
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-grab"
+                  style={{
+                    left: `${activeMask.shape.start_x * 100}%`,
+                    top: `${activeMask.shape.start_y * 100}%`,
+                    background: "var(--accent)",
+                    border: "2px solid #FFFFFF",
+                  }}
+                />
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "lin-end";
+                  }}
+                  title="Kéo điểm kết thúc Linear Mask (0%)"
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-grab"
+                  style={{
+                    left: `${activeMask.shape.end_x * 100}%`,
+                    top: `${activeMask.shape.end_y * 100}%`,
+                    background: "rgba(15,17,22,0.8)",
+                    border: "2px solid #FFFFFF",
+                  }}
+                />
+              </>
+            )}
 
-          {/* Optional Rule-of-Thirds Overlay outside Crop Mode */}
-          {showGrid && !cropMode && (
-            <div className="absolute inset-0 pointer-events-none">
-              <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-                <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
-                <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
-                <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
-                <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
-              </svg>
-            </div>
-          )}
-        </div>
-      ) : (
-        <div className="text-center space-y-2" style={{ color: "var(--ink-3)" }}>
+            {activeMask.shape.type === "radial_gradient" && (
+              <>
+                <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <ellipse
+                    cx={activeMask.shape.center_x * 100}
+                    cy={activeMask.shape.center_y * 100}
+                    rx={activeMask.shape.radius_x * 100}
+                    ry={activeMask.shape.radius_y * 100}
+                    fill="none"
+                    stroke="rgba(244,63,94,0.82)"
+                    strokeDasharray="2 2"
+                    strokeWidth="0.45"
+                  />
+                </svg>
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "rad-center";
+                  }}
+                  title="Kéo tâm Radial Mask"
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-move"
+                  style={{
+                    left: `${activeMask.shape.center_x * 100}%`,
+                    top: `${activeMask.shape.center_y * 100}%`,
+                    background: "var(--accent)",
+                    border: "2px solid #FFFFFF",
+                  }}
+                />
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "rad-rx";
+                  }}
+                  title="Kéo bán kính ngang"
+                  className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ew-resize"
+                  style={{
+                    left: `${Math.min(98, (activeMask.shape.center_x + activeMask.shape.radius_x) * 100)}%`,
+                    top: `${activeMask.shape.center_y * 100}%`,
+                    background: "#FFFFFF",
+                    border: "1.5px solid var(--accent)",
+                  }}
+                />
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "rad-ry";
+                  }}
+                  title="Kéo bán kính dọc"
+                  className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ns-resize"
+                  style={{
+                    left: `${activeMask.shape.center_x * 100}%`,
+                    top: `${Math.min(98, (activeMask.shape.center_y + activeMask.shape.radius_y) * 100)}%`,
+                    background: "#FFFFFF",
+                    border: "1.5px solid var(--accent)",
+                  }}
+                />
+              </>
+            )}
+
+            {activeMask.shape.type === "subject_radial" && (
+              <>
+                <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+                  <ellipse
+                    cx={activeMask.shape.center_x * 100}
+                    cy={activeMask.shape.center_y * 100}
+                    rx={activeMask.shape.radius * 100}
+                    ry={activeMask.shape.radius * 120}
+                    fill="none"
+                    stroke="rgba(52,211,153,0.82)"
+                    strokeDasharray="2 2"
+                    strokeWidth="0.45"
+                  />
+                </svg>
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "rad-center";
+                  }}
+                  title="Kéo tâm Subject Mask"
+                  className="absolute w-3.5 h-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-move"
+                  style={{
+                    left: `${activeMask.shape.center_x * 100}%`,
+                    top: `${activeMask.shape.center_y * 100}%`,
+                    background: "var(--ok)",
+                    border: "2px solid #FFFFFF",
+                  }}
+                />
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    maskDragRef.current = "rad-rx";
+                  }}
+                  title="Kéo kích thước vùng Subject"
+                  className="absolute w-2.5 h-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full pointer-events-auto cursor-ew-resize"
+                  style={{
+                    left: `${Math.min(98, (activeMask.shape.center_x + activeMask.shape.radius) * 100)}%`,
+                    top: `${activeMask.shape.center_y * 100}%`,
+                    background: "#FFFFFF",
+                    border: "1.5px solid var(--ok)",
+                  }}
+                />
+              </>
+            )}
+
+            {activeMask.shape.type === "sky_auto" && (
+              <div
+                onPointerDown={(e) => {
+                  e.stopPropagation();
+                  maskDragRef.current = "sky-horizon";
+                }}
+                title="Kéo đường chân trời AI Sky Mask"
+                className="absolute left-0 right-0 h-4 -translate-y-1/2 flex items-center justify-center pointer-events-auto cursor-ns-resize"
+                style={{ top: `${activeMask.shape.horizon_y * 100}%` }}
+              >
+                <div className="w-full h-px" style={{ background: "rgba(56,189,248,0.85)" }} />
+                <span
+                  className="absolute px-2 py-0.5 rounded-full text-[9px] font-mono-num"
+                  style={{ background: "rgba(15,17,22,0.82)", color: "#38BDF8", border: "1px solid rgba(56,189,248,0.6)" }}
+                >
+                  Sky Horizon {Math.round(activeMask.shape.horizon_y * 100)}%
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Optional Rule-of-Thirds Overlay */}
+        {showGrid && !cropMode && (
+          <div className="absolute inset-0 pointer-events-none">
+            <svg className="w-full h-full" viewBox="0 0 100 100" preserveAspectRatio="none">
+              <line x1="33.33" y1="0" x2="33.33" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
+              <line x1="66.66" y1="0" x2="66.66" y2="100" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
+              <line x1="0" y1="33.33" x2="100" y2="33.33" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
+              <line x1="0" y1="66.66" x2="100" y2="66.66" stroke="rgba(255,255,255,0.42)" strokeWidth="0.35" />
+            </svg>
+          </div>
+        )}
+      </div>
+
+      {/* Empty State Overlay (does NOT unmount canvas!) */}
+      {!imageDataUrl && (
+        <div className="absolute inset-0 flex flex-col items-center justify-center text-center space-y-2 pointer-events-none" style={{ color: "var(--ink-3)" }}>
           <p className="text-sm">Chọn một bức ảnh từ Thư viện hoặc kéo thả ảnh vào đây</p>
           <p className="text-xs">Hỗ trợ JPG · PNG · WebP · TIFF · HEIC · Camera RAW (DNG / CR3 / NEF / ARW / RAF)</p>
         </div>
       )}
 
-      {/* Aspect-Aware Interactive Crop Bar when Crop Mode is active */}
+      {/* Spot Healing Controls Bar */}
+      {healMode && !cropMode && (
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-1.5 glass-pill text-xs">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setHealSeamless(true)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: healSeamless ? "var(--accent-soft)" : "var(--control-bg)",
+                color: healSeamless ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              Heal
+            </button>
+            <button
+              type="button"
+              onClick={() => setHealSeamless(false)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: !healSeamless ? "var(--accent-soft)" : "var(--control-bg)",
+                color: !healSeamless ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              Clone
+            </button>
+          </div>
+          <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Cỡ
+            <input
+              type="range"
+              className="lr-slider w-16"
+              min={10}
+              max={120}
+              value={Math.round(healRadius * 1000)}
+              onChange={(e) => setHealRadius(Number(e.target.value) / 1000)}
+            />
+          </label>
+          <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Mềm
+            <input
+              type="range"
+              className="lr-slider w-14"
+              min={10}
+              max={100}
+              value={healFeather}
+              onChange={(e) => setHealFeather(Number(e.target.value))}
+            />
+          </label>
+          {healSpots.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                onHealSpotsChange([], "Xoá tất cả Spot Heal");
+                setSelectedHealId(null);
+              }}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] cursor-pointer"
+              style={{ background: "rgba(239,68,68,0.18)", color: "#FCA5A5" }}
+              title="Xoá hết các điểm Heal"
+            >
+              <Trash2 className="w-3 h-3" /> Xoá ({healSpots.length})
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={onToggleHealMode}
+            className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer"
+            style={{ background: "var(--accent)", color: "#FFFFFF" }}
+          >
+            <Check className="w-3 h-3" /> Xong
+          </button>
+        </div>
+      )}
+
+      {/* Aspect-Aware Interactive Crop Bar */}
       {cropMode && (
         <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-1.5 px-3 py-1.5 glass-pill text-xs">
           <span className="text-[11px] mr-0.5" style={{ color: "var(--ink-2)" }}>Tỷ lệ:</span>
@@ -832,6 +1182,26 @@ export const ViewportCanvas: React.FC<Props> = ({
         </button>
         <button
           type="button"
+          onClick={onToggleHealMode}
+          title="Xoá khuyết điểm / vật thừa Spot Healing (Phím H)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors relative"
+          style={{
+            background: healMode ? "var(--accent-soft)" : "transparent",
+            color: healMode ? "var(--accent-text)" : "var(--ink-2)",
+          }}
+        >
+          <Bandage className="w-3.5 h-3.5" />
+          {healSpots.length > 0 && (
+            <span
+              className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full text-[8px] font-mono-num flex items-center justify-center"
+              style={{ background: "var(--accent)", color: "#FFFFFF" }}
+            >
+              {healSpots.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
           onClick={onToggleCropMode}
           title="Cắt ảnh & Xoay thẳng (Phím R)"
           className="p-1.5 rounded-full cursor-pointer transition-colors"
@@ -853,6 +1223,18 @@ export const ViewportCanvas: React.FC<Props> = ({
           }}
         >
           <Grid3x3 className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleQuickAi}
+          title="Thanh lệnh AI Director trực tiếp (⌘K)"
+          className="px-2 py-1 rounded-full flex items-center gap-1 text-[11px] font-medium cursor-pointer transition-colors"
+          style={{
+            background: quickAiOpen ? "var(--accent)" : "var(--accent-soft)",
+            color: quickAiOpen ? "#FFFFFF" : "var(--accent-text)",
+          }}
+        >
+          <Sparkles className="w-3 h-3" /> AI
         </button>
 
         <div className="w-px h-4 mx-1" style={{ background: "var(--hairline-strong)" }} />

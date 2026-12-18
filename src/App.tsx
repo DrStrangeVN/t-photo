@@ -13,6 +13,7 @@ import {
   type DevelopParams,
   type ImageAnalysis,
   type LlmConfig,
+  type LlmDiscoveryResult,
   type LocalLutFile,
   type LutTexturePayload,
   type McpHubInfo,
@@ -97,6 +98,9 @@ const MainStudioApp: React.FC = () => {
   const [showClipping, setShowClipping] = useState(false);
   const [cropMode, setCropMode] = useState(false);
   const [wbPickerActive, setWbPickerActive] = useState(false);
+  const [healMode, setHealMode] = useState(false);
+  const [quickAiOpen, setQuickAiOpen] = useState(false);
+  const [quickAiBusy, setQuickAiBusy] = useState(false);
   const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
   const [upscale2xPhotos, setUpscale2xPhotos] = useState<Record<string, boolean>>({});
   const [showLeftDock, setShowLeftDock] = useState(true);
@@ -104,9 +108,16 @@ const MainStudioApp: React.FC = () => {
   const [showFilmstrip, setShowFilmstrip] = useState(true);
   const [histogram, setHistogram] = useState<LiveHistogram>(EMPTY_HISTOGRAM);
 
-  // AI & MCP Hub
+  // AI & MCP Hub (shared with inline Develop Quick AI Bar)
   const [analysis, setAnalysis] = useState<ImageAnalysis | null>(null);
   const [mcpInfo, setMcpInfo] = useState<McpHubInfo | null>(null);
+  const [llmCfg, setLlmCfg] = useState<LlmConfig>({
+    endpoint_url: "http://127.0.0.1:24180/v1/chat/completions",
+    api_key: "",
+    model: "auto",
+    enabled: false,
+  });
+  const [llmDiscovery, setLlmDiscovery] = useState<LlmDiscoveryResult | null>(null);
 
   // Modals & Toast
   const [exportOpen, setExportOpen] = useState(false);
@@ -127,10 +138,11 @@ const MainStudioApp: React.FC = () => {
   const applyThemeAndGlass = useCallback((t: "dark" | "light", g: number) => {
     document.documentElement.setAttribute("data-theme", t);
     const solid = g <= 0.04;
-    const wAlpha = solid ? 1.0 : Number(Math.max(0.08, (1 - g) * 0.65).toFixed(2));
-    const sAlpha = solid ? 1.0 : Number(Math.max(0.14, (1 - g) * 0.78).toFixed(2));
-    const pAlpha = solid ? 1.0 : Number(Math.max(0.28, (1 - g) * 0.88).toFixed(2));
-    const cAlpha = solid ? 1.0 : Number(Math.max(0.30, (1 - g) * 0.86).toFixed(2));
+    // Calibrated Tahoe 26 Liquid Glass alphas: genuine macOS translucency with razor-sharp WCAG text contrast
+    const wAlpha = solid ? 1.0 : Number(Math.max(0.46, 0.94 - g * 0.42).toFixed(2));
+    const sAlpha = solid ? 1.0 : Number(Math.max(0.58, 0.96 - g * 0.30).toFixed(2));
+    const pAlpha = solid ? 1.0 : Number(Math.max(0.66, 0.98 - g * 0.24).toFixed(2));
+    const cAlpha = solid ? 1.0 : Number(Math.max(0.62, 0.96 - g * 0.26).toFixed(2));
     document.documentElement.style.setProperty("--window-alpha", String(wAlpha));
     document.documentElement.style.setProperty("--sidebar-alpha", String(sAlpha));
     document.documentElement.style.setProperty("--panel-alpha", String(pAlpha));
@@ -146,11 +158,11 @@ const MainStudioApp: React.FC = () => {
     [photos, activePhotoId],
   );
 
-  // Effective params rendered on GPU (instant live preview when hovering over any of the 96+ presets!)
+  // Effective params rendered on GPU (instant live preview when hovering over any of the 152+ presets!)
   const displayedParams = useMemo(() => {
     if (hoverPreset) {
       const scaled = scaleDevelopParams(hoverPreset.params, presetAmount);
-      return { ...scaled, crop: params.crop };
+      return { ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] };
     }
     return params;
   }, [hoverPreset, presetAmount, params]);
@@ -223,7 +235,23 @@ const MainStudioApp: React.FC = () => {
     api.analyzeCatalogPhoto(photo.id).then(setAnalysis).catch(() => {});
   }, []);
 
-  // Initial Studio Boot: Catalog + 96 Presets + 12 LUTs + 18 Plugins + MCP Hub + Local Photoshop LUTs
+  const discoverLlm = useCallback(async (endpoint: string, apiKey: string, autoEnable = false) => {
+    try {
+      const disc = await api.discoverAiLlmModels(endpoint, apiKey);
+      setLlmDiscovery(disc);
+      if (disc.reachable && disc.selected_model) {
+        setLlmCfg((prev) => ({
+          ...prev,
+          enabled: autoEnable ? true : prev.enabled,
+          model: prev.model === "auto" || !prev.model ? disc.selected_model! : prev.model,
+        }));
+      }
+    } catch {
+      setLlmDiscovery(null);
+    }
+  }, []);
+
+  // Initial Studio Boot: Catalog + 152 Built-in Presets + 12 Studio LUTs + 24 Plugins + MCP Hub + Live agy-forge + Local Adobe/ON1 LUTs
   useEffect(() => {
     const boot = async () => {
       const [cat, pr, luts, plugs, mcp] = await Promise.all([
@@ -242,14 +270,16 @@ const MainStudioApp: React.FC = () => {
       if (cat.length > 0) {
         openPhoto(cat[0]);
       }
-      // Quietly discover local Photoshop .cube/.3dl LUTs without mutating preset list until user clicks Scan Adobe
+      // Auto-discover local agy-forge (127.0.0.1:24180/v1/models) and enable live LLM Bridge seamlessly when online
+      discoverLlm("http://127.0.0.1:24180/v1/chat/completions", "", true);
+      // Discover local Photoshop (.cube/.3dl/.look) & ON1 (.cube) LUTs
       api
         .scanAndImportLocalAdobe(false)
         .then((scan) => setLocalLuts(scan.luts))
         .catch(() => {});
     };
     boot();
-  }, [loadThumbnails, openPhoto]);
+  }, [loadThumbnails, openPhoto, discoverLlm]);
 
   const pushHistorySnapshot = useCallback((next: DevelopParams, label: string) => {
     setHistory((prev) => {
@@ -387,10 +417,13 @@ const MainStudioApp: React.FC = () => {
       setActivePresetRaw(preset.params);
       setHoverPreset(null);
       const scaled = scaleDevelopParams(preset.params, presetAmount);
-      commitParams({ ...scaled, crop: params.crop }, `Preset: ${preset.name}`);
+      commitParams(
+        { ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] },
+        `Preset: ${preset.name}`,
+      );
       notify(`Đã áp Preset "${preset.name}" (${Math.round(presetAmount)}%).`);
     },
-    [presetAmount, params.crop, commitParams, notify],
+    [presetAmount, params.crop, params.heal_spots, commitParams, notify],
   );
 
   const handlePresetAmountChange = useCallback(
@@ -398,10 +431,10 @@ const MainStudioApp: React.FC = () => {
       setPresetAmount(val);
       if (activePresetRaw) {
         const scaled = scaleDevelopParams(activePresetRaw, val);
-        commitParams({ ...scaled, crop: params.crop });
+        commitParams({ ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] });
       }
     },
-    [activePresetRaw, params.crop, commitParams],
+    [activePresetRaw, params.crop, params.heal_spots, commitParams],
   );
 
   const handleRunPlugin = useCallback(
@@ -503,6 +536,25 @@ const MainStudioApp: React.FC = () => {
     );
 
     unsubs.push(
+      listen<{ presetsImported: number; luts: LocalLutFile[] }>("local-assets-ready", (ev) => {
+        if (ev.payload.luts?.length) {
+          setLocalLuts(ev.payload.luts);
+        }
+        api
+          .listAllPresets()
+          .then((fresh) => {
+            setPresets(fresh);
+            if (ev.payload.presetsImported > 0) {
+              eventHandlersRef.current.notify(
+                `Đã tự động đồng bộ ${ev.payload.presetsImported} Adobe Lightroom Presets & ${ev.payload.luts?.length ?? 0} LUTs trên Mac!`,
+              );
+            }
+          })
+          .catch(() => {});
+      }),
+    );
+
+    unsubs.push(
       listen<{ action: string }>("popover-quick-action", (ev) => {
         if (ev.payload.action === "import") eventHandlersRef.current.handleImportFiles();
         else if (ev.payload.action === "auto-enhance") eventHandlersRef.current.handleAutoEnhance();
@@ -589,6 +641,10 @@ const MainStudioApp: React.FC = () => {
       } else if (meta && e.key.toLowerCase() === "e") {
         e.preventDefault();
         setExportOpen(true);
+      } else if (meta && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setMode("develop");
+        setQuickAiOpen((v) => !v);
       } else if (meta && e.shiftKey && e.key.toLowerCase() === "a") {
         e.preventDefault();
         handleAutoEnhance();
@@ -598,7 +654,10 @@ const MainStudioApp: React.FC = () => {
         notify("Đã copy thông số Develop.");
       } else if (meta && e.shiftKey && e.key.toLowerCase() === "v" && clipboardParams) {
         e.preventDefault();
-        commitParams({ ...clipboardParams, crop: params.crop }, "Paste Develop Settings");
+        commitParams(
+          { ...clipboardParams, crop: params.crop, heal_spots: params.heal_spots ?? [] },
+          "Paste Develop Settings",
+        );
         notify("Đã dán thông số Develop.");
       } else if (e.key === "\\") {
         setCompareMode((m) => (m === "before" ? "off" : "before"));
@@ -607,14 +666,22 @@ const MainStudioApp: React.FC = () => {
       } else if (e.key.toLowerCase() === "j") {
         setShowClipping((c) => !c);
       } else if (e.key.toLowerCase() === "r") {
+        setHealMode(false);
         setCropMode((c) => !c);
+      } else if (e.key.toLowerCase() === "h") {
+        setCropMode(false);
+        setWbPickerActive(false);
+        setHealMode((h) => !h);
       } else if (e.key === "Enter" && cropMode) {
         setCropMode(false);
       } else if (e.key.toLowerCase() === "w") {
+        setHealMode(false);
         setWbPickerActive((w) => !w);
       } else if (e.key === "Escape") {
         setWbPickerActive(false);
         setCropMode(false);
+        setHealMode(false);
+        setQuickAiOpen(false);
         setShortcutsOpen(false);
         setExportOpen(false);
       } else if (e.key === "F6") {
@@ -850,9 +917,15 @@ const MainStudioApp: React.FC = () => {
               onCompareModeChange={setCompareMode}
               showClipping={showClipping}
               cropMode={cropMode}
-              onToggleCropMode={() => setCropMode((c) => !c)}
+              onToggleCropMode={() => {
+                setHealMode(false);
+                setCropMode((c) => !c);
+              }}
               wbPickerActive={wbPickerActive}
-              onToggleWbPicker={() => setWbPickerActive((w) => !w)}
+              onToggleWbPicker={() => {
+                setHealMode(false);
+                setWbPickerActive((w) => !w);
+              }}
               onWbPickAbsolute={(temperature, tint) => {
                 commitParams(
                   {
@@ -864,6 +937,29 @@ const MainStudioApp: React.FC = () => {
                 );
                 setWbPickerActive(false);
                 notify(`Đã cân bằng trắng trung tính (Temp ${temperature >= 0 ? "+" : ""}${temperature}, Tint ${tint >= 0 ? "+" : ""}${tint}).`);
+              }}
+              healMode={healMode}
+              onToggleHealMode={() => {
+                setCropMode(false);
+                setWbPickerActive(false);
+                setHealMode((h) => !h);
+              }}
+              onHealSpotsChange={(heal_spots, label) =>
+                commitParams({ ...params, heal_spots }, label)
+              }
+              quickAiOpen={quickAiOpen}
+              onToggleQuickAi={() => setQuickAiOpen((v) => !v)}
+              quickAiBusy={quickAiBusy}
+              quickAiModelLabel={
+                llmCfg.enabled && llmDiscovery?.reachable ? llmCfg.model : "Rust Local"
+              }
+              onQuickAiSubmit={async (q) => {
+                setQuickAiBusy(true);
+                try {
+                  await handleRunAiPrompt(q, llmCfg);
+                } finally {
+                  setQuickAiBusy(false);
+                }
               }}
               backdrop={backdrop}
               onBackdropChange={setBackdrop}
@@ -910,7 +1006,10 @@ const MainStudioApp: React.FC = () => {
                 }}
                 onPasteSettings={() => {
                   if (!clipboardParams) return;
-                  commitParams({ ...clipboardParams, crop: params.crop }, "Paste Develop");
+                  commitParams(
+                    { ...clipboardParams, crop: params.crop, heal_spots: params.heal_spots ?? [] },
+                    "Paste Develop",
+                  );
                   notify("Đã dán thông số Develop.");
                 }}
                 hasClipboard={clipboardParams !== null}
@@ -985,12 +1084,18 @@ const MainStudioApp: React.FC = () => {
       {mode === "ai-mcp" && (
         <AiMcpHubView
           activePhotoName={activePhoto?.filename ?? null}
+          presetCount={presets.length}
+          pluginCount={plugins.length}
           analysis={analysis}
           onRefreshAnalysis={() => {
             if (activePhotoId) {
               api.analyzeCatalogPhoto(activePhotoId, params).then(setAnalysis).catch(() => {});
             }
           }}
+          llmCfg={llmCfg}
+          onLlmCfgChange={setLlmCfg}
+          llmDiscovery={llmDiscovery}
+          onRefreshModels={() => discoverLlm(llmCfg.endpoint_url, llmCfg.api_key, false)}
           onRunAiPrompt={handleRunAiPrompt}
           mcpInfo={mcpInfo}
           onRefreshMcp={() => api.getMcpHubInfo().then(setMcpInfo).catch(() => {})}

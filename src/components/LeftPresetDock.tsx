@@ -53,6 +53,103 @@ interface Props {
 
 type DockTab = "presets" | "luts" | "snapshots" | "history";
 
+const QUICK_FILTERS = [
+  { id: "all", label: "Tất cả" },
+  { id: "crisp", label: "Nét Căng" },
+  { id: "portrait", label: "Chân dung" },
+  { id: "film", label: "Film" },
+  { id: "cinema", label: "Cinema" },
+  { id: "vn", label: "Việt Nam" },
+  { id: "bw", label: "B&W" },
+  { id: "adobe", label: "Adobe Mac" },
+] as const;
+
+type QuickFilterId = (typeof QUICK_FILTERS)[number]["id"];
+
+function hslToHex(h: number, s: number, l: number): string {
+  const hue = ((h % 360) + 360) % 360;
+  const c = (1 - Math.abs(2 * l - 1)) * s;
+  const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+  const m = l - c / 2;
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (hue < 60) [r, g, b] = [c, x, 0];
+  else if (hue < 120) [r, g, b] = [x, c, 0];
+  else if (hue < 180) [r, g, b] = [0, c, x];
+  else if (hue < 240) [r, g, b] = [0, x, c];
+  else if (hue < 300) [r, g, b] = [x, 0, c];
+  else [r, g, b] = [c, 0, x];
+  const toHex = (v: number) =>
+    Math.round(Math.max(0, Math.min(1, v + m)) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+}
+
+/** Synthesize a crisp 4-stop visual color-grade swatch directly from a preset's real DevelopParams! */
+function computePresetSwatch(p: DevelopParams): [string, string, string, string] {
+  const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+  const refs: Array<[number, number, number]> = [
+    [0.18, 0.22, 0.28], // shadow tone
+    [0.72, 0.56, 0.46], // warm skin/midtone
+    [0.34, 0.56, 0.52], // foliage/sky
+    [0.90, 0.86, 0.78], // highlight tone
+  ];
+  const temp = p.temperature / 100;
+  const tint = p.tint / 100;
+  const expGain = Math.pow(2, Math.max(-1.2, Math.min(1.2, p.exposure * 0.65)));
+  const con = 1 + (p.contrast / 100) * 0.45;
+  const sat = Math.max(0, 1 + (p.saturation / 100) * 0.8 + (p.vibrance / 100) * 0.35);
+  const fadeLift = (p.effects.fade / 100) * 0.14;
+
+  const evalWheel = (hue: number, s: number): [number, number, number] => {
+    if (s <= 1) return [0, 0, 0];
+    const hex = hslToHex(hue, 1, 0.5);
+    const r = parseInt(hex.slice(1, 3), 16) / 255 - 0.5;
+    const g = parseInt(hex.slice(3, 5), 16) / 255 - 0.5;
+    const b = parseInt(hex.slice(5, 7), 16) / 255 - 0.5;
+    const k = (s / 100) * 0.42;
+    return [r * k, g * k, b * k];
+  };
+  const shT = evalWheel(p.color_grading.shadows.hue, p.color_grading.shadows.saturation);
+  const hiT = evalWheel(p.color_grading.highlights.hue, p.color_grading.highlights.saturation);
+
+  const out = refs.map(([r0, g0, b0], idx) => {
+    let r = r0 * (1 + temp * 0.26 + tint * 0.08) * expGain;
+    let g = g0 * (1 - tint * 0.14) * expGain;
+    let b = b0 * (1 - temp * 0.26 + tint * 0.08) * expGain;
+    r = (r - 0.5) * con + 0.5;
+    g = (g - 0.5) * con + 0.5;
+    b = (b - 0.5) * con + 0.5;
+    if (idx === 0) {
+      r += shT[0];
+      g += shT[1];
+      b += shT[2];
+    } else if (idx === 3) {
+      r += hiT[0];
+      g += hiT[1];
+      b += hiT[2];
+    }
+    const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    if (p.black_and_white) {
+      r = l;
+      g = l;
+      b = l;
+    } else {
+      r = l + (r - l) * sat;
+      g = l + (g - l) * sat;
+      b = l + (b - l) * sat;
+    }
+    r = clamp01(fadeLift + r * (1 - fadeLift * 0.75));
+    g = clamp01(fadeLift + g * (1 - fadeLift * 0.75));
+    b = clamp01(fadeLift + b * (1 - fadeLift * 0.75));
+    const h = (v: number) => Math.round(v * 255).toString(16).padStart(2, "0");
+    return `#${h(r)}${h(g)}${h(b)}`;
+  });
+  return [out[0], out[1], out[2], out[3]];
+}
+
 export const LeftPresetDock: React.FC<Props> = ({
   presets,
   activePresetId,
@@ -78,16 +175,36 @@ export const LeftPresetDock: React.FC<Props> = ({
 }) => {
   const [tab, setTab] = useState<DockTab>("presets");
   const [search, setSearch] = useState("");
+  const [lutSearch, setLutSearch] = useState("");
   const [onlyFav, setOnlyFav] = useState(false);
+  const [quickFilter, setQuickFilter] = useState<QuickFilterId>("all");
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [showNewPresetForm, setShowNewPresetForm] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newSnapName, setNewSnapName] = useState("");
 
+  const swatchMap = useMemo(() => {
+    const m = new Map<string, [string, string, string, string]>();
+    for (const p of presets) {
+      m.set(p.id, computePresetSwatch(p.params));
+    }
+    return m;
+  }, [presets]);
+
   const groupedPresets = useMemo(() => {
     const q = search.trim().toLowerCase();
     const filtered = presets.filter((p) => {
       if (onlyFav && !p.favorite) return false;
+      if (quickFilter !== "all") {
+        const hay = `${p.category} ${p.name} ${p.tags.join(" ")} ${p.source}`.toLowerCase();
+        if (quickFilter === "crisp" && !/(crisp|sharp|hd|clarity|nét|pop)/.test(hay)) return false;
+        if (quickFilter === "portrait" && !/(portrait|skin|wedding|beauty|fashion|chân dung)/.test(hay)) return false;
+        if (quickFilter === "film" && !/(film|kodak|fuji|portra|medium format|analog|vintage|leica)/.test(hay)) return false;
+        if (quickFilter === "cinema" && !/(cinema|teal|night|cyber|neon|halation|wong)/.test(hay)) return false;
+        if (quickFilter === "vn" && !/(vietnam|việt nam|dalat|đà lạt|saigon|sài gòn|hanoi|hà nội|hoian|hội an|phuquoc|mù cang)/.test(hay)) return false;
+        if (quickFilter === "bw" && !p.params.black_and_white && !/(b&w|mono|black)/.test(hay)) return false;
+        if (quickFilter === "adobe" && p.source !== "adobe-local" && p.source !== "xmp") return false;
+      }
       if (!q) return true;
       return (
         p.name.toLowerCase().includes(q) ||
@@ -104,19 +221,32 @@ export const LeftPresetDock: React.FC<Props> = ({
       map.set(p.category, list);
     }
     return Array.from(map.entries());
-  }, [presets, search, onlyFav]);
+  }, [presets, search, onlyFav, quickFilter]);
+
+  const filteredLuts = useMemo(() => {
+    const q = lutSearch.trim().toLowerCase();
+    const match = (s: string) => !q || s.toLowerCase().includes(q);
+    return {
+      builtin: builtinLuts.filter((l) => match(`${l.name} ${l.category} ${l.description}`)),
+      photoshop: localLuts.filter((l) => l.source === "local-photoshop" && match(l.name)),
+      on1: localLuts.filter((l) => l.source === "local-on1" && match(l.name)),
+      other: localLuts.filter(
+        (l) => l.source !== "local-photoshop" && l.source !== "local-on1" && match(l.name),
+      ),
+    };
+  }, [builtinLuts, localLuts, lutSearch]);
 
   return (
     <aside
-      className="w-[274px] shrink-0 h-full flex flex-col border-r glass-sidebar overflow-hidden"
+      className="w-[280px] shrink-0 h-full flex flex-col border-r glass-sidebar overflow-hidden"
       style={{ borderColor: "var(--hairline)" }}
     >
       {/* Sub-Tabs */}
       <div className="p-2 border-b grid grid-cols-4 gap-1" style={{ borderColor: "var(--hairline)" }}>
         {(
           [
-            ["presets", "Presets"],
-            ["luts", "LUTs"],
+            ["presets", `Presets`],
+            ["luts", `LUTs`],
             ["snapshots", "Snaps"],
             ["history", "History"],
           ] as const
@@ -136,7 +266,7 @@ export const LeftPresetDock: React.FC<Props> = ({
         ))}
       </div>
 
-      {/* TAB 1: PRESETS (96+ Built-in + Lightroom .xmp + Adobe Local Scan) */}
+      {/* TAB 1: PRESETS (152 Built-in + Auto-Imported Adobe Lightroom .xmp) */}
       {tab === "presets" && (
         <>
           <div className="p-2.5 border-b space-y-2" style={{ borderColor: "var(--hairline)" }}>
@@ -161,12 +291,33 @@ export const LeftPresetDock: React.FC<Props> = ({
                 className="p-1.5 rounded-lg cursor-pointer"
                 style={{
                   background: onlyFav ? "var(--accent-soft)" : "var(--control-bg)",
-                  color: onlyFav ? "var(--accent-text)" : "var(--ink-3)",
+                  color: onlyFav ? "var(--accent-text)" : "var(--ink-2)",
                 }}
                 title="Chỉ hiện Yêu thích"
               >
                 <Heart className="w-3.5 h-3.5" fill={onlyFav ? "currentColor" : "none"} />
               </button>
+            </div>
+
+            {/* Category Quick-Filter Pills */}
+            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+              {QUICK_FILTERS.map((qf) => {
+                const active = quickFilter === qf.id;
+                return (
+                  <button
+                    key={qf.id}
+                    type="button"
+                    onClick={() => setQuickFilter(qf.id)}
+                    className="px-2 py-0.5 rounded-full text-[10px] font-medium whitespace-nowrap cursor-pointer transition-colors"
+                    style={{
+                      background: active ? "var(--accent-soft)" : "var(--well-bg)",
+                      color: active ? "var(--accent-text)" : "var(--ink-2)",
+                    }}
+                  >
+                    {qf.label}
+                  </button>
+                );
+              })}
             </div>
 
             {/* Lightroom Adaptive Preset Amount Slider (0–200%) */}
@@ -215,7 +366,7 @@ export const LeftPresetDock: React.FC<Props> = ({
                 disabled={scanningAdobe}
                 className="flex items-center justify-center gap-1 py-1 rounded-md text-[10px] cursor-pointer"
                 style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
-                title="Quét & nhập toàn bộ Preset Lightroom / Photoshop có sẵn trên Mac"
+                title="Quét lại toàn bộ Preset Lightroom / Photoshop / ON1 trên Mac"
               >
                 <ScanSearch className="w-3 h-3" /> {scanningAdobe ? "Quét..." : "Adobe"}
               </button>
@@ -248,7 +399,7 @@ export const LeftPresetDock: React.FC<Props> = ({
             )}
           </div>
 
-          {/* Preset List with LIVE HOVER PREVIEW */}
+          {/* Preset List with LIVE HOVER PREVIEW + 4-Stop Visual Color Strip Swatches */}
           <div className="flex-1 overflow-y-auto p-1.5 space-y-1">
             {groupedPresets.map(([cat, items]) => {
               const isCollapsed = collapsedCats[cat] ?? false;
@@ -274,9 +425,10 @@ export const LeftPresetDock: React.FC<Props> = ({
                   </button>
 
                   {!isCollapsed && (
-                    <div className="pl-2 space-y-0.5 mt-0.5">
+                    <div className="pl-1.5 space-y-0.5 mt-0.5">
                       {items.map((preset) => {
                         const isActive = activePresetId === preset.id;
+                        const swatch = swatchMap.get(preset.id);
                         return (
                           <div
                             key={preset.id}
@@ -284,20 +436,32 @@ export const LeftPresetDock: React.FC<Props> = ({
                             onMouseLeave={() => onHoverPreset(null)}
                             onClick={() => onSelectPreset(preset)}
                             title={preset.description}
-                            className="group flex items-center justify-between px-2.5 py-1.5 rounded-lg text-xs cursor-pointer transition-colors"
+                            className="group flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg text-xs cursor-pointer transition-colors"
                             style={{
                               background: isActive ? "var(--accent-soft)" : "transparent",
                               color: isActive ? "var(--accent-text)" : "var(--ink-1)",
                             }}
                           >
-                            <span className="truncate pr-1.5">{preset.name}</span>
+                            <div className="flex items-center gap-2 min-w-0">
+                              {swatch && (
+                                <span
+                                  className="shrink-0 w-5 h-2.5 rounded-sm overflow-hidden flex border"
+                                  style={{ borderColor: "var(--hairline-strong)" }}
+                                >
+                                  {swatch.map((hex, i) => (
+                                    <span key={i} className="flex-1 h-full" style={{ background: hex }} />
+                                  ))}
+                                </span>
+                              )}
+                              <span className="truncate">{preset.name}</span>
+                            </div>
                             <button
                               type="button"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 onToggleFavorite(preset.id);
                               }}
-                              className="opacity-50 group-hover:opacity-100 cursor-pointer shrink-0"
+                              className="opacity-55 group-hover:opacity-100 cursor-pointer shrink-0"
                               style={{ color: preset.favorite ? "var(--accent)" : "var(--ink-3)" }}
                             >
                               <Heart className="w-3 h-3" fill={preset.favorite ? "currentColor" : "none"} />
@@ -319,66 +483,132 @@ export const LeftPresetDock: React.FC<Props> = ({
         </>
       )}
 
-      {/* TAB 2: 3D LUT LIBRARY */}
+      {/* TAB 2: 3D LUT LIBRARY (Built-in + Photoshop .cube/.3dl/.look + ON1 .cube) */}
       {tab === "luts" && (
-        <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
-          <button
-            type="button"
-            onClick={() => onSelectLut(null)}
-            className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left cursor-pointer"
-            style={{
-              background: !activeLutId ? "var(--accent-soft)" : "var(--well-bg)",
-              color: !activeLutId ? "var(--accent-text)" : "var(--ink-2)",
-            }}
-          >
-            Original (Tắt 3D LUT)
-          </button>
-
-          <div className="text-[10px] font-semibold uppercase tracking-wide pt-1" style={{ color: "var(--ink-3)" }}>
-            T-Photo Cinema &amp; Studio LUTs (12)
-          </div>
-          {builtinLuts.map((lut) => (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="p-2.5 border-b space-y-2" style={{ borderColor: "var(--hairline)" }}>
+            <div
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg"
+              style={{ background: "var(--control-bg)" }}
+            >
+              <Search className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--ink-3)" }} />
+              <input
+                type="text"
+                value={lutSearch}
+                onChange={(e) => setLutSearch(e.target.value)}
+                placeholder={`Tìm trong ${builtinLuts.length + localLuts.length} 3D LUTs...`}
+                className="w-full bg-transparent text-xs outline-none"
+                style={{ color: "var(--ink-1)" }}
+              />
+            </div>
             <button
-              key={lut.id}
               type="button"
-              onClick={() => onSelectLut(lut.id)}
-              className="w-full p-2 rounded-xl text-left cursor-pointer transition-colors"
+              onClick={() => onSelectLut(null)}
+              className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left cursor-pointer"
               style={{
-                background: activeLutId === lut.id ? "var(--accent-soft)" : "var(--well-bg)",
-                color: activeLutId === lut.id ? "var(--accent-text)" : "var(--ink-1)",
+                background: !activeLutId ? "var(--accent-soft)" : "var(--well-bg)",
+                color: !activeLutId ? "var(--accent-text)" : "var(--ink-2)",
               }}
             >
-              <div className="flex items-center justify-between text-xs font-medium">
-                <span>{lut.name}</span>
-                <Sparkles className="w-3 h-3 opacity-70" />
-              </div>
-              <p className="text-[10px] mt-0.5 leading-snug" style={{ color: "var(--ink-3)" }}>
-                {lut.description}
-              </p>
+              Original (Tắt 3D LUT)
             </button>
-          ))}
+          </div>
 
-          {localLuts.length > 0 && (
-            <>
-              <div className="text-[10px] font-semibold uppercase tracking-wide pt-2" style={{ color: "var(--ink-3)" }}>
-                Photoshop / Local Mac LUTs ({localLuts.length})
-              </div>
-              {localLuts.map((lut) => (
-                <button
-                  key={lut.id}
-                  type="button"
-                  onClick={() => onSelectLut(lut.path)}
-                  className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left truncate cursor-pointer"
-                  style={{
-                    background: activeLutId === lut.path ? "var(--accent-soft)" : "var(--well-bg)",
-                    color: activeLutId === lut.path ? "var(--accent-text)" : "var(--ink-1)",
-                  }}
-                >
-                  {lut.name}
-                </button>
-              ))}
-            </>
-          )}
+          <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
+            {filteredLuts.builtin.length > 0 && (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wide" style={{ color: "var(--ink-3)" }}>
+                  T-Photo Studio LUTs ({filteredLuts.builtin.length})
+                </div>
+                {filteredLuts.builtin.map((lut) => (
+                  <button
+                    key={lut.id}
+                    type="button"
+                    onClick={() => onSelectLut(lut.id)}
+                    className="w-full p-2 rounded-xl text-left cursor-pointer transition-colors"
+                    style={{
+                      background: activeLutId === lut.id ? "var(--accent-soft)" : "var(--well-bg)",
+                      color: activeLutId === lut.id ? "var(--accent-text)" : "var(--ink-1)",
+                    }}
+                  >
+                    <div className="flex items-center justify-between text-xs font-medium">
+                      <span>{lut.name}</span>
+                      <Sparkles className="w-3 h-3 opacity-70" />
+                    </div>
+                    <p className="text-[10px] mt-0.5 leading-snug" style={{ color: "var(--ink-3)" }}>
+                      {lut.description}
+                    </p>
+                  </button>
+                ))}
+              </>
+            )}
+
+            {filteredLuts.photoshop.length > 0 && (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wide pt-2" style={{ color: "var(--ink-3)" }}>
+                  Adobe Photoshop LUTs · .cube / .3dl / .look ({filteredLuts.photoshop.length})
+                </div>
+                {filteredLuts.photoshop.map((lut) => (
+                  <button
+                    key={lut.id}
+                    type="button"
+                    onClick={() => onSelectLut(lut.path)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left truncate cursor-pointer"
+                    style={{
+                      background: activeLutId === lut.path ? "var(--accent-soft)" : "var(--well-bg)",
+                      color: activeLutId === lut.path ? "var(--accent-text)" : "var(--ink-1)",
+                    }}
+                  >
+                    {lut.name}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {filteredLuts.on1.length > 0 && (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wide pt-2" style={{ color: "var(--ink-3)" }}>
+                  ON1 Pro Cinema LUTs ({filteredLuts.on1.length})
+                </div>
+                {filteredLuts.on1.map((lut) => (
+                  <button
+                    key={lut.id}
+                    type="button"
+                    onClick={() => onSelectLut(lut.path)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left truncate cursor-pointer"
+                    style={{
+                      background: activeLutId === lut.path ? "var(--accent-soft)" : "var(--well-bg)",
+                      color: activeLutId === lut.path ? "var(--accent-text)" : "var(--ink-1)",
+                    }}
+                  >
+                    {lut.name}
+                  </button>
+                ))}
+              </>
+            )}
+
+            {filteredLuts.other.length > 0 && (
+              <>
+                <div className="text-[10px] font-semibold uppercase tracking-wide pt-2" style={{ color: "var(--ink-3)" }}>
+                  Local User LUTs ({filteredLuts.other.length})
+                </div>
+                {filteredLuts.other.map((lut) => (
+                  <button
+                    key={lut.id}
+                    type="button"
+                    onClick={() => onSelectLut(lut.path)}
+                    className="w-full px-2.5 py-1.5 rounded-lg text-xs text-left truncate cursor-pointer"
+                    style={{
+                      background: activeLutId === lut.path ? "var(--accent-soft)" : "var(--well-bg)",
+                      color: activeLutId === lut.path ? "var(--accent-text)" : "var(--ink-1)",
+                    }}
+                  >
+                    {lut.name}
+                  </button>
+                ))}
+              </>
+            )}
+          </div>
         </div>
       )}
 
@@ -449,7 +679,9 @@ export const LeftPresetDock: React.FC<Props> = ({
                 <Clock className="w-3 h-3 shrink-0 opacity-70" />
                 <span className="truncate">{entry.label}</span>
               </span>
-              <span className="text-[9px] font-mono-num opacity-70">{entry.timestamp}</span>
+              <span className="text-[10px] font-mono-num shrink-0 ml-2" style={{ color: "var(--ink-3)" }}>
+                {entry.timestamp}
+              </span>
             </button>
           ))}
         </div>

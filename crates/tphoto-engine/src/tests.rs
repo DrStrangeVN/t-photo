@@ -273,3 +273,266 @@ fn macos_heic_sips_decode_and_exif_orientation_work() {
     let _ = std::fs::remove_file(&png_path);
     let _ = std::fs::remove_file(&heic_path);
 }
+
+#[test]
+fn look_xml_parser_roundtrips_synthetic_and_all_local_photoshop_look_and_on1_luts() {
+    // 1. Synthetic 2x2x2 identity .look XML test (runs on every platform)
+    let mut hex = String::new();
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                for v in [r as f32, g as f32, b as f32] {
+                    for byte in v.to_le_bytes() {
+                        hex.push_str(&format!("{byte:02X}"));
+                    }
+                }
+            }
+        }
+    }
+    let synthetic = format!("<look><LUT><size>\"2\"</size><data>\"\n{hex}\n\"</data></LUT></look>");
+    let lut = Lut3D::from_look_str(&synthetic, "Synthetic").expect("parse synthetic .look");
+    assert_eq!(lut.size, 2);
+    let (sr, sg, sb) = lut.sample(0.25, 0.5, 0.75);
+    assert!((sr - 0.25).abs() < 1e-4 && (sg - 0.5).abs() < 1e-4 && (sb - 0.75).abs() < 1e-4);
+
+    // 2. All 7 Photoshop .look XML LUTs on this Mac
+    let ps_dir = std::path::Path::new("/Applications/Adobe Photoshop 2026/Presets/3DLUTs");
+    if ps_dir.exists() {
+        let mut look_count = 0usize;
+        for entry in std::fs::read_dir(ps_dir).expect("read ps dir").flatten() {
+            let path = entry.path();
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "look" {
+                let parsed = Lut3D::from_file(&path)
+                    .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", path.display()));
+                assert!(parsed.size >= 4, "invalid size in {}", path.display());
+                let (r, g, b) = parsed.sample(0.5, 0.5, 0.5);
+                assert!(r.is_finite() && g.is_finite() && b.is_finite());
+                look_count += 1;
+            }
+        }
+        assert!(
+            look_count >= 7,
+            "expected all 7 Photoshop .look LUTs to parse, got {look_count}"
+        );
+    }
+
+    // 3. All 44 ON1 Extras .cube LUTs on this Mac (recursively across category subfolders)
+    let on1_dir = std::path::Path::new("/Library/Application Support/ON1/Extras 2026/LUTs");
+    if on1_dir.exists() {
+        fn walk_luts(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    walk_luts(&p, out);
+                } else if let Some(ext) = p.extension().and_then(|e| e.to_str()) {
+                    let low = ext.to_ascii_lowercase();
+                    if low == "cube" || low == "3dl" || low == "look" {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+        let mut on1_files = Vec::new();
+        walk_luts(on1_dir, &mut on1_files);
+        for path in &on1_files {
+            let parsed = Lut3D::from_file(path)
+                .unwrap_or_else(|e| panic!("Failed to parse ON1 LUT {}: {e}", path.display()));
+            assert!(parsed.size >= 8);
+            let (r, g, b) = parsed.sample(0.35, 0.55, 0.72);
+            assert!(r.is_finite() && g.is_finite() && b.is_finite());
+        }
+        assert!(
+            on1_files.len() >= 40,
+            "expected 44 ON1 .cube LUTs, got {}",
+            on1_files.len()
+        );
+    }
+}
+
+#[test]
+fn exif_orientation_6_jpeg_loads_upright() {
+    // Encode a 20x10 landscape JPEG where the top-left 6x4 block is bright red and the rest is blue,
+    // then splice a valid APP1 EXIF Orientation=6 (Rotate 90 CW) header immediately after SOI (FF D8).
+    let raw_img = RgbImage::from_fn(20, 10, |x, y| {
+        if x < 6 && y < 4 {
+            Rgb([245, 20, 20])
+        } else {
+            Rgb([20, 40, 220])
+        }
+    });
+    let mut jpeg_buf: Vec<u8> = Vec::new();
+    {
+        let mut cursor = std::io::Cursor::new(&mut jpeg_buf);
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut cursor, 98);
+        enc.encode(
+            raw_img.as_raw(),
+            raw_img.width(),
+            raw_img.height(),
+            image::ExtendedColorType::Rgb8,
+        )
+        .expect("encode jpeg");
+    }
+    assert_eq!(&jpeg_buf[0..2], &[0xFF, 0xD8]);
+
+    // Minimal valid big-endian TIFF/EXIF APP1 payload with 1 IFD0 entry: Tag 0x0112 (Orientation), SHORT=3, count=1, value=6
+    let exif_payload: Vec<u8> = vec![
+        b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+        b'M', b'M', 0x00, 0x2A, // Big-endian TIFF magic
+        0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+        0x00, 0x01, // 1 IFD entry
+        0x01, 0x12, // Tag: Orientation (0x0112)
+        0x00, 0x03, // Type: SHORT
+        0x00, 0x00, 0x00, 0x01, // Count: 1
+        0x00, 0x06, 0x00, 0x00, // Value: 6 (Rotate 90 CW)
+        0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
+    ];
+    let seg_len = (exif_payload.len() + 2) as u16;
+    let mut with_exif = Vec::with_capacity(jpeg_buf.len() + exif_payload.len() + 4);
+    with_exif.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
+    with_exif.extend_from_slice(&seg_len.to_be_bytes());
+    with_exif.extend_from_slice(&exif_payload);
+    with_exif.extend_from_slice(&jpeg_buf[2..]);
+
+    let tmp_path = std::env::temp_dir().join(format!("tphoto_orient6_{}.jpg", std::process::id()));
+    std::fs::write(&tmp_path, &with_exif).expect("write orient6 jpeg");
+
+    let loaded = crate::io::load_image(&tmp_path).expect("load orient6 jpeg");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    // 20x10 rotated 90 CW MUST become 10x20 upright portrait, with top-left red now at top-right (x=8, y=1)!
+    assert_eq!(loaded.dimensions(), (10, 20));
+    let top_right = loaded.get_pixel(8, 1).0;
+    let bottom_left = loaded.get_pixel(1, 18).0;
+    assert!(
+        top_right[0] > 180 && top_right[2] < 80,
+        "expected red block rotated to top-right, got {:?}",
+        top_right
+    );
+    assert!(
+        bottom_left[2] > 150 && bottom_left[0] < 80,
+        "expected blue background at bottom-left, got {:?}",
+        bottom_left
+    );
+}
+
+#[test]
+fn newly_wired_params_and_heal_spots_produce_visible_expected_changes() {
+    // 1. Chromatic aberration defringe removes purple edge fringe
+    let fringe_img = RgbImage::from_fn(48, 48, |x, _| {
+        if x < 22 {
+            Rgb([240, 240, 240])
+        } else if x == 22 || x == 23 {
+            Rgb([220, 20, 220]) // purple CA fringe right at high-contrast edge!
+        } else {
+            Rgb([20, 20, 20])
+        }
+    });
+    let mut ca_params = DevelopParams::default();
+    ca_params.effects.chromatic_fix = 100.0;
+    let ca_out = process_image(&fringe_img, &ca_params).expect("ca defringe");
+    let before_purple = fringe_img.get_pixel(22, 24).0;
+    let after_purple = ca_out.get_pixel(22, 24).0;
+    let before_excess = (before_purple[0].min(before_purple[2]) as i32) - (before_purple[1] as i32);
+    let after_excess = (after_purple[0].min(after_purple[2]) as i32) - (after_purple[1] as i32);
+    assert!(
+        after_excess < before_excess - 40,
+        "chromatic_fix should sharply reduce purple edge excess: before={before_excess}, after={after_excess}"
+    );
+
+    // 2. Vignette roundness (-100 boxy vs +100 circular) produces distinct corner falloff
+    let gray = RgbImage::from_pixel(64, 64, Rgb([180, 180, 180]));
+    let mut vig_box = DevelopParams::default();
+    vig_box.effects.vignette_amount = -80.0;
+    vig_box.effects.vignette_roundness = -100.0;
+    let mut vig_round = vig_box.clone();
+    vig_round.effects.vignette_roundness = 100.0;
+    let out_box = process_image(&gray, &vig_box).expect("vig box");
+    let out_round = process_image(&gray, &vig_round).expect("vig round");
+    let corner_box = out_box.get_pixel(52, 52).0[0];
+    let corner_round = out_round.get_pixel(52, 52).0[0];
+    assert!(
+        corner_box > corner_round + 20,
+        "boxy vignette (-100) must keep diagonal corners brighter than round (+100): box={corner_box}, round={corner_round}"
+    );
+
+    // 3. Grain roughness & sharpen_detail / sharpen_radius alter pixel output cleanly
+    let mut g_low = DevelopParams::default();
+    g_low.effects.grain_amount = 65.0;
+    g_low.effects.grain_roughness = 0.0;
+    let mut g_high = g_low.clone();
+    g_high.effects.grain_roughness = 100.0;
+    let out_gl = process_image(&gray, &g_low).expect("grain low");
+    let out_gh = process_image(&gray, &g_high).expect("grain high");
+    let grain_diff: i32 = out_gl
+        .pixels()
+        .zip(out_gh.pixels())
+        .map(|(a, b)| (a.0[0] as i32 - b.0[0] as i32).abs())
+        .sum();
+    assert!(
+        grain_diff > 500,
+        "grain_roughness must affect grain distribution"
+    );
+
+    let checker = RgbImage::from_fn(48, 48, |x, y| {
+        let v = if ((x / 3) + (y / 3)) % 2 == 0 {
+            160
+        } else {
+            90
+        };
+        Rgb([v, v, v])
+    });
+    let mut sh_a = DevelopParams::default();
+    sh_a.detail.sharpen_amount = 80.0;
+    sh_a.detail.sharpen_detail = 0.0;
+    let mut sh_b = sh_a.clone();
+    sh_b.detail.sharpen_detail = 100.0;
+    let out_sha = process_image(&checker, &sh_a).expect("sh a");
+    let out_shb = process_image(&checker, &sh_b).expect("sh b");
+    let sh_diff: i32 = out_sha
+        .pixels()
+        .zip(out_shb.pixels())
+        .map(|(a, b)| (a.0[0] as i32 - b.0[0] as i32).abs())
+        .sum();
+    assert!(
+        sh_diff > 300,
+        "sharpen_detail must scale sharpening strength"
+    );
+
+    // 4. Non-destructive Spot Healing removes a dark blemish from uniform skin background
+    let blemish = RgbImage::from_fn(64, 64, |x, y| {
+        let dx = x as i32 - 32;
+        let dy = y as i32 - 32;
+        if dx * dx + dy * dy <= 16 {
+            Rgb([30, 20, 20]) // dark spot in center
+        } else {
+            Rgb([210, 170, 150]) // clean surrounding skin
+        }
+    });
+    let mut heal_p = DevelopParams::default();
+    heal_p.heal_spots.push(crate::params::HealSpot {
+        id: "spot-1".into(),
+        x: 0.5,
+        y: 0.5,
+        source_x: 0.25,
+        source_y: 0.5,
+        radius: 0.10,
+        feather: 40.0,
+        opacity: 100.0,
+        heal_mode: true,
+    });
+    let healed = process_image(&blemish, &heal_p).expect("spot heal");
+    let center = healed.get_pixel(32, 32).0;
+    assert!(
+        center[0] > 180 && center[1] > 140,
+        "spot heal must seamlessly remove dark blemish at center, got {:?}",
+        center
+    );
+}

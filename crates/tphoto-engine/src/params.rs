@@ -414,6 +414,37 @@ impl Default for LocalMask {
     }
 }
 
+/// Non-destructive Spot Healing / Blemish & Object Removal patch (normalized post-crop 0..=1 coords).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HealSpot {
+    pub id: String,
+    pub x: f32,          // target center X (0..=1)
+    pub y: f32,          // target center Y (0..=1)
+    pub source_x: f32,   // donor patch center X (0..=1)
+    pub source_y: f32,   // donor patch center Y (0..=1)
+    pub radius: f32,     // brush radius relative to image height (0.004..=0.25)
+    pub feather: f32,    // edge softness (0..=100)
+    pub opacity: f32,    // blend strength (0..=100)
+    pub heal_mode: bool, // true = luminance-matched seamless heal, false = direct clone
+}
+
+impl Default for HealSpot {
+    fn default() -> Self {
+        Self {
+            id: "heal-1".to_string(),
+            x: 0.5,
+            y: 0.5,
+            source_x: 0.58,
+            source_y: 0.5,
+            radius: 0.035,
+            feather: 55.0,
+            opacity: 100.0,
+            heal_mode: true,
+        }
+    }
+}
+
 /// Complete non-destructive Lightroom PV11+ Develop parameter graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -450,12 +481,15 @@ pub struct DevelopParams {
     pub effects: EffectsParams,
     pub crop: CropTransform,
 
-    // 3D LUT reference (built-in id or path to .cube/.3dl)
+    // 3D LUT reference (built-in id or path to .cube/.3dl/.look)
     pub lut_id: Option<String>,
     pub lut_intensity: f32, // 0..=100
 
     // Local Adjustment Masks
     pub masks: Vec<LocalMask>,
+
+    // Non-destructive Spot Healing / Clone Patches
+    pub heal_spots: Vec<HealSpot>,
 }
 
 impl Default for DevelopParams {
@@ -486,6 +520,7 @@ impl Default for DevelopParams {
             lut_id: None,
             lut_intensity: 100.0,
             masks: Vec::new(),
+            heal_spots: Vec::new(),
         }
     }
 }
@@ -566,13 +601,15 @@ impl DevelopParams {
                     c
                 })
                 .collect(),
+            heal_spots: self.heal_spots.clone(),
         }
     }
 
-    /// Merge non-crop develop look onto existing photo while preserving user's crop & geometry.
+    /// Merge non-crop develop look onto existing photo while preserving user's crop, geometry & heal spots.
     pub fn apply_look_preserving_crop(&self, look: &DevelopParams, amount_percent: f32) -> Self {
         let mut next = look.scaled(amount_percent);
         next.crop = self.crop;
+        next.heal_spots = self.heal_spots.clone();
         next
     }
 }

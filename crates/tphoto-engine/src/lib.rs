@@ -23,6 +23,7 @@ pub use io::{
 pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, Lut3D};
 pub use params::{
     CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint, DetailParams,
-    DevelopParams, EffectsParams, HslAdjustments, HslChannels, LocalMask, MaskShape, ToneCurve,
+    DevelopParams, EffectsParams, HealSpot, HslAdjustments, HslChannels, LocalMask, MaskShape,
+    ToneCurve,
 };
 pub use pipeline::{apply_geometry, process_image, resize_fit, upscale_2x_crisp};

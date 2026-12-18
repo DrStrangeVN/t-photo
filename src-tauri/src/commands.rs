@@ -11,7 +11,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
-use tphoto_ai::{direct_photo_edit, AiEditSuggestion, LlmConfig};
+use tphoto_ai::{
+    direct_photo_edit, discover_llm_models, test_llm_bridge, AiEditSuggestion, LlmConfig,
+    LlmDiscoveryResult, LlmTestResult,
+};
 use tphoto_engine::{
     analyze_image, builtin_luts, color_match_lab, compute_auto_enhance, encode_jpeg_data_url,
     export_image, is_supported_photo_path, load_image, process_image, read_exif, resize_fit,
@@ -433,14 +436,45 @@ pub fn scan_and_import_local_adobe(
     import_into_catalog: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalAdobeScanResult, String> {
-    let scan = scan_local_adobe_assets(1000);
+    let scan = scan_local_adobe_assets(1200);
     if import_into_catalog {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        for preset in &scan.presets {
-            let _ = db.save_user_preset(preset);
-        }
+        let _ = db.save_user_presets_batch(&scan.presets);
+        let _ = db.set_meta("adobe_auto_imported", "1");
     }
     Ok(scan)
+}
+
+/// First-boot background importer: discovers installed Adobe Lightroom XMP presets & Photoshop/ON1 LUTs
+/// on this Mac without blocking startup, persists presets into SQLite in a single transaction, and notifies the UI.
+pub fn spawn_first_boot_adobe_import(app: AppHandle, state: Arc<AppState>) {
+    std::thread::spawn(move || {
+        let already_imported = state
+            .db
+            .lock()
+            .ok()
+            .and_then(|db| db.get_meta("adobe_auto_imported").ok().flatten())
+            .as_deref()
+            == Some("1");
+
+        let scan = scan_local_adobe_assets(1200);
+        let mut imported_count = 0usize;
+        if !already_imported && !scan.presets.is_empty() {
+            if let Ok(db) = state.db.lock() {
+                if let Ok(n) = db.save_user_presets_batch(&scan.presets) {
+                    imported_count = n;
+                    let _ = db.set_meta("adobe_auto_imported", "1");
+                }
+            }
+        }
+        let _ = app.emit(
+            "local-assets-ready",
+            json!({
+                "presetsImported": imported_count,
+                "luts": scan.luts,
+            }),
+        );
+    });
 }
 
 #[tauri::command]
@@ -588,6 +622,16 @@ pub fn ai_direct_photo(
 }
 
 #[tauri::command]
+pub fn discover_ai_llm_models(endpoint_url: String, api_key: String) -> LlmDiscoveryResult {
+    discover_llm_models(&endpoint_url, &api_key)
+}
+
+#[tauri::command]
+pub fn test_ai_llm_bridge(llm_config: LlmConfig) -> LlmTestResult {
+    test_llm_bridge(&llm_config)
+}
+
+#[tauri::command]
 pub fn create_snapshot(
     photo_id: String,
     name: String,
@@ -694,17 +738,31 @@ pub fn batch_export_photos(
 
 #[tauri::command]
 pub fn get_mcp_hub_info(state: State<'_, Arc<AppState>>) -> Result<McpHubInfo, String> {
-    let cargo_bin = std::env::var("HOME")
-        .map(|h| format!("{h}/.cargo/bin/t-photo-mcp"))
-        .unwrap_or_else(|_| "/usr/local/bin/t-photo-mcp".to_string());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(home).join(".cargo/bin/t-photo-mcp"));
+    }
+    if let Ok(user) = std::env::var("USER") {
+        candidates.push(
+            PathBuf::from("/Users")
+                .join(user)
+                .join(".cargo/bin/t-photo-mcp"),
+        );
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("t-photo-mcp"));
+        }
+    }
+    candidates.push(PathBuf::from(
+        "/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp",
+    ));
 
-    let mcp_binary_path = if Path::new(&cargo_bin).exists() {
-        cargo_bin
-    } else if Path::new("/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp").exists() {
-        "/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp".to_string()
-    } else {
-        cargo_bin
-    };
+    let mcp_binary_path = candidates
+        .iter()
+        .find(|p| p.exists())
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp".to_string());
 
     let config = json!({
         "mcpServers": {
@@ -737,6 +795,16 @@ pub fn sync_appearance_across_windows(
     theme: String,
     glass_level: f32,
 ) -> Result<(), String> {
+    let native_theme = if theme.eq_ignore_ascii_case("light") {
+        tauri::Theme::Light
+    } else {
+        tauri::Theme::Dark
+    };
+    for label in ["main", "tray-popover"] {
+        if let Some(win) = app.get_webview_window(label) {
+            let _ = win.set_theme(Some(native_theme));
+        }
+    }
     let _ = app.emit(
         "studio-appearance-changed",
         json!({ "theme": theme, "glassLevel": glass_level }),

@@ -40,3 +40,46 @@ fn disabled_llm_config_falls_back_cleanly_to_local_director() {
     assert_eq!(res.provider, "local-director");
     assert!(res.params.detail.sharpen_amount > 30.0);
 }
+
+#[test]
+fn url_normalization_and_live_agy_forge_llm_bridge_completion() {
+    assert_eq!(
+        crate::derive_models_url("http://127.0.0.1:24180/v1/chat/completions"),
+        "http://127.0.0.1:24180/v1/models"
+    );
+    assert_eq!(
+        crate::derive_models_url("http://127.0.0.1:24180"),
+        "http://127.0.0.1:24180/v1/models"
+    );
+    assert_eq!(
+        crate::normalize_completions_url("http://127.0.0.1:24180"),
+        "http://127.0.0.1:24180/v1/chat/completions"
+    );
+
+    // Live check against local agy-forge if running on this Mac
+    let disc = crate::discover_llm_models("http://127.0.0.1:24180/v1/chat/completions", "");
+    if disc.reachable && !disc.models.is_empty() {
+        let selected = disc.selected_model.expect("selected model");
+        let cfg = LlmConfig {
+            endpoint_url: "http://127.0.0.1:24180/v1/chat/completions".to_string(),
+            api_key: String::new(),
+            model: "auto".to_string(),
+            enabled: true,
+        };
+        let res = direct_photo_edit(
+            "Màu phim điện ảnh ấm nhẹ, tăng nét căng và kéo mây",
+            &DevelopParams::default(),
+            None,
+            Some(&cfg),
+        );
+        assert_eq!(
+            res.provider, "llm-bridge",
+            "expected live agy-forge ({selected}) to respond via llm-bridge"
+        );
+        assert_ne!(
+            res.params,
+            DevelopParams::default(),
+            "live LLM bridge must produce concrete DevelopParams changes"
+        );
+    }
+}

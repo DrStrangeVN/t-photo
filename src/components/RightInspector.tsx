@@ -524,6 +524,28 @@ export const RightInspector: React.FC<Props> = ({
             }
           />
           <SliderRow
+            label="Sharpen Radius (Bán kính nét)"
+            value={params.detail.sharpen_radius}
+            min={0.5}
+            max={3.0}
+            step={0.1}
+            defaultValue={1.0}
+            unit="px"
+            onChange={(sharpen_radius) =>
+              onChange({ ...params, detail: { ...params.detail, sharpen_radius } })
+            }
+          />
+          <SliderRow
+            label="Sharpen Detail (Vi chi tiết)"
+            value={params.detail.sharpen_detail}
+            min={0}
+            max={100}
+            defaultValue={25}
+            onChange={(sharpen_detail) =>
+              onChange({ ...params, detail: { ...params.detail, sharpen_detail } })
+            }
+          />
+          <SliderRow
             label="Sharpen Masking (Bảo vệ nền)"
             value={params.detail.sharpen_masking}
             min={0}
@@ -564,6 +586,15 @@ export const RightInspector: React.FC<Props> = ({
         {/* 6. EFFECTS & 35MM OPTICS */}
         <Section title="Effects & 35mm Optics" open={openSections.effects} onToggle={() => toggle("effects")}>
           <SliderRow
+            label="Chromatic Defringe (Khử viền tím)"
+            value={params.effects.chromatic_fix}
+            min={0}
+            max={100}
+            onChange={(chromatic_fix) =>
+              onChange({ ...params, effects: { ...params.effects, chromatic_fix } })
+            }
+          />
+          <SliderRow
             label="35mm Halation (Quầng phim đỏ)"
             value={params.effects.halation}
             min={0}
@@ -594,6 +625,26 @@ export const RightInspector: React.FC<Props> = ({
             }
           />
           <SliderRow
+            label="Vignette Midpoint"
+            value={params.effects.vignette_midpoint}
+            min={5}
+            max={100}
+            defaultValue={50}
+            onChange={(vignette_midpoint) =>
+              onChange({ ...params, effects: { ...params.effects, vignette_midpoint } })
+            }
+          />
+          <SliderRow
+            label="Vignette Roundness (Vuông ↔ Tròn)"
+            value={params.effects.vignette_roundness}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            onChange={(vignette_roundness) =>
+              onChange({ ...params, effects: { ...params.effects, vignette_roundness } })
+            }
+          />
+          <SliderRow
             label="Vignette Feather"
             value={params.effects.vignette_feather}
             min={10}
@@ -620,6 +671,16 @@ export const RightInspector: React.FC<Props> = ({
             defaultValue={25}
             onChange={(grain_size) =>
               onChange({ ...params, effects: { ...params.effects, grain_size } })
+            }
+          />
+          <SliderRow
+            label="Grain Roughness (Độ thô hạt)"
+            value={params.effects.grain_roughness}
+            min={0}
+            max={100}
+            defaultValue={50}
+            onChange={(grain_roughness) =>
+              onChange({ ...params, effects: { ...params.effects, grain_roughness } })
             }
           />
         </Section>
@@ -962,7 +1023,7 @@ export const RightInspector: React.FC<Props> = ({
 
         {/* 9. 3D LUT ENGINE */}
         <Section
-          title="3D LUT Engine (.cube / .3dl)"
+          title="3D LUT Engine (.cube / .3dl / .look)"
           badge={params.lut_id ? "ON" : undefined}
           open={openSections.lut}
           onToggle={() => toggle("lut")}
@@ -1016,7 +1077,7 @@ export const RightInspector: React.FC<Props> = ({
               className="py-1.5 rounded-lg text-[10px] font-medium cursor-pointer"
               style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
             >
-              Nhập .cube / .3dl
+              Nhập .cube / .3dl / .look
             </button>
             <button
               type="button"

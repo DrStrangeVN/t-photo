@@ -8,6 +8,8 @@ import type {
   DevelopParams,
   ImageAnalysis,
   LlmConfig,
+  LlmDiscoveryResult,
+  LlmTestResult,
   LocalAdobeScanResult,
   LutTexturePayload,
   McpHubInfo,
@@ -120,6 +122,10 @@ export const api = {
     baseParams: DevelopParams,
     llmConfig?: LlmConfig,
   ) => invoke<AiEditSuggestion>("ai_direct_photo", { photoId, prompt, baseParams, llmConfig }),
+  discoverAiLlmModels: (endpointUrl: string, apiKey: string) =>
+    invoke<LlmDiscoveryResult>("discover_ai_llm_models", { endpointUrl, apiKey }),
+  testAiLlmBridge: (llmConfig: LlmConfig) =>
+    invoke<LlmTestResult>("test_ai_llm_bridge", { llmConfig }),
 
   createSnapshot: (photoId: string, name: string, params: DevelopParams) =>
     invoke<PhotoSnapshot>("create_snapshot", { photoId, name, params }),
@@ -176,7 +182,7 @@ export const api = {
   pickLutFile: async (): Promise<string | null> => {
     const res = await open({
       multiple: false,
-      filters: [{ name: "3D LUT (.cube / .3dl)", extensions: ["cube", "3dl"] }],
+      filters: [{ name: "3D LUT (.cube / .3dl / .look)", extensions: ["cube", "3dl", "look"] }],
     });
     return typeof res === "string" ? res : null;
   },

@@ -8,4 +8,7 @@ pub mod llm_bridge;
 mod tests;
 
 pub use director::{interpret_prompt_locally, AiEditSuggestion};
-pub use llm_bridge::{direct_photo_edit, LlmConfig};
+pub use llm_bridge::{
+    derive_models_url, direct_photo_edit, discover_llm_models, normalize_completions_url,
+    test_llm_bridge, LlmConfig, LlmDiscoveryResult, LlmTestResult,
+};

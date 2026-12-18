@@ -188,6 +188,11 @@ uniform vec4 u_maskGeom[6];
 uniform vec4 u_maskTone[6];
 uniform vec4 u_maskColor[6];
 
+uniform int u_healCount;
+uniform float u_outAspect;
+uniform vec4 u_healPos[16];  // x, y, source_x, source_y
+uniform vec4 u_healMeta[16]; // radius, feather, opacity, heal_mode (>0.5 heal, <=0.5 clone)
+
 ${SHARED_GLSL}
 
 vec3 wheelTint(vec4 w) {
@@ -372,6 +377,51 @@ vec3 gradeColor(vec3 col) {
   return clamp(c, 0.0, 1.0);
 }
 
+vec3 sampleMappedSource(vec2 postUv) {
+  vec2 suv = mapUvShared(clamp(postUv, 0.0, 1.0), u_cropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
+  return texture(u_image, clamp(suv, 0.0, 1.0)).rgb;
+}
+
+vec3 applyHealSpots(vec2 postUv, vec3 baseCol) {
+  vec3 col = baseCol;
+  for (int i = 0; i < 16; i++) {
+    if (i >= u_healCount) break;
+    vec4 hp = u_healPos[i];
+    vec4 hm = u_healMeta[i];
+    float rad = clamp(hm.x, 0.004, 0.25);
+    vec2 d = vec2((postUv.x - hp.x) * u_outAspect, postUv.y - hp.y);
+    float dist = length(d) / rad;
+    if (dist >= 1.0) continue;
+    float f = clamp(hm.y / 100.0, 0.05, 1.0);
+    float wRaw = clamp(1.0 - (dist - (1.0 - f)) / f, 0.0, 1.0);
+    float w = wRaw * wRaw * (3.0 - 2.0 * wRaw) * clamp(hm.z / 100.0, 0.0, 1.0);
+    if (w <= 1e-4) continue;
+
+    vec2 donorUv = clamp(postUv + (hp.zw - hp.xy), 0.0, 1.0);
+    vec3 donor = sampleMappedSource(donorUv);
+    vec3 patched = donor;
+    if (hm.w > 0.5) {
+      float rx = (rad * 1.08) / max(u_outAspect, 1e-4);
+      float ry = rad * 1.08;
+      vec3 tRing = 0.25 * (
+        sampleMappedSource(hp.xy + vec2(-rx, 0.0)) +
+        sampleMappedSource(hp.xy + vec2( rx, 0.0)) +
+        sampleMappedSource(hp.xy + vec2(0.0, -ry)) +
+        sampleMappedSource(hp.xy + vec2(0.0,  ry))
+      );
+      vec3 dRing = 0.25 * (
+        sampleMappedSource(hp.zw + vec2(-rx, 0.0)) +
+        sampleMappedSource(hp.zw + vec2( rx, 0.0)) +
+        sampleMappedSource(hp.zw + vec2(0.0, -ry)) +
+        sampleMappedSource(hp.zw + vec2(0.0,  ry))
+      );
+      patched = clamp(donor + (tRing - dRing), 0.0, 1.0);
+    }
+    col = mix(col, patched, w);
+  }
+  return col;
+}
+
 void main() {
   vec2 uv = mapUvShared(v_uv, u_cropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
@@ -379,7 +429,11 @@ void main() {
     return;
   }
 
-  vec3 c = gradeColor(texture(u_image, uv).rgb);
+  vec3 srcCol = texture(u_image, uv).rgb;
+  if (u_healCount > 0) {
+    srcCol = applyHealSpots(v_uv, srcCol);
+  }
+  vec3 c = gradeColor(srcCol);
 
   // Local Adjustment Masks (Tone & Color, identical order to Rust Stage 1)
   for (int i = 0; i < 6; i++) {
@@ -473,6 +527,7 @@ uniform float u_rotAspect;
 
 uniform vec4 u_presence;      // texture, clarity, dehaze, vibrance
 uniform vec4 u_detail;        // noiseLuma, noiseColor, skinSmooth, sharpenMask
+uniform vec4 u_detail2;       // sharpenDetail, chromaticFix, vignetteRoundness, grainRoughness
 uniform vec4 u_sharpen;       // sharpenAmount, hasFine, hasWide, hasHalation
 uniform vec4 u_effects;       // vignetteAmt, vignetteMid, vignetteFeather, grainAmt
 uniform vec4 u_optics;        // grainSize, halation, ortonGlow, showClipping
@@ -512,13 +567,26 @@ void main() {
 
   vec3 c = baseSample.rgb;
 
-  // Stage 2: Edge-Preserving Bilateral Denoise & Portrait Skin Smooth (from separable fineBlur)
-  if (u_sharpen.y > 0.5 && (u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5)) {
+  // Stage 2: Chromatic Aberration Defringe + Edge-Preserving Bilateral Denoise & Portrait Skin Smooth
+  if (u_sharpen.y > 0.5 && (u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5 || u_detail2.y > 0.5)) {
     vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
     float lOrig = luma(c);
     float lBlur = luma(fineBlur);
     float edge = abs(lOrig - lBlur);
     float edgeW = exp(-edge * edge / 0.008);
+
+    if (u_detail2.y > 0.5) {
+      float cf = clamp(u_detail2.y / 100.0, 0.0, 1.0);
+      float edgeGate = clamp((edge - 0.025) / 0.06, 0.0, 1.0);
+      float purple = max(min(c.r, c.b) - c.g, 0.0);
+      float green = max(c.g - max(c.r, c.b), 0.0);
+      float fringe = clamp((purple + green) * 4.0, 0.0, 1.0) * edgeGate * cf;
+      if (fringe > 1e-4) {
+        vec3 targetCol = clamp(vec3(lOrig) + (fineBlur - vec3(lBlur)) * 0.45, 0.0, 1.0);
+        c = mix(c, targetCol, fringe * 0.92);
+        lOrig = luma(c);
+      }
+    }
 
     if (u_detail.y > 0.5) {
       float nc = (u_detail.y / 100.0) * 0.85;
@@ -557,13 +625,14 @@ void main() {
     }
   }
 
-  // Stage 3b: Texture + Edge-Masked Unsharp Mask Sharpening + Local Mask Sharpness
+  // Stage 3b: Texture + Edge-Masked Unsharp Mask Sharpening (with Detail Factor) + Local Mask Sharpness
   if (u_sharpen.y > 0.5) {
     vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
     float edge = abs(luma(c) - luma(fineBlur));
     float maskThresh = (u_detail.w / 100.0) * 0.08;
     float edgeGate = edge > maskThresh ? 1.0 : 0.0;
-    float shTotal = (u_presence.x / 100.0) * 0.45 + (u_sharpen.x / 100.0) * 0.85 * edgeGate;
+    float detailFactor = 0.65 + clamp(u_detail2.x / 100.0, 0.0, 1.0) * 0.70;
+    float shTotal = (u_presence.x / 100.0) * 0.45 + (u_sharpen.x / 100.0) * detailFactor * edgeGate;
     for (int i = 0; i < 6; i++) {
       if (i >= u_maskCount) break;
       if (abs(u_maskDetail[i].y) > 0.5) {
@@ -590,10 +659,18 @@ void main() {
     c = clamp(c * (1.0 - s * 0.35) + scr * s * 0.55, 0.0, 1.0);
   }
 
-  // Stage 5a: Post-Crop Vignette
+  // Stage 5a: Post-Crop Vignette (with Superellipse Roundness matching Rust!)
   if (abs(u_effects.x) > 0.5) {
     vec2 vn = v_uv * 2.0 - 1.0;
-    float dist = length(vn) / 1.4142135;
+    float vigRound = clamp(u_detail2.z / 100.0, -1.0, 1.0);
+    float dist;
+    if (abs(vigRound) <= 1e-4) {
+      dist = length(vn) / 1.4142135;
+    } else {
+      float pExp = vigRound < 0.0 ? (2.0 + (-vigRound) * 4.0) : (2.0 - vigRound * 0.75);
+      float lp = pow(pow(max(abs(vn.x), 1e-5), pExp) + pow(max(abs(vn.y), 1e-5), pExp), 1.0 / pExp);
+      dist = lp / 1.4142135;
+    }
     float start = clamp(u_effects.y / 100.0, 0.05, 1.0) * 0.72;
     float feather = clamp(u_effects.z / 100.0, 0.1, 1.0);
     float t = clamp((dist - start) / feather, 0.0, 1.0);
@@ -603,11 +680,16 @@ void main() {
     else c += (1.0 - c) * (va * 0.65 * falloff);
   }
 
-  // Stage 5b: Photographic Film Grain
+  // Stage 5b: Photographic Film Grain (with Dual-Scale Roughness matching Rust!)
   if (u_effects.w > 0.5) {
-    float scale = max(0.35 + (u_optics.x / 100.0) * 1.8, 0.25);
+    float scaleFine = max(0.35 + (u_optics.x / 100.0) * 1.8, 0.25);
+    float scaleCoarse = max(0.35 + ((u_optics.x * 2.35) / 100.0) * 1.8, 0.25);
+    float rough = clamp(u_detail2.w / 100.0, 0.0, 1.0);
     float midW = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-    float n = hashNoise(floor(gl_FragCoord.xy / scale)) * (u_effects.w / 100.0) * 0.14 * (0.35 + 0.65 * midW);
+    float fineN = hashNoise(floor(gl_FragCoord.xy / scaleFine));
+    float coarseN = hashNoise(floor(gl_FragCoord.xy / scaleCoarse));
+    float shapedN = (fineN * (1.0 - rough * 0.55) + coarseN * (rough * 0.75)) * (0.75 + rough * 0.50);
+    float n = shapedN * (u_effects.w / 100.0) * 0.14 * (0.35 + 0.65 * midW);
     c = clamp(c + n, 0.0, 1.0);
   }
 
@@ -1139,6 +1221,7 @@ export class WebGLPhotoEngine {
       params.detail.noise_luminance > 0.5 ||
       params.detail.noise_color > 0.5 ||
       params.detail.skin_smooth > 0.5 ||
+      params.effects.chromatic_fix > 0.5 ||
       hasMaskSharpness;
     const needWide =
       Math.abs(params.clarity) > 0.5 ||
@@ -1325,11 +1408,30 @@ export class WebGLPhotoEngine {
     gl.uniform4fv(this.loc(this.baseProg, "u_maskTone"), tone);
     gl.uniform4fv(this.loc(this.baseProg, "u_maskColor"), color);
 
+    const activeHeals = (params.heal_spots ?? []).slice(0, 16);
+    const healPos = new Float32Array(64);
+    const healMeta = new Float32Array(64);
+    activeHeals.forEach((h, i) => {
+      const o = i * 4;
+      healPos[o] = h.x;
+      healPos[o + 1] = h.y;
+      healPos[o + 2] = h.source_x;
+      healPos[o + 3] = h.source_y;
+      healMeta[o] = h.radius;
+      healMeta[o + 1] = h.feather;
+      healMeta[o + 2] = h.opacity;
+      healMeta[o + 3] = h.heal_mode ? 1.0 : 0.0;
+    });
+    gl.uniform1i(this.loc(this.baseProg, "u_healCount"), activeHeals.length);
+    gl.uniform1f(this.loc(this.baseProg, "u_outAspect"), outW / Math.max(1, outH));
+    gl.uniform4fv(this.loc(this.baseProg, "u_healPos"), healPos);
+    gl.uniform4fv(this.loc(this.baseProg, "u_healMeta"), healMeta);
+
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // ─── PASS 2: Fine Separable Gaussian Blur (Sharpen/Texture/Denoise/Skin) ───
+    // ─── PASS 2: Fine Separable Gaussian Blur (Sharpen/Texture/Denoise/Skin/Defringe) ───
     if (needFine) {
-      const fineRad = Math.max(1.2, params.detail.sharpen_radius * 2.2);
+      const fineRad = Math.max(0.9, Math.min(5.5, params.detail.sharpen_radius * 1.8));
       this.runSeparableBlur(this.fboGraded.tex, this.fboFineA, this.fboFineB, fineRad, 1);
     }
 
@@ -1404,6 +1506,13 @@ export class WebGLPhotoEngine {
       params.detail.noise_color,
       params.detail.skin_smooth,
       params.detail.sharpen_masking,
+    );
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_detail2"),
+      params.detail.sharpen_detail,
+      params.effects.chromatic_fix,
+      params.effects.vignette_roundness,
+      params.effects.grain_roughness,
     );
     gl.uniform4f(
       this.loc(this.compositeProg, "u_sharpen"),

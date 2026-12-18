@@ -97,6 +97,10 @@ impl CatalogDb {
                 summary TEXT NOT NULL,
                 timestamp TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| e.to_string())?;
@@ -305,6 +309,81 @@ impl CatalogDb {
                     params_json,
                     Utc::now().to_rfc3339(),
                 ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn save_user_presets_batch(&self, presets: &[PhotoPreset]) -> Result<usize, String> {
+        if presets.is_empty() {
+            return Ok(0);
+        }
+        self.conn
+            .execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now().to_rfc3339();
+        let mut inserted = 0usize;
+        let res: Result<(), String> = (|| {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "INSERT OR REPLACE INTO user_presets (id, name, category, description, tags_json, source, favorite, params_json, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                )
+                .map_err(|e| e.to_string())?;
+            for preset in presets {
+                let tags_json = serde_json::to_string(&preset.tags).map_err(|e| e.to_string())?;
+                let params_json =
+                    serde_json::to_string(&preset.params).map_err(|e| e.to_string())?;
+                stmt.execute(params![
+                    preset.id,
+                    preset.name,
+                    preset.category,
+                    preset.description,
+                    tags_json,
+                    preset.source,
+                    if preset.favorite { 1 } else { 0 },
+                    params_json,
+                    now,
+                ])
+                .map_err(|e| e.to_string())?;
+                inserted += 1;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => {
+                self.conn
+                    .execute_batch("COMMIT;")
+                    .map_err(|e| e.to_string())?;
+                Ok(inserted)
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK;");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM app_meta WHERE key = ?1")
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query(params![key]).map_err(|e| e.to_string())?;
+        if let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let val: String = row.get(0).map_err(|e| e.to_string())?;
+            Ok(Some(val))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+                params![key, value],
             )
             .map_err(|e| e.to_string())?;
         Ok(())

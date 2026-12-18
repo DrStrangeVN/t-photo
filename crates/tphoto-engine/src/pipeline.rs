@@ -4,7 +4,7 @@ use crate::color::{
 };
 use crate::error::{EngineError, Result};
 use crate::lut::{resolve_lut, Lut3D};
-use crate::params::{CropTransform, DevelopParams, LocalMask, MaskShape};
+use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskShape};
 use image::{imageops::FilterType, Rgb, RgbImage};
 use rayon::prelude::*;
 
@@ -18,6 +18,94 @@ fn grain_noise(x: u32, y: u32, size: f32) -> f32 {
     n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
     let u = ((n ^ (n >> 16)) & 0xFFFF) as f32 / 65535.0;
     (u - 0.5) * 2.0
+}
+
+/// Bilinear sample an `RgbImage` at normalized UV coordinates (0..=1) returning [r, g, b] in 0..=1.
+#[inline]
+fn sample_rgb_bilinear(img: &RgbImage, u: f32, v: f32) -> [f32; 3] {
+    let w = img.width().max(1);
+    let h = img.height().max(1);
+    let fx = u.clamp(0.0, 1.0) * (w - 1) as f32;
+    let fy = v.clamp(0.0, 1.0) * (h - 1) as f32;
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(w - 1);
+    let y1 = (y0 + 1).min(h - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+
+    let p00 = img.get_pixel(x0, y0).0;
+    let p10 = img.get_pixel(x1, y0).0;
+    let p01 = img.get_pixel(x0, y1).0;
+    let p11 = img.get_pixel(x1, y1).0;
+    let mut out = [0.0f32; 3];
+    for c in 0..3 {
+        let top = p00[c] as f32 + (p10[c] as f32 - p00[c] as f32) * tx;
+        let bot = p01[c] as f32 + (p11[c] as f32 - p01[c] as f32) * tx;
+        out[c] = (top + (bot - top) * ty) / 255.0;
+    }
+    out
+}
+
+/// Apply non-destructive Spot Healing / Clone patches in post-crop normalized UV space (matches WebGL2 PASS 1).
+#[inline]
+fn evaluate_heal_spots(
+    img: &RgbImage,
+    nx: f32,
+    ny: f32,
+    aspect: f32,
+    spots: &[HealSpot],
+    base_rgb: [f32; 3],
+) -> [f32; 3] {
+    let mut col = base_rgb;
+    for spot in spots.iter().take(16) {
+        let rad = spot.radius.clamp(0.004, 0.25);
+        let dx = (nx - spot.x) * aspect;
+        let dy = ny - spot.y;
+        let dist = (dx * dx + dy * dy).sqrt() / rad;
+        if dist >= 1.0 {
+            continue;
+        }
+        let f = (spot.feather / 100.0).clamp(0.05, 1.0);
+        let w_raw = (1.0 - (dist - (1.0 - f)) / f).clamp(0.0, 1.0);
+        let w = w_raw * w_raw * (3.0 - 2.0 * w_raw) * (spot.opacity / 100.0).clamp(0.0, 1.0);
+        if w <= 1e-4 {
+            continue;
+        }
+        let du = (nx + (spot.source_x - spot.x)).clamp(0.0, 1.0);
+        let dv = (ny + (spot.source_y - spot.y)).clamp(0.0, 1.0);
+        let donor = sample_rgb_bilinear(img, du, dv);
+
+        let patched = if spot.heal_mode {
+            let rx = (rad * 1.08) / aspect.max(1e-4);
+            let ry = rad * 1.08;
+            let ring_avg = |cx: f32, cy: f32| -> [f32; 3] {
+                let s0 = sample_rgb_bilinear(img, cx - rx, cy);
+                let s1 = sample_rgb_bilinear(img, cx + rx, cy);
+                let s2 = sample_rgb_bilinear(img, cx, cy - ry);
+                let s3 = sample_rgb_bilinear(img, cx, cy + ry);
+                [
+                    (s0[0] + s1[0] + s2[0] + s3[0]) * 0.25,
+                    (s0[1] + s1[1] + s2[1] + s3[1]) * 0.25,
+                    (s0[2] + s1[2] + s2[2] + s3[2]) * 0.25,
+                ]
+            };
+            let t_ring = ring_avg(spot.x, spot.y);
+            let d_ring = ring_avg(spot.source_x, spot.source_y);
+            [
+                (donor[0] + (t_ring[0] - d_ring[0])).clamp(0.0, 1.0),
+                (donor[1] + (t_ring[1] - d_ring[1])).clamp(0.0, 1.0),
+                (donor[2] + (t_ring[2] - d_ring[2])).clamp(0.0, 1.0),
+            ]
+        } else {
+            donor
+        };
+
+        col[0] += (patched[0] - col[0]) * w;
+        col[1] += (patched[1] - col[1]) * w;
+        col[2] += (patched[2] - col[2]) * w;
+    }
+    col
 }
 
 /// Evaluate single-pixel color grading chain (shared by pipeline and 3D LUT baker for exact parity).
@@ -507,14 +595,32 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
     let pixel_count = width * height;
     let mut work: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
 
-    // Stage 1: Pixel-wise Global Color Grade + Local Masks (parallel across all CPU cores)
+    // Stage 1: Non-Destructive Spot Healing + Pixel-wise Global Color Grade + Local Masks (parallel across all CPU cores)
     let active_masks: Vec<&LocalMask> = params.masks.iter().filter(|m| m.enabled).collect();
+    let has_heals = !params.heal_spots.is_empty();
+    let aspect = width as f32 / height.max(1) as f32;
     work.par_iter_mut().enumerate().for_each(|(idx, dst)| {
         let base = idx * 3;
-        let (mut r, mut g, mut b) = evaluate_pixel_color_grade(
+        let x = idx % width;
+        let y = idx / width;
+        let nx = x as f32 / (width.max(1) as f32);
+        let ny = y as f32 / (height.max(1) as f32);
+
+        let src_rgb = [
             raw[base] as f32 / 255.0,
             raw[base + 1] as f32 / 255.0,
             raw[base + 2] as f32 / 255.0,
+        ];
+        let healed = if has_heals {
+            evaluate_heal_spots(&cropped, nx, ny, aspect, &params.heal_spots, src_rgb)
+        } else {
+            src_rgb
+        };
+
+        let (mut r, mut g, mut b) = evaluate_pixel_color_grade(
+            healed[0],
+            healed[1],
+            healed[2],
             params,
             &curve,
             loaded_lut.as_ref(),
@@ -522,10 +628,6 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
 
         // Apply active local adjustment masks
         if !active_masks.is_empty() {
-            let x = idx % width;
-            let y = idx / width;
-            let nx = x as f32 / (width.max(1) as f32);
-            let ny = y as f32 / (height.max(1) as f32);
             for mask in &active_masks {
                 let w = evaluate_mask_weight(mask, nx, ny, r, g, b);
                 if w <= 1e-4 {
@@ -591,16 +693,18 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         *dst = [r, g, b];
     });
 
-    // Stage 2: Edge-Preserving Noise Reduction & Portrait Skin Smooth (Bilateral-inspired frequency separation)
+    // Stage 2: Edge-Preserving Noise Reduction, Portrait Skin Smooth & Chromatic Aberration Defringe
     if params.detail.noise_luminance > 1e-3
         || params.detail.noise_color > 1e-3
         || params.detail.skin_smooth > 1e-3
+        || params.effects.chromatic_fix > 1e-3
     {
         let smooth_r = ((width.min(height) as f32 * 0.004).round() as usize).clamp(1, 5);
         let blurred = fast_gaussian_blur(&work, width, height, smooth_r);
         let nl = (params.detail.noise_luminance / 100.0).clamp(0.0, 1.0);
         let nc = (params.detail.noise_color / 100.0).clamp(0.0, 1.0);
         let sk = (params.detail.skin_smooth / 100.0).clamp(0.0, 1.0);
+        let cf = (params.effects.chromatic_fix / 100.0).clamp(0.0, 1.0);
 
         work.par_iter_mut().enumerate().for_each(|(i, p)| {
             let bp = blurred[i];
@@ -609,6 +713,23 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
             let edge = (l_orig - l_blur).abs();
             // Edge-preserving bilateral weight (keeps sharp edges intact!)
             let edge_preserve = (-edge * edge / 0.008).exp();
+
+            // Chromatic aberration purple/green fringe suppression on high-contrast edges
+            if cf > 1e-4 {
+                let edge_gate = ((edge - 0.025) / 0.06).clamp(0.0, 1.0);
+                let purple = (p[0].min(p[2]) - p[1]).max(0.0);
+                let green = (p[1] - p[0].max(p[2])).max(0.0);
+                let fringe = ((purple + green) * 4.0).clamp(0.0, 1.0) * edge_gate * cf;
+                if fringe > 1e-4 {
+                    let w = fringe * 0.92;
+                    let tr = (l_orig + (bp[0] - l_blur) * 0.45).clamp(0.0, 1.0);
+                    let tg = (l_orig + (bp[1] - l_blur) * 0.45).clamp(0.0, 1.0);
+                    let tb = (l_orig + (bp[2] - l_blur) * 0.45).clamp(0.0, 1.0);
+                    p[0] += (tr - p[0]) * w;
+                    p[1] += (tg - p[1]) * w;
+                    p[2] += (tb - p[2]) * w;
+                }
+            }
 
             // Color noise smoothing (replace chroma difference while keeping sharp luma)
             if nc > 1e-4 {
@@ -683,10 +804,13 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         }
 
         if need_texture || need_sharpen {
-            let rad = (params.detail.sharpen_radius.round() as usize).clamp(1, 3);
+            let rad =
+                ((params.detail.sharpen_radius.clamp(0.5, 3.0) * 1.6).round() as usize).clamp(1, 5);
             let fine_blur = fast_gaussian_blur(&work, width, height, rad);
             let tex_amt = (params.texture / 100.0) * 0.45;
-            let sh_amt = (params.detail.sharpen_amount / 100.0) * 0.85;
+            let detail_factor =
+                0.65 + (params.detail.sharpen_detail / 100.0).clamp(0.0, 1.0) * 0.70;
+            let sh_amt = (params.detail.sharpen_amount / 100.0) * detail_factor;
             let mask_thresh = (params.detail.sharpen_masking / 100.0) * 0.08;
             work.par_iter_mut().enumerate().for_each(|(i, p)| {
                 let l_diff = (luminance(p[0], p[1], p[2])
@@ -759,12 +883,14 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         }
     }
 
-    // Stage 5: Post-Crop Vignette + Photographic Film Grain + Encode u8 RGB
+    // Stage 5: Post-Crop Vignette (with Roundness) + Photographic Film Grain (with Roughness) + Encode u8 RGB
     let vig_amt = params.effects.vignette_amount / 100.0;
     let vig_mid = (params.effects.vignette_midpoint / 100.0).clamp(0.05, 1.0);
+    let vig_round = (params.effects.vignette_roundness / 100.0).clamp(-1.0, 1.0);
     let vig_feather = (params.effects.vignette_feather / 100.0).clamp(0.05, 1.0);
     let grain_amt = params.effects.grain_amount / 100.0;
     let grain_size = params.effects.grain_size;
+    let grain_rough = (params.effects.grain_roughness / 100.0).clamp(0.0, 1.0);
 
     let mut out_raw = vec![0u8; pixel_count * 3];
     out_raw
@@ -777,7 +903,17 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
 
                 if vig_amt.abs() > 1e-4 {
                     let nx = (x as f32 / (width.max(1) as f32)) * 2.0 - 1.0;
-                    let dist = (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2;
+                    let dist = if vig_round.abs() <= 1e-4 {
+                        (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2
+                    } else {
+                        let p_exp = if vig_round < 0.0 {
+                            2.0 + (-vig_round) * 4.0
+                        } else {
+                            2.0 - vig_round * 0.75
+                        };
+                        let lp = (nx.abs().powf(p_exp) + ny.abs().powf(p_exp)).powf(1.0 / p_exp);
+                        lp / std::f32::consts::SQRT_2
+                    };
                     let start = vig_mid * 0.72;
                     let t = ((dist - start) / vig_feather.max(0.1)).clamp(0.0, 1.0);
                     let falloff = t * t * (3.0 - 2.0 * t);
@@ -798,10 +934,12 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                     let l = luminance(p[0], p[1], p[2]);
                     // Real silver halide grain peaks in midtones and tapers in pure blacks/whites
                     let mid_w = 1.0 - (2.0 * l - 1.0).powi(2);
-                    let n = grain_noise(x as u32, y as u32, grain_size)
-                        * grain_amt
-                        * 0.14
-                        * (0.35 + 0.65 * mid_w);
+                    let fine_n = grain_noise(x as u32, y as u32, grain_size);
+                    let coarse_n = grain_noise(x as u32, y as u32, grain_size * 2.35);
+                    let shaped_n = (fine_n * (1.0 - grain_rough * 0.55)
+                        + coarse_n * (grain_rough * 0.75))
+                        * (0.75 + grain_rough * 0.50);
+                    let n = shaped_n * grain_amt * 0.14 * (0.35 + 0.65 * mid_w);
                     p[0] += n;
                     p[1] += n;
                     p[2] += n;

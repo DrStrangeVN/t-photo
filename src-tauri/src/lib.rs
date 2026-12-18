@@ -28,18 +28,25 @@ fn default_data_dir() -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn apply_macos_liquid_glass(window: &tauri::WebviewWindow) {
+fn apply_macos_liquid_glass(window: &tauri::WebviewWindow, is_popover: bool) {
     use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial, NSVisualEffectState};
+    // Sync native macOS NSWindow NSAppearance to Dark on boot so vibrancy never bleeds light-gray frost into Dark Mode!
+    let _ = window.set_theme(Some(tauri::Theme::Dark));
+    let material = if is_popover {
+        NSVisualEffectMaterial::Popover
+    } else {
+        NSVisualEffectMaterial::UnderWindowBackground
+    };
     let _ = apply_vibrancy(
         window,
-        NSVisualEffectMaterial::Popover,
+        material,
         Some(NSVisualEffectState::Active),
         Some(14.0),
     );
 }
 
 #[cfg(not(target_os = "macos"))]
-fn apply_macos_liquid_glass(_window: &tauri::WebviewWindow) {}
+fn apply_macos_liquid_glass(_window: &tauri::WebviewWindow, _is_popover: bool) {}
 
 fn load_tray_icon(app: &tauri::App) -> Option<Image<'static>> {
     let mut candidates: Vec<PathBuf> = Vec::new();
@@ -85,12 +92,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .manage(state.clone())
         .setup(move |app| {
-            // Apply native macOS NSVisualEffectView(.popover) vibrancy to both studio & tray popover
+            // Apply native macOS NSVisualEffectView + Dark NSAppearance to both studio & tray popover
             if let Some(main_win) = app.get_webview_window("main") {
-                apply_macos_liquid_glass(&main_win);
+                apply_macos_liquid_glass(&main_win, false);
             }
             if let Some(pop_win) = app.get_webview_window("tray-popover") {
-                apply_macos_liquid_glass(&pop_win);
+                apply_macos_liquid_glass(&pop_win, true);
                 let pop_clone = pop_win.clone();
                 pop_win.on_window_event(move |evt| {
                     if let WindowEvent::Focused(false) = evt {
@@ -138,6 +145,9 @@ pub fn run() {
             // Seed 4 photorealistic studio sample photos on first run
             commands::seed_samples_if_empty(app.handle(), &state);
 
+            // Auto-import locally installed Adobe Lightroom presets + Photoshop/ON1 3D LUTs on first boot (zero git bloat!)
+            commands::spawn_first_boot_adobe_import(app.handle().clone(), state.clone());
+
             // Launch local loopback live MCP bridge (127.0.0.1:37421)
             bridge::spawn_mcp_bridge(app.handle().clone(), state.clone());
 
@@ -169,6 +179,8 @@ pub fn run() {
             commands::run_color_match_export,
             commands::install_custom_plugin,
             commands::ai_direct_photo,
+            commands::discover_ai_llm_models,
+            commands::test_ai_llm_bridge,
             commands::create_snapshot,
             commands::list_snapshots,
             commands::export_single_photo,

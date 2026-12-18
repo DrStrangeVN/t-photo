@@ -5,19 +5,21 @@ use crate::xmp::{export_xmp_preset, parse_xmp_preset};
 use std::collections::HashSet;
 
 #[test]
-fn catalog_has_96_unique_presets_across_12_categories() {
+fn catalog_has_152_unique_presets_across_19_categories() {
     let all = builtin_presets();
-    assert_eq!(all.len(), 96);
+    assert_eq!(all.len(), 152);
 
     let mut ids = HashSet::new();
     let mut cats = HashSet::new();
+    let neutral = tphoto_engine::params::DevelopParams::default();
     for p in &all {
         assert!(!p.id.is_empty());
         assert!(!p.name.is_empty());
         assert!(ids.insert(p.id.clone()), "duplicate preset id: {}", p.id);
+        assert_ne!(p.params, neutral, "neutral built-in preset: {}", p.id);
         cats.insert(p.category.clone());
     }
-    assert_eq!(cats.len(), 12);
+    assert_eq!(cats.len(), 19);
 }
 
 #[test]
@@ -157,6 +159,20 @@ fn local_adobe_scanner_produces_unique_non_empty_presets_without_xml_entities() 
             p.params, neutral,
             "no-op preset slipped through: {}",
             p.name
+        );
+    }
+    // Verify Photoshop .look and ON1 .cube LUTs are discovered when installed on this Mac
+    if std::path::Path::new("/Applications/Adobe Photoshop 2026/Presets/3DLUTs").exists() {
+        assert!(
+            scan.luts.iter().any(|l| l.path.ends_with(".look")),
+            "scanner must discover Photoshop .look LUTs"
+        );
+    }
+    if std::path::Path::new("/Library/Application Support/ON1/Extras 2026/LUTs").exists() {
+        let on1_count = scan.luts.iter().filter(|l| l.source == "local-on1").count();
+        assert!(
+            on1_count >= 40,
+            "scanner must discover 44 ON1 LUTs, found {on1_count}"
         );
     }
 }
