@@ -1,5 +1,5 @@
 // language: TypeScript, file: src/components/ExportModal.tsx, target: React 19
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Download, Sparkles, X } from "lucide-react";
 import type { ExportOptions } from "../engine/tauriApi";
 
@@ -7,6 +7,7 @@ interface Props {
   open: boolean;
   batchCount: number;
   defaultFilename: string;
+  defaultUpscale2x?: boolean;
   onClose: () => void;
   onExportSingle: (opts: ExportOptions) => Promise<void>;
   onExportBatch: (opts: ExportOptions, suffix: string) => Promise<void>;
@@ -16,6 +17,7 @@ export const ExportModal: React.FC<Props> = ({
   open,
   batchCount,
   defaultFilename,
+  defaultUpscale2x = false,
   onClose,
   onExportSingle,
   onExportBatch,
@@ -24,9 +26,15 @@ export const ExportModal: React.FC<Props> = ({
   const [quality, setQuality] = useState(95);
   const [resizeEnabled, setResizeEnabled] = useState(false);
   const [maxEdge, setMaxEdge] = useState(2560);
-  const [upscale2x, setUpscale2x] = useState(false);
+  const [upscale2x, setUpscale2x] = useState(defaultUpscale2x);
   const [suffix, setSuffix] = useState("_tphoto");
   const [exporting, setExporting] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setUpscale2x(defaultUpscale2x);
+    }
+  }, [open, defaultUpscale2x]);
 
   if (!open) return null;
 
@@ -105,10 +113,17 @@ export const ExportModal: React.FC<Props> = ({
             </div>
           )}
 
-          <label className="flex items-center justify-between p-2.5 rounded-xl cursor-pointer" style={{ background: "var(--well-bg)" }}>
+          <label className="flex items-center justify-between p-2.5 rounded-xl cursor-pointer" style={{ background: upscale2x ? "var(--accent-soft)" : "var(--well-bg)" }}>
             <span className="flex items-center gap-2">
               <Sparkles className="w-3.5 h-3.5" style={{ color: "var(--accent-text)" }} />
-              <span>Super-Resolution 2x Crisp Upscale</span>
+              <span>
+                Super-Resolution 2x Crisp Upscale
+                {defaultUpscale2x && (
+                  <span className="ml-1.5 text-[10px] font-semibold" style={{ color: "var(--accent-text)" }}>
+                    (Plugin Active)
+                  </span>
+                )}
+              </span>
             </span>
             <input type="checkbox" checked={upscale2x} onChange={(e) => setUpscale2x(e.target.checked)} />
           </label>

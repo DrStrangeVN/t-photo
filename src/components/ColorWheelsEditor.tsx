@@ -64,7 +64,7 @@ const SingleWheel: React.FC<{
         className="relative w-[96px] h-[96px] rounded-full cursor-crosshair touch-none"
         style={{
           background:
-            "radial-gradient(circle, rgba(128,128,128,0.85) 0%, rgba(128,128,128,0.12) 66%, transparent 100%), conic-gradient(from 90deg, #ff3b30, #ffcc00, #34c759, #00c7be, #007aff, #af52de, #ff2d55, #ff3b30)",
+            "radial-gradient(circle, rgba(128,128,128,0.88) 0%, rgba(128,128,128,0.14) 68%, transparent 100%), conic-gradient(from 90deg, hsl(0, 95%, 54%) 0deg, hsl(60, 95%, 52%) 60deg, hsl(120, 82%, 46%) 120deg, hsl(180, 90%, 46%) 180deg, hsl(240, 95%, 58%) 240deg, hsl(300, 90%, 54%) 300deg, hsl(360, 95%, 54%) 360deg)",
           border: "1px solid var(--hairline-strong)",
         }}
       >

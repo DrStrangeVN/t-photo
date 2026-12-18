@@ -50,6 +50,7 @@ export interface BatchExportResult {
 
 export const api = {
   listCatalogPhotos: () => invoke<CatalogPhoto[]>("list_catalog_photos"),
+  setActivePhoto: (photoId: string | null) => invoke<void>("set_active_photo", { photoId }),
   importPhotos: (paths: string[]) => invoke<CatalogPhoto[]>("import_photos", { paths }),
   getPhotoPreview: (photoId: string, maxEdge?: number) =>
     invoke<PreviewPayload>("get_photo_preview", { photoId, maxEdge }),

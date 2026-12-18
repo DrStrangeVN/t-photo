@@ -1,5 +1,12 @@
-// language: TypeScript, file: src/engine/webglPipeline.ts, target: WebGL2 Metal GPU Real-Time Develop Engine
-import type { CompareMode, CurvePoint, DevelopParams, LutTexturePayload, ToneCurve } from "../types/photo";
+// language: TypeScript, file: src/engine/webglPipeline.ts, target: WebGL2 Multi-Pass FBO GPU Develop Engine
+import type {
+  CompareMode,
+  CropTransform,
+  CurvePoint,
+  DevelopParams,
+  LutTexturePayload,
+  ToneCurve,
+} from "../types/photo";
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -9,64 +16,18 @@ const vec2 POS[4] = vec2[4](
   vec2(-1.0,  1.0),
   vec2( 1.0,  1.0)
 );
-out vec2 v_uv;
+out vec2 v_uv;      // Top-left (0,0) -> Bottom-right (1,1), matches HTML image & Rust coords
+out vec2 v_fboUv;   // Bottom-left (0,0) -> Top-right (1,1), matches WebGL FBO texture storage
 void main() {
   vec2 p = POS[gl_VertexID];
   v_uv = vec2(p.x * 0.5 + 0.5, 0.5 - p.y * 0.5);
+  v_fboUv = p * 0.5 + 0.5;
   gl_Position = vec4(p, 0.0, 1.0);
 }
 `;
 
-const FRAG_SRC = `#version 300 es
-precision highp float;
-
-in vec2 v_uv;
-out vec4 outColor;
-
-uniform sampler2D u_image;
-uniform sampler2D u_curveLut; // 256x1 RGBA: R=redCurve, G=greenCurve, B=blueCurve, A=masterRgbCurve
-uniform sampler3D u_lut3d;
-uniform float u_hasLut;
-uniform float u_lutIntensity;
-
-uniform vec2 u_texel;
-uniform vec4 u_cropRect;      // left, top, right, bottom
-uniform vec4 u_geom;          // straightenRad, perspectiveV, perspectiveH, flags(flipH/flipV/rot90)
-uniform int u_rot90;
-uniform int u_flipH;
-uniform int u_flipV;
-
-uniform vec4 u_basic1;        // temperature, tint, exposure, contrast
-uniform vec4 u_basic2;        // highlights, shadows, whites, blacks
-uniform vec4 u_presence;      // texture, clarity, dehaze, vibrance
-uniform vec4 u_satBw;         // saturation, bwFlag, fade, sharpenAmount
-uniform vec4 u_detail;        // noiseLuma, noiseColor, skinSmooth, sharpenMask
-uniform vec4 u_effects;       // vignetteAmt, vignetteMid, vignetteFeather, grainAmt
-uniform vec4 u_optics;        // grainSize, halation, ortonGlow, showClipping
-
-uniform float u_hslHue[8];
-uniform float u_hslSat[8];
-uniform float u_hslLum[8];
-uniform float u_bwMix[8];
-
-uniform vec4 u_cgShadows;     // hue, sat, lum, blending
-uniform vec4 u_cgMidtones;    // hue, sat, lum, balance
-uniform vec4 u_cgHighlights;  // hue, sat, lum, 0
-uniform vec4 u_cgGlobal;      // hue, sat, lum, 0
-
-uniform vec4 u_cal1;          // shadowTint, redHue, redSat, greenHue
-uniform vec4 u_cal2;          // greenSat, blueHue, blueSat, 0
-
-// Up to 6 simultaneous real-time GPU Local Adjustment Masks
-uniform int u_maskCount;
-uniform vec4 u_maskMeta[6];   // type(0=lin,1=rad,2=luma,3=color,4=sky,5=subj), inverted, opacity, paramA
-uniform vec4 u_maskGeom[6];   // sx/cx/minL/hue, sy/cy/maxL/range, ex/rx/sm/minSat, ey/ry/feather/0
-uniform vec4 u_maskTone[6];   // exposure, contrast, highlights, shadows
-uniform vec4 u_maskColor[6];  // temp, tint, saturation, dehaze
-
-uniform int u_compareMode;    // 0=off, 1=before, 2=split-v, 3=split-h
-uniform float u_splitPos;
-
+// Shared GLSL helpers for geometry + masks + color space
+const SHARED_GLSL = `
 float luma(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
@@ -108,44 +69,131 @@ vec3 hsl2rgb(vec3 hsl) {
   ), 0.0, 1.0);
 }
 
-vec3 wheelTint(vec4 w) {
-  if (w.y <= 1e-4) return vec3(0.0);
-  vec3 tintRgb = hsl2rgb(vec3(w.x, 1.0, 0.5));
-  return (tintRgb - 0.5) * (w.y / 100.0) * 0.32;
-}
-
-float hashNoise(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z) * 2.0 - 1.0;
-}
-
-vec2 mapUv(vec2 uv) {
-  // Crop rect
-  vec2 c = mix(u_cropRect.xy, u_cropRect.zw, uv);
-  // Center coordinates for perspective + straighten
+vec2 mapUvShared(vec2 uv, vec4 cropRect, vec4 geom, int rot90, int flipH, int flipV, float rotAspect) {
+  vec2 c = mix(cropRect.xy, cropRect.zw, uv);
   vec2 n = c * 2.0 - 1.0;
-  float pv = u_geom.y / 100.0 * 0.25;
-  float ph = u_geom.z / 100.0 * 0.25;
+  float pv = geom.y / 100.0 * 0.25;
+  float ph = geom.z / 100.0 * 0.25;
   n.x /= max(1.0 + n.y * pv, 0.35);
   n.y /= max(1.0 + n.x * ph, 0.35);
 
-  float rad = -u_geom.x;
+  float rad = -geom.x;
   if (abs(rad) > 1e-4) {
     float zoom = 1.0 + sin(abs(rad)) * 0.45;
     float cs = cos(rad);
     float sn = sin(rad);
-    n = vec2(n.x * cs - n.y * sn, n.x * sn + n.y * cs) / zoom;
+    // Aspect-corrected pixel-space rotation matching Rust pipeline::apply_geometry identically (zero shear!)
+    vec2 p = vec2(n.x * rotAspect, n.y) / zoom;
+    vec2 pr = vec2(p.x * cs - p.y * sn, p.x * sn + p.y * cs);
+    n = vec2(pr.x / max(rotAspect, 1e-4), pr.y);
   }
 
   vec2 mapped = n * 0.5 + 0.5;
-  if (u_flipH == 1) mapped.x = 1.0 - mapped.x;
-  if (u_flipV == 1) mapped.y = 1.0 - mapped.y;
-  int r90 = ((u_rot90 % 4) + 4) % 4;
+  if (flipH == 1) mapped.x = 1.0 - mapped.x;
+  if (flipV == 1) mapped.y = 1.0 - mapped.y;
+  int r90 = ((rot90 % 4) + 4) % 4;
   if (r90 == 1) mapped = vec2(mapped.y, 1.0 - mapped.x);
   else if (r90 == 2) mapped = vec2(1.0 - mapped.x, 1.0 - mapped.y);
   else if (r90 == 3) mapped = vec2(1.0 - mapped.y, mapped.x);
   return mapped;
+}
+
+float evalMaskWeightShared(int idx, vec2 uv, vec3 col, vec4 maskMeta[6], vec4 maskGeom[6]) {
+  int kind = int(maskMeta[idx].x + 0.5);
+  vec4 g = maskGeom[idx];
+  float raw = 0.0;
+  if (kind == 0) {
+    vec2 v = g.zw - g.xy;
+    float l2 = max(dot(v, v), 1e-5);
+    float t = clamp(1.0 - dot(uv - g.xy, v) / l2, 0.0, 1.0);
+    raw = t * t * (3.0 - 2.0 * t);
+  } else if (kind == 1) {
+    vec2 d = (uv - g.xy) / max(g.zw, vec2(0.01));
+    float dist = length(d);
+    float f = clamp(maskMeta[idx].w / 100.0, 0.02, 1.0);
+    float w = clamp(1.0 - (dist - (1.0 - f)) / max(f, 0.01), 0.0, 1.0);
+    raw = w * w * (3.0 - 2.0 * w);
+  } else if (kind == 2) {
+    float l = luma(col);
+    float sm = clamp(g.z, 0.02, 0.5);
+    raw = clamp((l - (g.x - sm)) / sm, 0.0, 1.0) * clamp(((g.y + sm) - l) / sm, 0.0, 1.0);
+  } else if (kind == 3) {
+    vec3 h = rgb2hsl(col);
+    float d = abs(h.x - g.x);
+    d = min(d, 360.0 - d);
+    float hw = clamp(1.0 - d / max(g.y, 5.0), 0.0, 1.0);
+    float sw = clamp((h.y - g.z) / 0.15 + 1.0, 0.0, 1.0);
+    raw = hw * sw;
+  } else if (kind == 4) {
+    float l = luma(col);
+    float f = clamp(g.y / 100.0, 0.05, 0.6);
+    float vert = clamp((g.x + f - uv.y) / (2.0 * f), 0.0, 1.0);
+    float skyTone = clamp((col.b - col.r * 0.55) * 1.4 + l * 0.65, 0.0, 1.0);
+    raw = clamp(vert * skyTone, 0.0, 1.0);
+  } else {
+    vec2 d = (uv - g.xy) / max(vec2(g.z, g.z * 1.2), vec2(0.05));
+    float dist = length(d);
+    float f = clamp(g.w / 100.0, 0.05, 1.0);
+    float w = clamp(1.0 - (dist - (1.0 - f)) / f, 0.0, 1.0);
+    raw = w * w * (3.0 - 2.0 * w);
+  }
+  if (maskMeta[idx].y > 0.5) raw = 1.0 - raw;
+  return raw * clamp(maskMeta[idx].z / 100.0, 0.0, 1.0);
+}
+`;
+
+// PASS 1: Single-evaluation pixel-wise Develop Grade + Local Masks Tone/Color -> FBO A
+const BASE_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler3D;
+in vec2 v_uv;
+out vec4 outColor;
+
+uniform sampler2D u_image;
+uniform sampler2D u_curveLut; // 256x1 RGBA
+uniform sampler3D u_lut3d;
+uniform float u_hasLut;
+uniform float u_lutSize;
+uniform float u_lutIntensity;
+
+uniform vec4 u_cropRect;
+uniform vec4 u_geom;
+uniform int u_rot90;
+uniform int u_flipH;
+uniform int u_flipV;
+uniform float u_rotAspect;
+
+uniform vec4 u_basic1;        // temperature, tint, exposure, contrast
+uniform vec4 u_basic2;        // highlights, shadows, whites, blacks
+uniform vec4 u_presence;      // texture, clarity, dehaze, vibrance
+uniform vec4 u_satBw;         // saturation, bwFlag, fade, 0
+
+uniform float u_hslHue[8];
+uniform float u_hslSat[8];
+uniform float u_hslLum[8];
+uniform float u_bwMix[8];
+
+uniform vec4 u_cgShadows;     // hue, sat, lum, blending
+uniform vec4 u_cgMidtones;    // hue, sat, lum, balance
+uniform vec4 u_cgHighlights;  // hue, sat, lum, 0
+uniform vec4 u_cgGlobal;      // hue, sat, lum, 0
+
+uniform vec4 u_cal1;          // shadowTint, redHue, redSat, greenHue
+uniform vec4 u_cal2;          // greenSat, blueHue, blueSat, 0
+
+uniform int u_maskCount;
+uniform vec4 u_maskMeta[6];
+uniform vec4 u_maskGeom[6];
+uniform vec4 u_maskTone[6];
+uniform vec4 u_maskColor[6];
+
+${SHARED_GLSL}
+
+vec3 wheelTint(vec4 w) {
+  if (w.y <= 1e-4) return vec3(0.0);
+  vec3 tintRgb = hsl2rgb(vec3(w.x, 1.0, 0.5));
+  return (tintRgb - 0.5) * (w.y / 100.0) * 0.32;
 }
 
 vec3 gradeColor(vec3 col) {
@@ -225,16 +273,16 @@ vec3 gradeColor(vec3 col) {
     c = clamp(cal, 0.0, 1.0);
   }
 
-  // 7. Tone Curve LUT (Master RGB -> Individual R, G, B)
+  // 7. Tone Curve LUT with exact texel-center coordinate (matches Rust 256-entry LUT!)
   vec3 cm = vec3(
-    texture(u_curveLut, vec2(c.r, 0.5)).a,
-    texture(u_curveLut, vec2(c.g, 0.5)).a,
-    texture(u_curveLut, vec2(c.b, 0.5)).a
+    texture(u_curveLut, vec2((c.r * 255.0 + 0.5) / 256.0, 0.5)).a,
+    texture(u_curveLut, vec2((c.g * 255.0 + 0.5) / 256.0, 0.5)).a,
+    texture(u_curveLut, vec2((c.b * 255.0 + 0.5) / 256.0, 0.5)).a
   );
   c = vec3(
-    texture(u_curveLut, vec2(cm.r, 0.5)).r,
-    texture(u_curveLut, vec2(cm.g, 0.5)).g,
-    texture(u_curveLut, vec2(cm.b, 0.5)).b
+    texture(u_curveLut, vec2((cm.r * 255.0 + 0.5) / 256.0, 0.5)).r,
+    texture(u_curveLut, vec2((cm.g * 255.0 + 0.5) / 256.0, 0.5)).g,
+    texture(u_curveLut, vec2((cm.b * 255.0 + 0.5) / 256.0, 0.5)).b
   );
 
   // 8. 8-Channel HSL
@@ -313,165 +361,30 @@ vec3 gradeColor(vec3 col) {
     c = vec3(clamp(bl + bonus, 0.0, 1.0));
   }
 
-  // 13. 3D LUT Blending
+  // 13. 3D LUT Blending with exact half-texel center alignment (matches Rust Lut3D::sample!)
   if (u_hasLut > 0.5 && u_lutIntensity > 1e-4) {
-    vec3 lutCol = texture(u_lut3d, clamp(c, 0.0, 1.0)).rgb;
+    float sz = max(u_lutSize, 2.0);
+    vec3 lutCoord = (clamp(c, 0.0, 1.0) * (sz - 1.0) + 0.5) / sz;
+    vec3 lutCol = texture(u_lut3d, lutCoord).rgb;
     c = mix(c, lutCol, clamp(u_lutIntensity / 100.0, 0.0, 1.0));
   }
 
   return clamp(c, 0.0, 1.0);
 }
 
-float evalMaskWeight(int idx, vec2 uv, vec3 col) {
-  int kind = int(u_maskMeta[idx].x + 0.5);
-  vec4 g = u_maskGeom[idx];
-  float raw = 0.0;
-  if (kind == 0) {
-    vec2 v = g.zw - g.xy;
-    float l2 = max(dot(v, v), 1e-5);
-    float t = clamp(1.0 - dot(uv - g.xy, v) / l2, 0.0, 1.0);
-    raw = t * t * (3.0 - 2.0 * t);
-  } else if (kind == 1) {
-    vec2 d = (uv - g.xy) / max(g.zw, vec2(0.01));
-    float dist = length(d);
-    float f = clamp(u_maskMeta[idx].w / 100.0, 0.02, 1.0);
-    float w = clamp(1.0 - (dist - (1.0 - f)) / max(f, 0.01), 0.0, 1.0);
-    raw = w * w * (3.0 - 2.0 * w);
-  } else if (kind == 2) {
-    float l = luma(col);
-    float sm = clamp(g.z, 0.02, 0.5);
-    raw = clamp((l - (g.x - sm)) / sm, 0.0, 1.0) * clamp(((g.y + sm) - l) / sm, 0.0, 1.0);
-  } else if (kind == 3) {
-    vec3 h = rgb2hsl(col);
-    float d = abs(h.x - g.x);
-    d = min(d, 360.0 - d);
-    float hw = clamp(1.0 - d / max(g.y, 5.0), 0.0, 1.0);
-    float sw = clamp((h.y - g.z) / 0.15 + 1.0, 0.0, 1.0);
-    raw = hw * sw;
-  } else if (kind == 4) {
-    float l = luma(col);
-    float f = clamp(g.y / 100.0, 0.05, 0.6);
-    float vert = clamp((g.x + f - uv.y) / (2.0 * f), 0.0, 1.0);
-    float skyTone = clamp((col.b - col.r * 0.55) * 1.4 + l * 0.65, 0.0, 1.0);
-    raw = clamp(vert * skyTone, 0.0, 1.0);
-  } else {
-    vec2 d = (uv - g.xy) / max(vec2(g.z, g.z * 1.2), vec2(0.05));
-    float dist = length(d);
-    float f = clamp(g.w / 100.0, 0.05, 1.0);
-    float w = clamp(1.0 - (dist - (1.0 - f)) / f, 0.0, 1.0);
-    raw = w * w * (3.0 - 2.0 * w);
-  }
-  if (u_maskMeta[idx].y > 0.5) raw = 1.0 - raw;
-  return raw * clamp(u_maskMeta[idx].z / 100.0, 0.0, 1.0);
-}
-
 void main() {
-  vec2 uv = mapUv(v_uv);
+  vec2 uv = mapUvShared(v_uv, u_cropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
   if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-    outColor = vec4(0.06, 0.07, 0.09, 1.0);
+    outColor = vec4(0.06, 0.07, 0.09, 0.0);
     return;
   }
 
-  vec3 orig = texture(u_image, uv).rgb;
+  vec3 c = gradeColor(texture(u_image, uv).rgb);
 
-  // Before / Split Comparison
-  bool showOriginal = (u_compareMode == 1)
-    || (u_compareMode == 2 && v_uv.x < u_splitPos)
-    || (u_compareMode == 3 && v_uv.y < u_splitPos);
-  if (showOriginal) {
-    outColor = vec4(orig, 1.0);
-    return;
-  }
-
-  // Multi-tap neighborhood for Clarity / Texture / Sharpen / Denoise / Skin Smooth / Halation / Orton
-  vec3 c = gradeColor(orig);
-
-  bool needSpatial = abs(u_presence.x) > 0.5 || abs(u_presence.y) > 0.5
-    || u_satBw.w > 0.5 || u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5
-    || u_optics.y > 0.5 || u_optics.z > 0.5;
-
-  if (needSpatial) {
-    vec2 px = u_texel;
-    vec3 n1 = gradeColor(texture(u_image, uv + vec2(px.x, 0.0)).rgb);
-    vec3 n2 = gradeColor(texture(u_image, uv - vec2(px.x, 0.0)).rgb);
-    vec3 n3 = gradeColor(texture(u_image, uv + vec2(0.0, px.y)).rgb);
-    vec3 n4 = gradeColor(texture(u_image, uv - vec2(0.0, px.y)).rgb);
-    vec3 fineBlur = (n1 + n2 + n3 + n4 + c) * 0.2;
-
-    // Edge-preserving bilateral denoise & portrait skin smooth
-    float lOrig = luma(c);
-    float lBlur = luma(fineBlur);
-    float edge = abs(lOrig - lBlur);
-    float edgeW = exp(-edge * edge / 0.008);
-
-    if (u_detail.y > 0.5) {
-      float nc = (u_detail.y / 100.0) * 0.85;
-      c = clamp(c + ((fineBlur - lBlur) - (c - lOrig)) * nc, 0.0, 1.0);
-    }
-    if (u_detail.x > 0.5) {
-      c = mix(c, fineBlur, (u_detail.x / 100.0) * 0.7 * edgeW);
-    }
-    if (u_detail.z > 0.5) {
-      vec3 shsl = rgb2hsl(c);
-      bool isSkin = (shsl.x <= 46.0 || shsl.x >= 345.0) && shsl.y >= 0.12 && shsl.y <= 0.72 && shsl.z >= 0.25 && shsl.z <= 0.90;
-      if (isSkin) {
-        vec3 s1 = gradeColor(texture(u_image, uv + vec2(px.x * 2.5, px.y * 2.5)).rgb);
-        vec3 s2 = gradeColor(texture(u_image, uv + vec2(-px.x * 2.5, px.y * 2.5)).rgb);
-        vec3 s3 = gradeColor(texture(u_image, uv + vec2(px.x * 2.5, -px.y * 2.5)).rgb);
-        vec3 s4 = gradeColor(texture(u_image, uv + vec2(-px.x * 2.5, -px.y * 2.5)).rgb);
-        vec3 skinBlur = (fineBlur + s1 + s2 + s3 + s4) * 0.2;
-        c = mix(c, skinBlur, (u_detail.z / 100.0) * 0.68 * edgeW);
-      }
-    }
-
-    // Wide-radius samples for Clarity, Halation, Orton
-    vec2 wp = px * 5.0;
-    vec3 w1 = gradeColor(texture(u_image, uv + vec2(wp.x, wp.y)).rgb);
-    vec3 w2 = gradeColor(texture(u_image, uv + vec2(-wp.x, wp.y)).rgb);
-    vec3 w3 = gradeColor(texture(u_image, uv + vec2(wp.x, -wp.y)).rgb);
-    vec3 w4 = gradeColor(texture(u_image, uv + vec2(-wp.x, -wp.y)).rgb);
-    vec3 wideBlur = (w1 + w2 + w3 + w4 + fineBlur) * 0.2;
-
-    if (abs(u_presence.y) > 0.5) {
-      float midM = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-      float amt = (u_presence.y / 100.0) * 0.58 * (0.35 + 0.65 * midM);
-      c = clamp(c + (c - wideBlur) * amt, 0.0, 1.0);
-    }
-
-    // Texture + Edge-masked Unsharp Mask Sharpening
-    float maskThresh = (u_detail.w / 100.0) * 0.08;
-    float edgeGate = edge > maskThresh ? 1.0 : 0.0;
-    float shTotal = (u_presence.x / 100.0) * 0.45 + (u_satBw.w / 100.0) * 0.85 * edgeGate;
-    if (abs(shTotal) > 1e-4) {
-      c = clamp(c + (c - fineBlur) * shTotal, 0.0, 1.0);
-    }
-
-    // 35mm Optical Halation
-    if (u_optics.y > 0.5) {
-      vec3 hSum = vec3(0.0);
-      vec2 hp = px * 8.0;
-      for (int i = 0; i < 4; i++) {
-        vec2 off = i == 0 ? vec2(hp.x, 0.0) : (i == 1 ? vec2(-hp.x, 0.0) : (i == 2 ? vec2(0.0, hp.y) : vec2(0.0, -hp.y)));
-        vec3 sp = gradeColor(texture(u_image, uv + off).rgb);
-        float k = clamp((luma(sp) - 0.72) / 0.28, 0.0, 1.0);
-        hSum += vec3(sp.r * k, sp.g * k * 0.42, sp.b * k * 0.12);
-      }
-      vec3 bloom = (hSum * 0.25) * (u_optics.y / 100.0) * 0.85;
-      c = clamp(1.0 - (1.0 - c) * (1.0 - clamp(bloom, 0.0, 0.9)), 0.0, 1.0);
-    }
-
-    // Orton Dream Glow
-    if (u_optics.z > 0.5) {
-      float s = (u_optics.z / 100.0) * 0.55;
-      vec3 scr = 1.0 - (1.0 - c) * (1.0 - wideBlur);
-      c = clamp(c * (1.0 - s * 0.35) + scr * s * 0.55, 0.0, 1.0);
-    }
-  }
-
-  // Local Adjustment Masks
+  // Local Adjustment Masks (Tone & Color, identical order to Rust Stage 1)
   for (int i = 0; i < 6; i++) {
     if (i >= u_maskCount) break;
-    float mw = evalMaskWeight(i, v_uv, c);
+    float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
     if (mw <= 1e-4) continue;
     vec3 mc = c;
     float mt = u_maskColor[i].x / 100.0;
@@ -496,7 +409,188 @@ void main() {
     c = mix(c, mc, mw);
   }
 
-  // Post-Crop Vignette
+  outColor = vec4(c, 1.0);
+}
+`;
+
+// PASS 2: Separable 9-Tap True Gaussian Blur (Horizontal or Vertical) — ZERO ghosting!
+const BLUR_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform vec2 u_dir; // (stepX, 0) or (0, stepY)
+
+void main() {
+  const float W[5] = float[5](0.22702703, 0.19459459, 0.12162162, 0.05405405, 0.01621622);
+  vec3 acc = texture(u_src, v_fboUv).rgb * W[0];
+  for (int i = 1; i < 5; i++) {
+    vec2 off = u_dir * float(i);
+    acc += texture(u_src, clamp(v_fboUv + off, 0.0, 1.0)).rgb * W[i];
+    acc += texture(u_src, clamp(v_fboUv - off, 0.0, 1.0)).rgb * W[i];
+  }
+  outColor = vec4(acc, 1.0);
+}
+`;
+
+// PASS 3: 35mm Optical Halation Highlight Extractor (exact Rust luma > 0.72 crimson/amber scatter)
+const HALATION_THRESH_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_graded;
+
+void main() {
+  vec3 c = texture(u_graded, v_fboUv).rgb;
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  float k = clamp((l - 0.72) / 0.28, 0.0, 1.0);
+  outColor = vec4(c.r * k, c.g * k * 0.42, c.b * k * 0.12, 1.0);
+}
+`;
+
+// PASS 4: Final Studio Composite (Bilateral Denoise, Skin Smooth, Separable Clarity, Unsharp Mask,
+//         Local Mask Clarity/Sharpness, 35mm Halation, Orton Glow, Vignette, Film Grain, Compare, Clipping)
+const COMPOSITE_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_uv;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_image;
+uniform sampler2D u_graded;
+uniform sampler2D u_fineBlur;
+uniform sampler2D u_wideBlur;
+uniform sampler2D u_halationBlur;
+
+uniform vec4 u_cropRect;
+uniform vec4 u_geom;
+uniform int u_rot90;
+uniform int u_flipH;
+uniform int u_flipV;
+uniform float u_rotAspect;
+
+uniform vec4 u_presence;      // texture, clarity, dehaze, vibrance
+uniform vec4 u_detail;        // noiseLuma, noiseColor, skinSmooth, sharpenMask
+uniform vec4 u_sharpen;       // sharpenAmount, hasFine, hasWide, hasHalation
+uniform vec4 u_effects;       // vignetteAmt, vignetteMid, vignetteFeather, grainAmt
+uniform vec4 u_optics;        // grainSize, halation, ortonGlow, showClipping
+
+uniform int u_maskCount;
+uniform vec4 u_maskMeta[6];
+uniform vec4 u_maskGeom[6];
+uniform vec4 u_maskDetail[6]; // clarity, sharpness, 0, 0
+
+uniform int u_compareMode;    // 0=off, 1=before, 2=split-v, 3=split-h
+uniform float u_splitPos;
+
+${SHARED_GLSL}
+
+float hashNoise(vec2 p) {
+  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+  p3 += dot(p3, p3.yzx + 33.33);
+  return fract((p3.x + p3.y) * p3.z) * 2.0 - 1.0;
+}
+
+void main() {
+  // Check out-of-bounds matte from geometry warp
+  vec4 baseSample = texture(u_graded, v_fboUv);
+  if (baseSample.a < 0.5) {
+    outColor = vec4(0.06, 0.07, 0.09, 1.0);
+    return;
+  }
+
+  bool showOriginal = (u_compareMode == 1)
+    || (u_compareMode == 2 && v_uv.x < u_splitPos)
+    || (u_compareMode == 3 && v_uv.y < u_splitPos);
+  if (showOriginal) {
+    vec2 uv = mapUvShared(v_uv, u_cropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
+    outColor = vec4(texture(u_image, uv).rgb, 1.0);
+    return;
+  }
+
+  vec3 c = baseSample.rgb;
+
+  // Stage 2: Edge-Preserving Bilateral Denoise & Portrait Skin Smooth (from separable fineBlur)
+  if (u_sharpen.y > 0.5 && (u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5)) {
+    vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
+    float lOrig = luma(c);
+    float lBlur = luma(fineBlur);
+    float edge = abs(lOrig - lBlur);
+    float edgeW = exp(-edge * edge / 0.008);
+
+    if (u_detail.y > 0.5) {
+      float nc = (u_detail.y / 100.0) * 0.85;
+      c = clamp(c + ((fineBlur - lBlur) - (c - lOrig)) * nc, 0.0, 1.0);
+    }
+    if (u_detail.x > 0.5) {
+      c = mix(c, fineBlur, (u_detail.x / 100.0) * 0.72 * edgeW);
+    }
+    if (u_detail.z > 0.5) {
+      vec3 shsl = rgb2hsl(c);
+      bool isSkin = (shsl.x <= 46.0 || shsl.x >= 345.0)
+        && shsl.y >= 0.12 && shsl.y <= 0.72
+        && shsl.z >= 0.25 && shsl.z <= 0.90;
+      if (isSkin) {
+        vec3 skinRef = u_sharpen.z > 0.5 ? mix(fineBlur, texture(u_wideBlur, v_fboUv).rgb, 0.35) : fineBlur;
+        c = mix(c, skinRef, (u_detail.z / 100.0) * 0.65 * edgeW);
+      }
+    }
+  }
+
+  // Stage 3a: Global + Local Mask Clarity (from smooth separable wideBlur)
+  if (u_sharpen.z > 0.5) {
+    float totalClarity = (u_presence.y / 100.0) * 0.62;
+    for (int i = 0; i < 6; i++) {
+      if (i >= u_maskCount) break;
+      if (abs(u_maskDetail[i].x) > 0.5) {
+        float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
+        totalClarity += (u_maskDetail[i].x / 100.0) * 0.55 * mw;
+      }
+    }
+    if (abs(totalClarity) > 1e-4) {
+      vec3 wideBlur = texture(u_wideBlur, v_fboUv).rgb;
+      float midM = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
+      float gain = totalClarity * (0.35 + 0.65 * midM);
+      c = clamp(c + (c - wideBlur) * gain, 0.0, 1.0);
+    }
+  }
+
+  // Stage 3b: Texture + Edge-Masked Unsharp Mask Sharpening + Local Mask Sharpness
+  if (u_sharpen.y > 0.5) {
+    vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
+    float edge = abs(luma(c) - luma(fineBlur));
+    float maskThresh = (u_detail.w / 100.0) * 0.08;
+    float edgeGate = edge > maskThresh ? 1.0 : 0.0;
+    float shTotal = (u_presence.x / 100.0) * 0.45 + (u_sharpen.x / 100.0) * 0.85 * edgeGate;
+    for (int i = 0; i < 6; i++) {
+      if (i >= u_maskCount) break;
+      if (abs(u_maskDetail[i].y) > 0.5) {
+        float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
+        shTotal += (u_maskDetail[i].y / 100.0) * 0.65 * mw;
+      }
+    }
+    if (abs(shTotal) > 1e-4) {
+      c = clamp(c + (c - fineBlur) * shTotal, 0.0, 1.0);
+    }
+  }
+
+  // Stage 4a: 35mm Optical Halation (true separable Gaussian highlight bloom — matches Rust!)
+  if (u_sharpen.w > 0.5 && u_optics.y > 0.5) {
+    vec3 bloom = texture(u_halationBlur, v_fboUv).rgb * (u_optics.y / 100.0) * 0.75;
+    c = clamp(1.0 - (1.0 - c) * (1.0 - clamp(bloom, 0.0, 0.9)), 0.0, 1.0);
+  }
+
+  // Stage 4b: Orton Dream Glow (true separable wide Gaussian bloom — matches Rust!)
+  if (u_sharpen.z > 0.5 && u_optics.z > 0.5) {
+    vec3 wideBlur = texture(u_wideBlur, v_fboUv).rgb;
+    float s = (u_optics.z / 100.0) * 0.55;
+    vec3 scr = 1.0 - (1.0 - c) * (1.0 - wideBlur);
+    c = clamp(c * (1.0 - s * 0.35) + scr * s * 0.55, 0.0, 1.0);
+  }
+
+  // Stage 5a: Post-Crop Vignette
   if (abs(u_effects.x) > 0.5) {
     vec2 vn = v_uv * 2.0 - 1.0;
     float dist = length(vn) / 1.4142135;
@@ -509,11 +603,11 @@ void main() {
     else c += (1.0 - c) * (va * 0.65 * falloff);
   }
 
-  // Photographic Film Grain
+  // Stage 5b: Photographic Film Grain
   if (u_effects.w > 0.5) {
     float scale = max(0.35 + (u_optics.x / 100.0) * 1.8, 0.25);
     float midW = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-    float n = hashNoise(floor(gl_FragCoord.xy / scale)) * (u_effects.w / 100.0) * 0.13 * (0.35 + 0.65 * midW);
+    float n = hashNoise(floor(gl_FragCoord.xy / scale)) * (u_effects.w / 100.0) * 0.14 * (0.35 + 0.65 * midW);
     c = clamp(c + n, 0.0, 1.0);
   }
 
@@ -526,11 +620,12 @@ void main() {
     }
   }
 
-  outColor = vec4(c, 1.0);
+  outColor = vec4(clamp(c, 0.0, 1.0), 1.0);
 }
 `;
 
-function compileCurveChannel(points: CurvePoint[]): Float32Array {
+/** Pure Fritsch-Carlson monotone Hermite spline LUT (shared by WebGL2 & ToneCurveEditor UI!). */
+export function compileCurveChannel(points: CurvePoint[]): Float32Array {
   const lut = new Float32Array(256);
   if (!points || points.length < 2) {
     for (let i = 0; i < 256; i++) lut[i] = i / 255;
@@ -540,12 +635,23 @@ function compileCurveChannel(points: CurvePoint[]): Float32Array {
     .map((p) => [Math.max(0, Math.min(1, p.x / 255)), Math.max(0, Math.min(1, p.y / 255))] as const)
     .sort((a, b) => a[0] - b[0]);
 
-  const n = pts.length;
+  const dedup: Array<readonly [number, number]> = [];
+  for (const pt of pts) {
+    if (dedup.length === 0 || Math.abs(pt[0] - dedup[dedup.length - 1][0]) > 1e-4) {
+      dedup.push(pt);
+    }
+  }
+  if (dedup.length < 2) {
+    for (let i = 0; i < 256; i++) lut[i] = i / 255;
+    return lut;
+  }
+
+  const n = dedup.length;
   const dx = new Float32Array(n - 1);
   const d = new Float32Array(n - 1);
   for (let i = 0; i < n - 1; i++) {
-    dx[i] = Math.max(1e-5, pts[i + 1][0] - pts[i][0]);
-    d[i] = (pts[i + 1][1] - pts[i][1]) / dx[i];
+    dx[i] = Math.max(1e-5, dedup[i + 1][0] - dedup[i][0]);
+    d[i] = (dedup[i + 1][1] - dedup[i][1]) / dx[i];
   }
   const m = new Float32Array(n);
   m[0] = d[0];
@@ -560,63 +666,160 @@ function compileCurveChannel(points: CurvePoint[]): Float32Array {
   }
   for (let i = 0; i < 256; i++) {
     const x = i / 255;
-    if (x <= pts[0][0]) {
-      lut[i] = pts[0][1];
+    if (x <= dedup[0][0]) {
+      lut[i] = dedup[0][1];
       continue;
     }
-    if (x >= pts[n - 1][0]) {
-      lut[i] = pts[n - 1][1];
+    if (x >= dedup[n - 1][0]) {
+      lut[i] = dedup[n - 1][1];
       continue;
     }
     let seg = 0;
     for (let k = 0; k < n - 1; k++) {
-      if (x >= pts[k][0] && x <= pts[k + 1][0]) {
+      if (x >= dedup[k][0] && x <= dedup[k + 1][0]) {
         seg = k;
         break;
       }
     }
     const h = dx[seg];
-    const t = Math.max(0, Math.min(1, (x - pts[seg][0]) / h));
+    const t = Math.max(0, Math.min(1, (x - dedup[seg][0]) / h));
     const t2 = t * t;
     const t3 = t2 * t;
     const y =
-      (2 * t3 - 3 * t2 + 1) * pts[seg][1] +
+      (2 * t3 - 3 * t2 + 1) * dedup[seg][1] +
       (t3 - 2 * t2 + t) * h * m[seg] +
-      (-2 * t3 + 3 * t2) * pts[seg + 1][1] +
+      (-2 * t3 + 3 * t2) * dedup[seg + 1][1] +
       (t3 - t2) * h * m[seg + 1];
     lut[i] = Math.max(0, Math.min(1, y));
   }
   return lut;
 }
 
-function buildPackedCurveTextureData(curve: ToneCurve): Uint8Array {
-  const rgb = compileCurveChannel(curve.rgb);
-  const red = compileCurveChannel(curve.red);
-  const green = compileCurveChannel(curve.green);
-  const blue = compileCurveChannel(curve.blue);
-
+/** Evaluate effective RGB curve including parametric Shadows/Darks/Lights/Highlights regions. */
+export function compileEffectiveChannelLut(
+  curve: ToneCurve,
+  channel: "rgb" | "red" | "green" | "blue",
+): Float32Array {
+  const base = compileCurveChannel(curve[channel]);
+  if (channel !== "rgb") return base;
   const sh = curve.shadows / 100;
   const dk = curve.darks / 100;
   const lt = curve.lights / 100;
   const hi = curve.highlights / 100;
-
-  const data = new Uint8Array(256 * 4);
+  if (Math.abs(sh) <= 1e-4 && Math.abs(dk) <= 1e-4 && Math.abs(lt) <= 1e-4 && Math.abs(hi) <= 1e-4) {
+    return base;
+  }
+  const out = new Float32Array(256);
   for (let i = 0; i < 256; i++) {
     const x = i / 255;
-    let m = rgb[i];
-    if (Math.abs(sh) > 1e-4 || Math.abs(dk) > 1e-4 || Math.abs(lt) > 1e-4 || Math.abs(hi) > 1e-4) {
-      const wSh = Math.exp(-Math.pow(x - 0.12, 2) / 0.025);
-      const wDk = Math.exp(-Math.pow(x - 0.35, 2) / 0.035);
-      const wLt = Math.exp(-Math.pow(x - 0.65, 2) / 0.035);
-      const wHi = Math.exp(-Math.pow(x - 0.88, 2) / 0.025);
-      m = Math.max(0, Math.min(1, m + (sh * wSh + dk * wDk + lt * wLt + hi * wHi) * 0.22));
-    }
+    const wSh = Math.exp(-Math.pow(x - 0.12, 2) / 0.025);
+    const wDk = Math.exp(-Math.pow(x - 0.35, 2) / 0.035);
+    const wLt = Math.exp(-Math.pow(x - 0.65, 2) / 0.035);
+    const wHi = Math.exp(-Math.pow(x - 0.88, 2) / 0.025);
+    out[i] = Math.max(0, Math.min(1, base[i] + (sh * wSh + dk * wDk + lt * wLt + hi * wHi) * 0.22));
+  }
+  return out;
+}
+
+function buildPackedCurveTextureData(curve: ToneCurve): Uint8Array {
+  const rgb = compileEffectiveChannelLut(curve, "rgb");
+  const red = compileCurveChannel(curve.red);
+  const green = compileCurveChannel(curve.green);
+  const blue = compileCurveChannel(curve.blue);
+  const data = new Uint8Array(256 * 4);
+  for (let i = 0; i < 256; i++) {
     data[i * 4] = Math.round(red[i] * 255);
     data[i * 4 + 1] = Math.round(green[i] * 255);
     data[i * 4 + 2] = Math.round(blue[i] * 255);
-    data[i * 4 + 3] = Math.round(m * 255);
+    data[i * 4 + 3] = Math.round(rgb[i] * 255);
   }
   return data;
+}
+
+/** Pure helper matching Rust `apply_geometry` output pixel dimensions (post-rotate90 & post-crop). */
+export function computeCroppedDimensions(
+  imgW: number,
+  imgH: number,
+  crop: CropTransform,
+  ignoreCropRect = false,
+): { width: number; height: number; rotW: number; rotH: number } {
+  const r90 = ((crop.rotate_90 % 4) + 4) % 4;
+  const rotW = r90 % 2 === 1 ? imgH : imgW;
+  const rotH = r90 % 2 === 1 ? imgW : imgH;
+  if (ignoreCropRect) {
+    return { width: Math.max(1, rotW), height: Math.max(1, rotH), rotW, rotH };
+  }
+  const l = Math.max(0, Math.min(0.98, crop.left));
+  const t = Math.max(0, Math.min(0.98, crop.top));
+  const r = Math.max(l + 0.02, Math.min(1, crop.right));
+  const b = Math.max(t + 0.02, Math.min(1, crop.bottom));
+  return {
+    width: Math.max(1, Math.round((r - l) * rotW)),
+    height: Math.max(1, Math.round((b - t) * rotH)),
+    rotW,
+    rotH,
+  };
+}
+
+/** CPU mirror of GLSL `mapUvShared` so WB Eyedropper samples the exact ungraded source pixel! */
+export function mapViewportUvToSourceUv(
+  uvx: number,
+  uvy: number,
+  crop: CropTransform,
+  imgW: number,
+  imgH: number,
+  ignoreCropRect = false,
+): { u: number; v: number } {
+  const r90 = ((crop.rotate_90 % 4) + 4) % 4;
+  const rotW = r90 % 2 === 1 ? imgH : imgW;
+  const rotH = r90 % 2 === 1 ? imgW : imgH;
+  const rotAspect = rotW / Math.max(1, rotH);
+
+  const l = ignoreCropRect ? 0 : crop.left;
+  const t = ignoreCropRect ? 0 : crop.top;
+  const r = ignoreCropRect ? 1 : crop.right;
+  const b = ignoreCropRect ? 1 : crop.bottom;
+
+  const cx = l + (r - l) * uvx;
+  const cy = t + (b - t) * uvy;
+  let nx = cx * 2 - 1;
+  let ny = cy * 2 - 1;
+
+  const pv = (crop.perspective_v / 100) * 0.25;
+  const ph = (crop.perspective_h / 100) * 0.25;
+  nx /= Math.max(1 + ny * pv, 0.35);
+  ny /= Math.max(1 + nx * ph, 0.35);
+
+  const rad = (-crop.straighten * Math.PI) / 180;
+  if (Math.abs(rad) > 1e-4) {
+    const zoom = 1 + Math.sin(Math.abs(rad)) * 0.45;
+    const cs = Math.cos(rad);
+    const sn = Math.sin(rad);
+    const px = (nx * rotAspect) / zoom;
+    const py = ny / zoom;
+    const rx = px * cs - py * sn;
+    const ry = px * sn + py * cs;
+    nx = rx / Math.max(rotAspect, 1e-4);
+    ny = ry;
+  }
+
+  let mx = nx * 0.5 + 0.5;
+  let my = ny * 0.5 + 0.5;
+  if (crop.flip_horizontal) mx = 1 - mx;
+  if (crop.flip_vertical) my = 1 - my;
+  if (r90 === 1) {
+    const ox = mx;
+    mx = my;
+    my = 1 - ox;
+  } else if (r90 === 2) {
+    mx = 1 - mx;
+    my = 1 - my;
+  } else if (r90 === 3) {
+    const ox = mx;
+    mx = 1 - my;
+    my = ox;
+  }
+  return { u: mx, v: my };
 }
 
 export interface LiveHistogram {
@@ -628,17 +831,45 @@ export interface LiveHistogram {
   highlightClip: boolean;
 }
 
+interface FboTarget {
+  fbo: WebGLFramebuffer;
+  tex: WebGLTexture;
+  w: number;
+  h: number;
+}
+
 export class WebGLPhotoEngine {
   private gl: WebGL2RenderingContext;
-  private program: WebGLProgram;
+  private baseProg: WebGLProgram;
+  private blurProg: WebGLProgram;
+  private halThreshProg: WebGLProgram;
+  private compositeProg: WebGLProgram;
+
   private imgTex: WebGLTexture;
   private curveTex: WebGLTexture;
   private lutTex: WebGLTexture;
   private hasLut = false;
+  private lutSize = 2;
   private loadedLutId: string | null = null;
   private imgWidth = 1;
   private imgHeight = 1;
-  private uniforms: Record<string, WebGLUniformLocation | null> = {};
+
+  // Multi-pass FBO targets (full-res graded, full-res fine blur ping-pong, half-res wide/halation ping-pong)
+  private fboGraded: FboTarget;
+  private fboFineA: FboTarget;
+  private fboFineB: FboTarget;
+  private fboWideA: FboTarget;
+  private fboWideB: FboTarget;
+  private fboHalA: FboTarget;
+  private fboHalB: FboTarget;
+
+  // Offscreen 2D canvas copy of the ungraded source photo for exact Lightroom WB Eyedropper sampling
+  private srcSampleCanvas: HTMLCanvasElement;
+  private srcSampleCtx: CanvasRenderingContext2D | null;
+  private srcSampleW = 0;
+  private srcSampleH = 0;
+
+  private uniformCache = new Map<WebGLProgram, Record<string, WebGLUniformLocation | null>>();
 
   constructor(canvas: HTMLCanvasElement) {
     const gl = canvas.getContext("webgl2", {
@@ -652,17 +883,10 @@ export class WebGLPhotoEngine {
     }
     this.gl = gl;
 
-    const vs = this.compileShader(gl.VERTEX_SHADER, VERT_SRC);
-    const fs = this.compileShader(gl.FRAGMENT_SHADER, FRAG_SRC);
-    const prog = gl.createProgram();
-    if (!prog) throw new Error("Failed to create WebGL program");
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(prog) ?? "Shader link failed");
-    }
-    this.program = prog;
+    this.baseProg = this.linkProgram(VERT_SRC, BASE_FRAG_SRC);
+    this.blurProg = this.linkProgram(VERT_SRC, BLUR_FRAG_SRC);
+    this.halThreshProg = this.linkProgram(VERT_SRC, HALATION_THRESH_FRAG_SRC);
+    this.compositeProg = this.linkProgram(VERT_SRC, COMPOSITE_FRAG_SRC);
 
     this.imgTex = this.createTex2D(gl.LINEAR);
     this.curveTex = this.createTex2D(gl.LINEAR);
@@ -676,13 +900,23 @@ export class WebGLPhotoEngine {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-    // Init tiny 2x2x2 identity 3D LUT so sampler3D is always complete
     const idData = new Uint8Array([
       0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 0,
       0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255,
     ]);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 2, 2, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, idData);
+
+    this.fboGraded = this.createFbo(4, 4);
+    this.fboFineA = this.createFbo(4, 4);
+    this.fboFineB = this.createFbo(4, 4);
+    this.fboWideA = this.createFbo(4, 4);
+    this.fboWideB = this.createFbo(4, 4);
+    this.fboHalA = this.createFbo(4, 4);
+    this.fboHalB = this.createFbo(4, 4);
+
+    this.srcSampleCanvas = document.createElement("canvas");
+    this.srcSampleCtx = this.srcSampleCanvas.getContext("2d", { willReadFrequently: true });
   }
 
   private compileShader(type: number, src: string): WebGLShader {
@@ -697,6 +931,23 @@ export class WebGLPhotoEngine {
     return sh;
   }
 
+  private linkProgram(vertSrc: string, fragSrc: string): WebGLProgram {
+    const gl = this.gl;
+    const vs = this.compileShader(gl.VERTEX_SHADER, vertSrc);
+    const fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc);
+    const prog = gl.createProgram();
+    if (!prog) throw new Error("Failed to create WebGL program");
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+      throw new Error(gl.getProgramInfoLog(prog) ?? "Shader link failed");
+    }
+    return prog;
+  }
+
   private createTex2D(filter: number): WebGLTexture {
     const gl = this.gl;
     const tex = gl.createTexture();
@@ -709,11 +960,40 @@ export class WebGLPhotoEngine {
     return tex;
   }
 
-  private loc(name: string): WebGLUniformLocation | null {
-    if (!(name in this.uniforms)) {
-      this.uniforms[name] = this.gl.getUniformLocation(this.program, name);
+  private createFbo(w: number, h: number): FboTarget {
+    const gl = this.gl;
+    const tex = this.createTex2D(gl.LINEAR);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    const fbo = gl.createFramebuffer();
+    if (!fbo) throw new Error("FBO alloc failed");
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { fbo, tex, w, h };
+  }
+
+  private resizeFboIfNeeded(target: FboTarget, w: number, h: number): void {
+    const nw = Math.max(2, Math.round(w));
+    const nh = Math.max(2, Math.round(h));
+    if (target.w === nw && target.h === nh) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, target.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, nw, nh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    target.w = nw;
+    target.h = nh;
+  }
+
+  private loc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let map = this.uniformCache.get(prog);
+    if (!map) {
+      map = {};
+      this.uniformCache.set(prog, map);
     }
-    return this.uniforms[name];
+    if (!(name in map)) {
+      map[name] = this.gl.getUniformLocation(prog, name);
+    }
+    return map[name];
   }
 
   public setImage(img: HTMLImageElement): void {
@@ -723,6 +1003,44 @@ export class WebGLPhotoEngine {
     gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+
+    // Prepare compact ungraded source buffer for accurate WB Eyedropper sampling
+    const maxSample = 800;
+    const scale = Math.min(1, maxSample / Math.max(this.imgWidth, this.imgHeight));
+    this.srcSampleW = Math.max(1, Math.round(this.imgWidth * scale));
+    this.srcSampleH = Math.max(1, Math.round(this.imgHeight * scale));
+    this.srcSampleCanvas.width = this.srcSampleW;
+    this.srcSampleCanvas.height = this.srcSampleH;
+    this.srcSampleCtx?.drawImage(img, 0, 0, this.srcSampleW, this.srcSampleH);
+  }
+
+  /** Sample a 5x5 average ungraded RGB patch from the source image at viewport UV (0..1). */
+  public sampleSourcePatchRgb(
+    vx: number,
+    vy: number,
+    crop: CropTransform,
+    ignoreCropRect = false,
+  ): { r: number; g: number; b: number } | null {
+    if (!this.srcSampleCtx || this.srcSampleW < 1 || this.srcSampleH < 1) return null;
+    const { u, v } = mapViewportUvToSourceUv(vx, vy, crop, this.imgWidth, this.imgHeight, ignoreCropRect);
+    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+    const cx = Math.floor(u * (this.srcSampleW - 1));
+    const cy = Math.floor(v * (this.srcSampleH - 1));
+    const x0 = Math.max(0, cx - 2);
+    const y0 = Math.max(0, cy - 2);
+    const pw = Math.min(5, this.srcSampleW - x0);
+    const ph = Math.min(5, this.srcSampleH - y0);
+    const data = this.srcSampleCtx.getImageData(x0, y0, pw, ph).data;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    const n = pw * ph;
+    for (let i = 0; i < data.length; i += 4) {
+      r += data[i];
+      g += data[i + 1];
+      b += data[i + 2];
+    }
+    return { r: r / (n * 255), g: g / (n * 255), b: b / (n * 255) };
   }
 
   public setLut3D(payload: LutTexturePayload | null): void {
@@ -752,11 +1070,41 @@ export class WebGLPhotoEngine {
       bytes,
     );
     this.hasLut = true;
+    this.lutSize = payload.size;
     this.loadedLutId = payload.id;
   }
 
-  public getCurrentLutId(): string | null {
-    return this.loadedLutId;
+  private runSeparableBlur(
+    srcTex: WebGLTexture,
+    ping: FboTarget,
+    pong: FboTarget,
+    radiusPx: number,
+    passes: number,
+  ): void {
+    const gl = this.gl;
+    gl.useProgram(this.blurProg);
+    gl.viewport(0, 0, ping.w, ping.h);
+
+    let currentSrc = srcTex;
+    for (let p = 0; p < passes; p++) {
+      const stepScale = Math.max(0.5, radiusPx / 4.0);
+      // Horizontal: currentSrc -> ping
+      gl.bindFramebuffer(gl.FRAMEBUFFER, ping.fbo);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, currentSrc);
+      gl.uniform1i(this.loc(this.blurProg, "u_src"), 0);
+      gl.uniform2f(this.loc(this.blurProg, "u_dir"), stepScale / ping.w, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      // Vertical: ping -> pong
+      gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, ping.tex);
+      gl.uniform2f(this.loc(this.blurProg, "u_dir"), 0, stepScale / pong.h);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      currentSrc = pong.tex;
+    }
   }
 
   public render(
@@ -764,108 +1112,67 @@ export class WebGLPhotoEngine {
     compareMode: CompareMode,
     splitPos: number,
     showClipping: boolean,
+    cropMode = false,
   ): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
+
+    // Dynamically match canvas pixel buffer to exact rotated + cropped output dimensions (ZERO distortion!)
+    const dims = computeCroppedDimensions(this.imgWidth, this.imgHeight, params.crop, cropMode);
+    if (canvas.width !== dims.width || canvas.height !== dims.height) {
+      canvas.width = dims.width;
+      canvas.height = dims.height;
+    }
+    const outW = canvas.width;
+    const outH = canvas.height;
+    const rotAspect = dims.rotW / Math.max(1, dims.rotH);
+
+    // Resize FBOs only when dimensions change
+    this.resizeFboIfNeeded(this.fboGraded, outW, outH);
+    const activeMasks = params.masks.filter((m) => m.enabled).slice(0, 6);
+    const hasMaskClarity = activeMasks.some((m) => Math.abs(m.clarity) > 0.5);
+    const hasMaskSharpness = activeMasks.some((m) => Math.abs(m.sharpness) > 0.5);
+
+    const needFine =
+      Math.abs(params.texture) > 0.5 ||
+      params.detail.sharpen_amount > 0.5 ||
+      params.detail.noise_luminance > 0.5 ||
+      params.detail.noise_color > 0.5 ||
+      params.detail.skin_smooth > 0.5 ||
+      hasMaskSharpness;
+    const needWide =
+      Math.abs(params.clarity) > 0.5 ||
+      params.effects.orton_glow > 0.5 ||
+      params.detail.skin_smooth > 0.5 ||
+      hasMaskClarity;
+    const needHalation = params.effects.halation > 0.5;
+
+    if (needFine) {
+      this.resizeFboIfNeeded(this.fboFineA, outW, outH);
+      this.resizeFboIfNeeded(this.fboFineB, outW, outH);
+    }
+    const halfW = Math.max(4, Math.round(outW * 0.5));
+    const halfH = Math.max(4, Math.round(outH * 0.5));
+    if (needWide) {
+      this.resizeFboIfNeeded(this.fboWideA, halfW, halfH);
+      this.resizeFboIfNeeded(this.fboWideB, halfW, halfH);
+    }
+    if (needHalation) {
+      this.resizeFboIfNeeded(this.fboHalA, halfW, halfH);
+      this.resizeFboIfNeeded(this.fboHalB, halfW, halfH);
+    }
 
     // Upload 256x1 Tone Curve LUT texture
     const curveBytes = buildPackedCurveTextureData(params.tone_curve);
     gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, curveBytes);
 
-    gl.viewport(0, 0, canvas.width, canvas.height);
-    gl.useProgram(this.program);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
-    gl.uniform1i(this.loc("u_image"), 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
-    gl.uniform1i(this.loc("u_curveLut"), 1);
-
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
-    gl.uniform1i(this.loc("u_lut3d"), 2);
-
-    gl.uniform1f(this.loc("u_hasLut"), params.lut_id && this.hasLut ? 1.0 : 0.0);
-    gl.uniform1f(this.loc("u_lutIntensity"), params.lut_intensity);
-
-    gl.uniform2f(this.loc("u_texel"), 1.0 / this.imgWidth, 1.0 / this.imgHeight);
-    gl.uniform4f(
-      this.loc("u_cropRect"),
-      params.crop.left,
-      params.crop.top,
-      params.crop.right,
-      params.crop.bottom,
-    );
-    gl.uniform4f(
-      this.loc("u_geom"),
-      (params.crop.straighten * Math.PI) / 180,
-      params.crop.perspective_v,
-      params.crop.perspective_h,
-      0,
-    );
-    gl.uniform1i(this.loc("u_rot90"), params.crop.rotate_90);
-    gl.uniform1i(this.loc("u_flipH"), params.crop.flip_horizontal ? 1 : 0);
-    gl.uniform1i(this.loc("u_flipV"), params.crop.flip_vertical ? 1 : 0);
-
-    gl.uniform4f(this.loc("u_basic1"), params.temperature, params.tint, params.exposure, params.contrast);
-    gl.uniform4f(this.loc("u_basic2"), params.highlights, params.shadows, params.whites, params.blacks);
-    gl.uniform4f(this.loc("u_presence"), params.texture, params.clarity, params.dehaze, params.vibrance);
-    gl.uniform4f(
-      this.loc("u_satBw"),
-      params.saturation,
-      params.black_and_white ? 1.0 : 0.0,
-      params.effects.fade,
-      params.detail.sharpen_amount,
-    );
-    gl.uniform4f(
-      this.loc("u_detail"),
-      params.detail.noise_luminance,
-      params.detail.noise_color,
-      params.detail.skin_smooth,
-      params.detail.sharpen_masking,
-    );
-    gl.uniform4f(
-      this.loc("u_effects"),
-      params.effects.vignette_amount,
-      params.effects.vignette_midpoint,
-      params.effects.vignette_feather,
-      params.effects.grain_amount,
-    );
-    gl.uniform4f(
-      this.loc("u_optics"),
-      params.effects.grain_size,
-      params.effects.halation,
-      params.effects.orton_glow,
-      showClipping ? 1.0 : 0.0,
-    );
-
-    const hslArr = (h: DevelopParams["hsl"]["hue"]) =>
-      new Float32Array([h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta]);
-    gl.uniform1fv(this.loc("u_hslHue"), hslArr(params.hsl.hue));
-    gl.uniform1fv(this.loc("u_hslSat"), hslArr(params.hsl.saturation));
-    gl.uniform1fv(this.loc("u_hslLum"), hslArr(params.hsl.luminance));
-    gl.uniform1fv(this.loc("u_bwMix"), hslArr(params.bw_mix));
-
-    const cg = params.color_grading;
-    gl.uniform4f(this.loc("u_cgShadows"), cg.shadows.hue, cg.shadows.saturation, cg.shadows.luminance, cg.blending);
-    gl.uniform4f(this.loc("u_cgMidtones"), cg.midtones.hue, cg.midtones.saturation, cg.midtones.luminance, cg.balance);
-    gl.uniform4f(this.loc("u_cgHighlights"), cg.highlights.hue, cg.highlights.saturation, cg.highlights.luminance, 0);
-    gl.uniform4f(this.loc("u_cgGlobal"), cg.global.hue, cg.global.saturation, cg.global.luminance, 0);
-
-    const cal = params.calibration;
-    gl.uniform4f(this.loc("u_cal1"), cal.shadow_tint, cal.red_hue, cal.red_saturation, cal.green_hue);
-    gl.uniform4f(this.loc("u_cal2"), cal.green_saturation, cal.blue_hue, cal.blue_saturation, 0);
-
-    // Local Masks (up to 6 active masks)
-    const activeMasks = params.masks.filter((m) => m.enabled).slice(0, 6);
-    gl.uniform1i(this.loc("u_maskCount"), activeMasks.length);
+    // Pack shared mask arrays once
     const meta = new Float32Array(24);
     const geom = new Float32Array(24);
     const tone = new Float32Array(24);
     const color = new Float32Array(24);
+    const detail = new Float32Array(24);
     activeMasks.forEach((m, i) => {
       const o = i * 4;
       let kind = 0;
@@ -916,15 +1223,219 @@ export class WebGLPhotoEngine {
       color[o + 1] = m.tint;
       color[o + 2] = m.saturation;
       color[o + 3] = m.dehaze;
+      detail[o] = m.clarity;
+      detail[o + 1] = m.sharpness;
     });
-    gl.uniform4fv(this.loc("u_maskMeta"), meta);
-    gl.uniform4fv(this.loc("u_maskGeom"), geom);
-    gl.uniform4fv(this.loc("u_maskTone"), tone);
-    gl.uniform4fv(this.loc("u_maskColor"), color);
 
-    const cmpNum = compareMode === "before" ? 1 : compareMode === "split-v" ? 2 : compareMode === "split-h" ? 3 : 0;
-    gl.uniform1i(this.loc("u_compareMode"), cmpNum);
-    gl.uniform1f(this.loc("u_splitPos"), splitPos);
+    const cropL = cropMode ? 0 : params.crop.left;
+    const cropT = cropMode ? 0 : params.crop.top;
+    const cropR = cropMode ? 1 : params.crop.right;
+    const cropB = cropMode ? 1 : params.crop.bottom;
+    const straightenRad = (params.crop.straighten * Math.PI) / 180;
+
+    // Clear sampler bindings 1..4 from any previous frame so ANGLE/Metal never sees FBO feedback hazards
+    for (let unit = 1; unit <= 4; unit++) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+
+    // ─── PASS 1: Base Color Grade + Local Mask Tone/Color -> fboGraded ───
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGraded.fbo);
+    gl.viewport(0, 0, outW, outH);
+    gl.useProgram(this.baseProg);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
+    gl.uniform1i(this.loc(this.baseProg, "u_image"), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.uniform1i(this.loc(this.baseProg, "u_curveLut"), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
+    gl.uniform1i(this.loc(this.baseProg, "u_lut3d"), 2);
+
+    gl.uniform1f(this.loc(this.baseProg, "u_hasLut"), params.lut_id && this.hasLut ? 1.0 : 0.0);
+    gl.uniform1f(this.loc(this.baseProg, "u_lutSize"), this.lutSize);
+    gl.uniform1f(this.loc(this.baseProg, "u_lutIntensity"), params.lut_intensity);
+
+    gl.uniform4f(this.loc(this.baseProg, "u_cropRect"), cropL, cropT, cropR, cropB);
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_geom"),
+      straightenRad,
+      params.crop.perspective_v,
+      params.crop.perspective_h,
+      0,
+    );
+    gl.uniform1i(this.loc(this.baseProg, "u_rot90"), params.crop.rotate_90);
+    gl.uniform1i(this.loc(this.baseProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);
+    gl.uniform1i(this.loc(this.baseProg, "u_flipV"), params.crop.flip_vertical ? 1 : 0);
+    gl.uniform1f(this.loc(this.baseProg, "u_rotAspect"), rotAspect);
+
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_basic1"),
+      params.temperature,
+      params.tint,
+      params.exposure,
+      params.contrast,
+    );
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_basic2"),
+      params.highlights,
+      params.shadows,
+      params.whites,
+      params.blacks,
+    );
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_presence"),
+      params.texture,
+      params.clarity,
+      params.dehaze,
+      params.vibrance,
+    );
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_satBw"),
+      params.saturation,
+      params.black_and_white ? 1.0 : 0.0,
+      params.effects.fade,
+      0,
+    );
+
+    const hslArr = (h: DevelopParams["hsl"]["hue"]) =>
+      new Float32Array([h.red, h.orange, h.yellow, h.green, h.aqua, h.blue, h.purple, h.magenta]);
+    gl.uniform1fv(this.loc(this.baseProg, "u_hslHue"), hslArr(params.hsl.hue));
+    gl.uniform1fv(this.loc(this.baseProg, "u_hslSat"), hslArr(params.hsl.saturation));
+    gl.uniform1fv(this.loc(this.baseProg, "u_hslLum"), hslArr(params.hsl.luminance));
+    gl.uniform1fv(this.loc(this.baseProg, "u_bwMix"), hslArr(params.bw_mix));
+
+    const cg = params.color_grading;
+    gl.uniform4f(this.loc(this.baseProg, "u_cgShadows"), cg.shadows.hue, cg.shadows.saturation, cg.shadows.luminance, cg.blending);
+    gl.uniform4f(this.loc(this.baseProg, "u_cgMidtones"), cg.midtones.hue, cg.midtones.saturation, cg.midtones.luminance, cg.balance);
+    gl.uniform4f(this.loc(this.baseProg, "u_cgHighlights"), cg.highlights.hue, cg.highlights.saturation, cg.highlights.luminance, 0);
+    gl.uniform4f(this.loc(this.baseProg, "u_cgGlobal"), cg.global.hue, cg.global.saturation, cg.global.luminance, 0);
+
+    const cal = params.calibration;
+    gl.uniform4f(this.loc(this.baseProg, "u_cal1"), cal.shadow_tint, cal.red_hue, cal.red_saturation, cal.green_hue);
+    gl.uniform4f(this.loc(this.baseProg, "u_cal2"), cal.green_saturation, cal.blue_hue, cal.blue_saturation, 0);
+
+    gl.uniform1i(this.loc(this.baseProg, "u_maskCount"), activeMasks.length);
+    gl.uniform4fv(this.loc(this.baseProg, "u_maskMeta"), meta);
+    gl.uniform4fv(this.loc(this.baseProg, "u_maskGeom"), geom);
+    gl.uniform4fv(this.loc(this.baseProg, "u_maskTone"), tone);
+    gl.uniform4fv(this.loc(this.baseProg, "u_maskColor"), color);
+
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+    // ─── PASS 2: Fine Separable Gaussian Blur (Sharpen/Texture/Denoise/Skin) ───
+    if (needFine) {
+      const fineRad = Math.max(1.2, params.detail.sharpen_radius * 2.2);
+      this.runSeparableBlur(this.fboGraded.tex, this.fboFineA, this.fboFineB, fineRad, 1);
+    }
+
+    // ─── PASS 3: Wide Separable Gaussian Blur (Clarity / Orton / Skin Wide) ───
+    if (needWide) {
+      const wideRad = Math.max(3.5, Math.min(16, Math.min(outW, outH) * 0.012));
+      this.runSeparableBlur(this.fboGraded.tex, this.fboWideA, this.fboWideB, wideRad, 2);
+    }
+
+    // ─── PASS 4: 35mm Halation Threshold + Wide Separable Gaussian Bloom ───
+    if (needHalation) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHalB.fbo);
+      gl.viewport(0, 0, this.fboHalB.w, this.fboHalB.h);
+      gl.useProgram(this.halThreshProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboGraded.tex);
+      gl.uniform1i(this.loc(this.halThreshProg, "u_graded"), 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      const halRad = Math.max(4.5, Math.min(20, Math.min(outW, outH) * 0.015));
+      this.runSeparableBlur(this.fboHalB.tex, this.fboHalA, this.fboHalB, halRad, 2);
+    }
+
+    // ─── PASS 5: Final Composite to Screen Canvas ───
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, outW, outH);
+    gl.useProgram(this.compositeProg);
+
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
+    gl.uniform1i(this.loc(this.compositeProg, "u_image"), 0);
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.fboGraded.tex);
+    gl.uniform1i(this.loc(this.compositeProg, "u_graded"), 1);
+
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, needFine ? this.fboFineB.tex : this.fboGraded.tex);
+    gl.uniform1i(this.loc(this.compositeProg, "u_fineBlur"), 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, needWide ? this.fboWideB.tex : this.fboGraded.tex);
+    gl.uniform1i(this.loc(this.compositeProg, "u_wideBlur"), 3);
+
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, needHalation ? this.fboHalB.tex : this.fboGraded.tex);
+    gl.uniform1i(this.loc(this.compositeProg, "u_halationBlur"), 4);
+
+    gl.uniform4f(this.loc(this.compositeProg, "u_cropRect"), cropL, cropT, cropR, cropB);
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_geom"),
+      straightenRad,
+      params.crop.perspective_v,
+      params.crop.perspective_h,
+      0,
+    );
+    gl.uniform1i(this.loc(this.compositeProg, "u_rot90"), params.crop.rotate_90);
+    gl.uniform1i(this.loc(this.compositeProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);
+    gl.uniform1i(this.loc(this.compositeProg, "u_flipV"), params.crop.flip_vertical ? 1 : 0);
+    gl.uniform1f(this.loc(this.compositeProg, "u_rotAspect"), rotAspect);
+
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_presence"),
+      params.texture,
+      params.clarity,
+      params.dehaze,
+      params.vibrance,
+    );
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_detail"),
+      params.detail.noise_luminance,
+      params.detail.noise_color,
+      params.detail.skin_smooth,
+      params.detail.sharpen_masking,
+    );
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_sharpen"),
+      params.detail.sharpen_amount,
+      needFine ? 1.0 : 0.0,
+      needWide ? 1.0 : 0.0,
+      needHalation ? 1.0 : 0.0,
+    );
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_effects"),
+      cropMode ? 0 : params.effects.vignette_amount,
+      params.effects.vignette_midpoint,
+      params.effects.vignette_feather,
+      params.effects.grain_amount,
+    );
+    gl.uniform4f(
+      this.loc(this.compositeProg, "u_optics"),
+      params.effects.grain_size,
+      params.effects.halation,
+      params.effects.orton_glow,
+      showClipping ? 1.0 : 0.0,
+    );
+
+    gl.uniform1i(this.loc(this.compositeProg, "u_maskCount"), activeMasks.length);
+    gl.uniform4fv(this.loc(this.compositeProg, "u_maskMeta"), meta);
+    gl.uniform4fv(this.loc(this.compositeProg, "u_maskGeom"), geom);
+    gl.uniform4fv(this.loc(this.compositeProg, "u_maskDetail"), detail);
+
+    const cmpNum =
+      compareMode === "before" ? 1 : compareMode === "split-v" ? 2 : compareMode === "split-h" ? 3 : 0;
+    gl.uniform1i(this.loc(this.compositeProg, "u_compareMode"), cmpNum);
+    gl.uniform1f(this.loc(this.compositeProg, "u_splitPos"), splitPos);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
@@ -973,11 +1484,26 @@ export class WebGLPhotoEngine {
     };
   }
 
+  private disposeFbo(t: FboTarget): void {
+    this.gl.deleteFramebuffer(t.fbo);
+    this.gl.deleteTexture(t.tex);
+  }
+
   public dispose(): void {
     const gl = this.gl;
     gl.deleteTexture(this.imgTex);
     gl.deleteTexture(this.curveTex);
     gl.deleteTexture(this.lutTex);
-    gl.deleteProgram(this.program);
+    this.disposeFbo(this.fboGraded);
+    this.disposeFbo(this.fboFineA);
+    this.disposeFbo(this.fboFineB);
+    this.disposeFbo(this.fboWideA);
+    this.disposeFbo(this.fboWideB);
+    this.disposeFbo(this.fboHalA);
+    this.disposeFbo(this.fboHalB);
+    gl.deleteProgram(this.baseProg);
+    gl.deleteProgram(this.blurProg);
+    gl.deleteProgram(this.halThreshProg);
+    gl.deleteProgram(this.compositeProg);
   }
 }

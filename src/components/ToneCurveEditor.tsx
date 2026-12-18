@@ -1,6 +1,7 @@
 // language: TypeScript, file: src/components/ToneCurveEditor.tsx, target: React 19
-import React, { useRef, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import type { CurvePoint, ToneCurve } from "../types/photo";
+import { compileEffectiveChannelLut } from "../engine/webglPipeline";
 
 type Channel = "rgb" | "red" | "green" | "blue";
 
@@ -10,7 +11,7 @@ interface Props {
 }
 
 const CHANNEL_STYLE: Record<Channel, { label: string; stroke: string }> = {
-  rgb: { label: "RGB", stroke: "#E2E8F0" },
+  rgb: { label: "RGB", stroke: "var(--ink-1)" },
   red: { label: "R", stroke: "#EF4444" },
   green: { label: "G", stroke: "#22C55E" },
   blue: { label: "B", stroke: "#3B82F6" },
@@ -30,7 +31,7 @@ export const ToneCurveEditor: React.FC<Props> = ({ curve, onChange }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
 
   const size = 220;
-  const pts = [...curve[channel]].sort((a, b) => a.x - b.x);
+  const pts = useMemo(() => [...curve[channel]].sort((a, b) => a.x - b.x), [curve, channel]);
 
   const toSvg = (p: CurvePoint) => ({
     cx: (p.x / 255) * size,
@@ -88,13 +89,18 @@ export const ToneCurveEditor: React.FC<Props> = ({ curve, onChange }) => {
     updateChannel(pts.filter((_, i) => i !== idx));
   };
 
-  // Build smooth SVG polyline
-  const pathD = pts
-    .map((p, i) => {
-      const { cx, cy } = toSvg(p);
-      return `${i === 0 ? "M" : "L"} ${cx.toFixed(1)} ${cy.toFixed(1)}`;
-    })
-    .join(" ");
+  // Sample exact Fritsch-Carlson monotone Hermite spline + parametric shifts (matches GPU & Rust!)
+  const pathD = useMemo(() => {
+    const lut = compileEffectiveChannelLut(curve, channel);
+    const segs: string[] = [];
+    for (let i = 0; i <= 64; i++) {
+      const idx = Math.min(255, Math.round((i / 64) * 255));
+      const x = (idx / 255) * size;
+      const y = size - lut[idx] * size;
+      segs.push(`${i === 0 ? "M" : "L"} ${x.toFixed(1)} ${y.toFixed(1)}`);
+    }
+    return segs.join(" ");
+  }, [curve, channel]);
 
   return (
     <div className="space-y-2.5">
@@ -117,7 +123,13 @@ export const ToneCurveEditor: React.FC<Props> = ({ curve, onChange }) => {
         </div>
         <button
           type="button"
-          onClick={() => updateChannel([{ x: 0, y: 0 }, { x: 255, y: 255 }])}
+          onClick={() =>
+            onChange({
+              ...curve,
+              [channel]: [{ x: 0, y: 0 }, { x: 255, y: 255 }],
+              ...(channel === "rgb" ? { highlights: 0, lights: 0, darks: 0, shadows: 0 } : {}),
+            })
+          }
           className="text-[10px] px-1.5 py-0.5 rounded cursor-pointer"
           style={{ background: "var(--control-bg)", color: "var(--ink-3)" }}
         >
@@ -136,12 +148,19 @@ export const ToneCurveEditor: React.FC<Props> = ({ curve, onChange }) => {
         >
           {[0.25, 0.5, 0.75].map((f) => (
             <React.Fragment key={f}>
-              <line x1={size * f} y1={0} x2={size * f} y2={size} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
-              <line x1={0} y1={size * f} x2={size} y2={size * f} stroke="rgba(148,163,184,0.14)" strokeWidth="1" />
+              <line x1={size * f} y1={0} x2={size * f} y2={size} stroke="rgba(148,163,184,0.16)" strokeWidth="1" />
+              <line x1={0} y1={size * f} x2={size} y2={size * f} stroke="rgba(148,163,184,0.16)" strokeWidth="1" />
             </React.Fragment>
           ))}
-          <line x1={0} y1={size} x2={size} y2={0} stroke="rgba(148,163,184,0.2)" strokeDasharray="3 3" strokeWidth="1" />
-          <path d={pathD} fill="none" stroke={CHANNEL_STYLE[channel].stroke} strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+          <line x1={0} y1={size} x2={size} y2={0} stroke="rgba(148,163,184,0.25)" strokeDasharray="3 3" strokeWidth="1" />
+          <path
+            d={pathD}
+            fill="none"
+            stroke={CHANNEL_STYLE[channel].stroke}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
           {pts.map((p, idx) => {
             const { cx, cy } = toSvg(p);
             return (
@@ -150,7 +169,7 @@ export const ToneCurveEditor: React.FC<Props> = ({ curve, onChange }) => {
                 cx={cx}
                 cy={cy}
                 r={dragIdx === idx ? 6 : 4.8}
-                fill="#0F1116"
+                fill="var(--panel-bg)"
                 stroke={CHANNEL_STYLE[channel].stroke}
                 strokeWidth="2"
                 onDoubleClick={(e) => {

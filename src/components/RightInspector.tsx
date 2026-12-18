@@ -48,6 +48,8 @@ interface Props {
   onPickLutFile: () => void;
   onExportCubeLut: () => void;
   onExportXmp: () => void;
+  selectedMaskId: string | null;
+  onSelectMaskId: (id: string | null) => void;
 }
 
 const SliderRow: React.FC<{
@@ -166,6 +168,8 @@ export const RightInspector: React.FC<Props> = ({
   onPickLutFile,
   onExportCubeLut,
   onExportXmp,
+  selectedMaskId,
+  onSelectMaskId,
 }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     basic: true,
@@ -180,11 +184,10 @@ export const RightInspector: React.FC<Props> = ({
     crop: false,
   });
   const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance">("hue");
-  const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
 
   const toggle = (k: string) => setOpenSections((s) => ({ ...s, [k]: !s[k] }));
 
-  const addMask = (kind: "linear" | "radial" | "sky" | "luma" | "color") => {
+  const addMask = (kind: "linear" | "radial" | "sky" | "subject" | "luma" | "color") => {
     const id = `mask-${Date.now().toString(36)}`;
     let mask: LocalMask = {
       id,
@@ -210,7 +213,13 @@ export const RightInspector: React.FC<Props> = ({
       mask.exposure = -0.45;
       mask.dehaze = 20;
     } else if (kind === "radial") {
-      mask.name = "Radial Subject";
+      mask.name = "Radial Gradient";
+    } else if (kind === "subject") {
+      mask.name = "AI Subject Pop";
+      mask.shape = { type: "subject_radial", center_x: 0.5, center_y: 0.46, radius: 0.36, feather: 55 };
+      mask.exposure = 0.25;
+      mask.clarity = 18;
+      mask.sharpness = 24;
     } else if (kind === "sky") {
       mask.name = "AI Sky Mask";
       mask.shape = { type: "sky_auto", horizon_y: 0.56, feather: 40 };
@@ -230,11 +239,11 @@ export const RightInspector: React.FC<Props> = ({
     }
     const nextMasks = [...params.masks, mask];
     onChange({ ...params, masks: nextMasks }, `Thêm ${mask.name}`);
-    setSelectedMaskId(id);
+    onSelectMaskId(id);
     setOpenSections((s) => ({ ...s, masks: true }));
   };
 
-  const activeMask = params.masks.find((m) => m.id === selectedMaskId) ?? params.masks[0] ?? null;
+  const activeMask = params.masks.find((m) => m.id === selectedMaskId) ?? null;
 
   const updateMask = (updated: LocalMask) => {
     onChange({
@@ -626,6 +635,7 @@ export const RightInspector: React.FC<Props> = ({
             {(
               [
                 ["sky", "AI Sky"],
+                ["subject", "Subject"],
                 ["linear", "Linear"],
                 ["radial", "Radial"],
                 ["luma", "Luma"],
@@ -649,7 +659,7 @@ export const RightInspector: React.FC<Props> = ({
               {params.masks.map((m) => (
                 <div
                   key={m.id}
-                  onClick={() => setSelectedMaskId(m.id)}
+                  onClick={() => onSelectMaskId(selectedMaskId === m.id ? null : m.id)}
                   className="flex items-center justify-between px-2 py-1.5 rounded-lg text-[11px] cursor-pointer"
                   style={{
                     background: activeMask?.id === m.id ? "var(--accent-soft)" : "var(--well-bg)",
@@ -675,6 +685,7 @@ export const RightInspector: React.FC<Props> = ({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (selectedMaskId === m.id) onSelectMaskId(null);
                         onChange({ ...params, masks: params.masks.filter((x) => x.id !== m.id) }, "Xoá Mask");
                       }}
                       className="p-0.5 cursor-pointer text-red-400"
@@ -711,6 +722,100 @@ export const RightInspector: React.FC<Props> = ({
                     defaultValue={100}
                     onChange={(opacity) => updateMask({ ...activeMask, opacity })}
                   />
+                  {activeMask.shape.type === "sky_auto" && (
+                    <SliderRow
+                      label="Feather (Mềm đường chân trời)"
+                      value={activeMask.shape.feather}
+                      min={5}
+                      max={100}
+                      defaultValue={40}
+                      onChange={(feather) =>
+                        updateMask({
+                          ...activeMask,
+                          shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "sky_auto" }>), feather },
+                        })
+                      }
+                    />
+                  )}
+                  {activeMask.shape.type === "radial_gradient" && (
+                    <SliderRow
+                      label="Feather"
+                      value={activeMask.shape.feather}
+                      min={5}
+                      max={100}
+                      defaultValue={65}
+                      onChange={(feather) =>
+                        updateMask({
+                          ...activeMask,
+                          shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "radial_gradient" }>), feather },
+                        })
+                      }
+                    />
+                  )}
+                  {activeMask.shape.type === "luminance_range" && (
+                    <>
+                      <SliderRow
+                        label="Min Luma"
+                        value={Math.round(activeMask.shape.min_luma * 100)}
+                        min={0}
+                        max={100}
+                        defaultValue={62}
+                        unit="%"
+                        onChange={(v) =>
+                          updateMask({
+                            ...activeMask,
+                            shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "luminance_range" }>), min_luma: v / 100 },
+                          })
+                        }
+                      />
+                      <SliderRow
+                        label="Max Luma"
+                        value={Math.round(activeMask.shape.max_luma * 100)}
+                        min={0}
+                        max={100}
+                        defaultValue={100}
+                        unit="%"
+                        onChange={(v) =>
+                          updateMask({
+                            ...activeMask,
+                            shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "luminance_range" }>), max_luma: v / 100 },
+                          })
+                        }
+                      />
+                    </>
+                  )}
+                  {activeMask.shape.type === "color_range" && (
+                    <>
+                      <SliderRow
+                        label="Target Hue"
+                        value={activeMask.shape.target_hue}
+                        min={0}
+                        max={360}
+                        defaultValue={25}
+                        unit="°"
+                        onChange={(target_hue) =>
+                          updateMask({
+                            ...activeMask,
+                            shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "color_range" }>), target_hue },
+                          })
+                        }
+                      />
+                      <SliderRow
+                        label="Hue Tolerance"
+                        value={activeMask.shape.hue_range}
+                        min={5}
+                        max={120}
+                        defaultValue={35}
+                        unit="°"
+                        onChange={(hue_range) =>
+                          updateMask({
+                            ...activeMask,
+                            shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "color_range" }>), hue_range },
+                          })
+                        }
+                      />
+                    </>
+                  )}
                   <SliderRow
                     label="Exposure"
                     value={activeMask.exposure}
@@ -746,6 +851,27 @@ export const RightInspector: React.FC<Props> = ({
                     min={-100}
                     max={100}
                     onChange={(temp) => updateMask({ ...activeMask, temp })}
+                  />
+                  <SliderRow
+                    label="Tint"
+                    value={activeMask.tint}
+                    min={-100}
+                    max={100}
+                    onChange={(tint) => updateMask({ ...activeMask, tint })}
+                  />
+                  <SliderRow
+                    label="Clarity"
+                    value={activeMask.clarity}
+                    min={-100}
+                    max={100}
+                    onChange={(clarity) => updateMask({ ...activeMask, clarity })}
+                  />
+                  <SliderRow
+                    label="Sharpness"
+                    value={activeMask.sharpness}
+                    min={-100}
+                    max={100}
+                    onChange={(sharpness) => updateMask({ ...activeMask, sharpness })}
                   />
                   <SliderRow
                     label="Dehaze"
@@ -1000,6 +1126,33 @@ export const RightInspector: React.FC<Props> = ({
             max={100}
             onChange={(perspective_h) => onChange({ ...params, crop: { ...params.crop, perspective_h } })}
           />
+          <button
+            type="button"
+            onClick={() =>
+              onChange(
+                {
+                  ...params,
+                  crop: {
+                    left: 0,
+                    top: 0,
+                    right: 1,
+                    bottom: 1,
+                    straighten: 0,
+                    rotate_90: 0,
+                    flip_horizontal: false,
+                    flip_vertical: false,
+                    perspective_v: 0,
+                    perspective_h: 0,
+                  },
+                },
+                "Reset Crop & Geometry",
+              )
+            }
+            className="w-full py-1.5 rounded-lg text-[10px] font-medium cursor-pointer"
+            style={{ background: "var(--well-bg)", color: "var(--ink-2)" }}
+          >
+            Reset Crop &amp; Góc xoay
+          </button>
         </Section>
       </div>
     </aside>

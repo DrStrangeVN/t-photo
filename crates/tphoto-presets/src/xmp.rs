@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
-use tphoto_engine::params::{CurvePoint, DevelopParams};
+use tphoto_engine::params::{CurvePoint, DevelopParams, LocalMask, MaskShape};
 
 #[derive(Debug, Error)]
 pub enum PresetError {
@@ -28,12 +28,83 @@ pub struct PhotoPreset {
     pub params: DevelopParams,
 }
 
+fn unescape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
+                    u32::from_str_radix(&entity[2..], 16)
+                        .ok()
+                        .and_then(char::from_u32)
+                }
+                _ if entity.starts_with('#') => {
+                    entity[1..].parse::<u32>().ok().and_then(char::from_u32)
+                }
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn escape_xml(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    for ch in raw.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn short_fnv1a_hex(input: &str) -> String {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in input.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    format!("{hash:08x}")
+}
+
 fn extract_xml_attr(content: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    let start = content.find(&needle)? + needle.len();
-    let rest = &content[start..];
-    let end = rest.find('"')?;
-    Some(rest[..end].to_string())
+    let needle_dq = format!("{key}=\"");
+    if let Some(pos) = content.find(&needle_dq) {
+        let rest = &content[pos + needle_dq.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(unescape_xml(&rest[..end]));
+        }
+    }
+    let needle_sq = format!("{key}='");
+    if let Some(pos) = content.find(&needle_sq) {
+        let rest = &content[pos + needle_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(unescape_xml(&rest[..end]));
+        }
+    }
+    None
 }
 
 fn attr_f32(content: &str, key: &str) -> Option<f32> {
@@ -50,19 +121,196 @@ fn extract_tag_text(content: &str, tag: &str) -> Option<String> {
     // Often wrapped in <rdf:Alt><rdf:li xml:lang="x-default">NAME</rdf:li></rdf:Alt>
     if let Some(li_pos) = inner.find("<rdf:li") {
         let after_li = &inner[li_pos..];
-        let gt = after_li.find('>')? + 1;
-        let close_li = after_li.find("</rdf:li>")?;
-        let val = after_li[gt..close_li].trim();
+        // Guard against self-closing <rdf:li xml:lang="x-default"/>
+        let gt = after_li.find('>')?;
+        if gt > 0 && after_li.as_bytes()[gt - 1] == b'/' {
+            return None;
+        }
+        let body = &after_li[gt + 1..];
+        let close_li = body.find("</rdf:li>")?;
+        let val = unescape_xml(body[..close_li].trim());
         if !val.is_empty() {
-            return Some(val.to_string());
+            return Some(val);
         }
     }
-    let clean = inner.trim();
+    let clean = unescape_xml(inner.trim());
     if clean.is_empty() {
         None
     } else {
-        Some(clean.to_string())
+        Some(clean)
     }
+}
+
+fn extract_adaptive_masks(content: &str) -> Vec<LocalMask> {
+    let Some(start) = content.find("<crs:MaskGroupBasedCorrections>") else {
+        return Vec::new();
+    };
+    let rest = &content[start..];
+    let end = rest
+        .find("</crs:MaskGroupBasedCorrections>")
+        .unwrap_or(rest.len());
+    let section = &rest[..end];
+
+    let mut masks = Vec::new();
+    let mut cursor = section;
+    let mut idx = 0usize;
+
+    while let Some(desc_pos) = cursor.find("crs:What=\"Correction\"") {
+        // Back up slightly to include tag start, advance to next Correction or end
+        let block_start = cursor[..desc_pos]
+            .rfind("<rdf:Description")
+            .unwrap_or(desc_pos);
+        let after_marker = &cursor[desc_pos + 21..];
+        let next_off = after_marker
+            .find("crs:What=\"Correction\"")
+            .map(|p| desc_pos + 21 + p)
+            .unwrap_or(cursor.len());
+        let block = &cursor[block_start..next_off];
+        cursor = &cursor[next_off..];
+
+        if let Some(active) = extract_xml_attr(block, "crs:CorrectionActive") {
+            if active.eq_ignore_ascii_case("false") {
+                continue;
+            }
+        }
+
+        let name = extract_xml_attr(block, "crs:CorrectionName")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Adobe Mask {}", idx + 1));
+        let opacity =
+            (attr_f32(block, "crs:CorrectionAmount").unwrap_or(1.0) * 100.0).clamp(0.0, 100.0);
+        let inverted = extract_xml_attr(block, "crs:MaskInverted")
+            .map(|v| v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let mask_name_low = extract_xml_attr(block, "crs:MaskName")
+            .unwrap_or_else(|| name.clone())
+            .to_ascii_lowercase();
+        let mask_what = extract_xml_attr(block, "crs:What")
+            .and_then(|_| {
+                block
+                    .find("<crs:CorrectionMasks>")
+                    .and_then(|mp| extract_xml_attr(&block[mp..], "crs:What"))
+            })
+            .unwrap_or_default();
+        let sub_type = attr_f32(block, "crs:MaskSubType").unwrap_or(0.0) as i32;
+
+        let shape = if mask_what == "Mask/Gradient" {
+            let sx = attr_f32(block, "crs:FullX").unwrap_or(0.5);
+            let sy = attr_f32(block, "crs:FullY").unwrap_or(0.0);
+            let ex = attr_f32(block, "crs:ZeroX").unwrap_or(0.5);
+            let ey = attr_f32(block, "crs:ZeroY").unwrap_or(0.55);
+            MaskShape::LinearGradient {
+                start_x: sx.clamp(0.0, 1.0),
+                start_y: sy.clamp(0.0, 1.0),
+                end_x: ex.clamp(0.0, 1.0),
+                end_y: ey.clamp(0.0, 1.0),
+            }
+        } else if mask_what == "Mask/CircularGradient" {
+            let left = attr_f32(block, "crs:Left").unwrap_or(0.2);
+            let right = attr_f32(block, "crs:Right").unwrap_or(0.8);
+            let top = attr_f32(block, "crs:Top").unwrap_or(0.2);
+            let bottom = attr_f32(block, "crs:Bottom").unwrap_or(0.8);
+            let feather = attr_f32(block, "crs:Feather")
+                .unwrap_or(50.0)
+                .clamp(5.0, 100.0);
+            MaskShape::RadialGradient {
+                center_x: ((left + right) * 0.5).clamp(0.0, 1.0),
+                center_y: ((top + bottom) * 0.5).clamp(0.0, 1.0),
+                radius_x: ((right - left).abs() * 0.5).clamp(0.05, 1.0),
+                radius_y: ((bottom - top).abs() * 0.5).clamp(0.05, 1.0),
+                feather,
+            }
+        } else if sub_type == 2 || mask_name_low.contains("sky") {
+            MaskShape::SkyAuto {
+                horizon_y: 0.58,
+                feather: 38.0,
+            }
+        } else if sub_type == 1
+            || sub_type == 3
+            || mask_name_low.contains("subject")
+            || mask_name_low.contains("person")
+            || mask_name_low.contains("portrait")
+            || mask_name_low.contains("face")
+            || mask_name_low.contains("skin")
+            || mask_name_low.contains("hair")
+            || mask_name_low.contains("eye")
+        {
+            MaskShape::SubjectRadial {
+                center_x: 0.5,
+                center_y: 0.46,
+                radius: 0.38,
+                feather: 58.0,
+            }
+        } else {
+            MaskShape::RadialGradient {
+                center_x: 0.5,
+                center_y: 0.5,
+                radius_x: 0.42,
+                radius_y: 0.42,
+                feather: 60.0,
+            }
+        };
+
+        // Adobe PV2012 stores LocalExposure2012 in [-1..1] mapped to [-4..+4 EV] and other Local* in [-1..1] -> [-100..+100]
+        let exposure =
+            (attr_f32(block, "crs:LocalExposure2012").unwrap_or(0.0) * 4.0).clamp(-4.0, 4.0);
+        let contrast =
+            (attr_f32(block, "crs:LocalContrast2012").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let highlights = (attr_f32(block, "crs:LocalHighlights2012").unwrap_or(0.0) * 100.0)
+            .clamp(-100.0, 100.0);
+        let shadows =
+            (attr_f32(block, "crs:LocalShadows2012").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let temp =
+            (attr_f32(block, "crs:LocalTemperature").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let tint = (attr_f32(block, "crs:LocalTint").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let saturation =
+            (attr_f32(block, "crs:LocalSaturation").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let clarity =
+            (attr_f32(block, "crs:LocalClarity2012").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let dehaze =
+            (attr_f32(block, "crs:LocalDehaze").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+        let sharpness =
+            (attr_f32(block, "crs:LocalSharpness").unwrap_or(0.0) * 100.0).clamp(-100.0, 100.0);
+
+        let has_effect = exposure.abs() > 1e-3
+            || contrast.abs() > 1e-3
+            || highlights.abs() > 1e-3
+            || shadows.abs() > 1e-3
+            || temp.abs() > 1e-3
+            || tint.abs() > 1e-3
+            || saturation.abs() > 1e-3
+            || clarity.abs() > 1e-3
+            || dehaze.abs() > 1e-3
+            || sharpness.abs() > 1e-3;
+
+        if has_effect {
+            masks.push(LocalMask {
+                id: format!("xmp-mask-{}", idx + 1),
+                name,
+                enabled: true,
+                inverted,
+                opacity,
+                shape,
+                exposure,
+                contrast,
+                highlights,
+                shadows,
+                temp,
+                tint,
+                saturation,
+                clarity,
+                dehaze,
+                sharpness,
+            });
+            idx += 1;
+            if idx >= 6 {
+                break;
+            }
+        }
+    }
+
+    masks
 }
 
 fn extract_curve_points(content: &str, tag: &str) -> Option<Vec<CurvePoint>> {
@@ -104,15 +352,21 @@ pub fn parse_xmp_preset(content: &str, fallback_name: &str, source: &str) -> Res
 
     let mut p = DevelopParams::default();
 
+    // Scope global attributes outside <crs:MaskGroupBasedCorrections> so local mask attrs never collide
+    let global_content = content
+        .find("<crs:MaskGroupBasedCorrections>")
+        .map(|pos| &content[..pos])
+        .unwrap_or(content);
+
     // White balance (incremental or Kelvin)
-    if let Some(v) = attr_f32(content, "crs:IncrementalTemperature") {
+    if let Some(v) = attr_f32(global_content, "crs:IncrementalTemperature") {
         p.temperature = v.clamp(-100.0, 100.0);
-    } else if let Some(k) = attr_f32(content, "crs:Temperature") {
+    } else if let Some(k) = attr_f32(global_content, "crs:Temperature") {
         p.temperature = ((k - 5500.0) / 55.0).clamp(-100.0, 100.0);
     }
-    if let Some(v) = attr_f32(content, "crs:IncrementalTint") {
+    if let Some(v) = attr_f32(global_content, "crs:IncrementalTint") {
         p.tint = v.clamp(-100.0, 100.0);
-    } else if let Some(v) = attr_f32(content, "crs:Tint") {
+    } else if let Some(v) = attr_f32(global_content, "crs:Tint") {
         p.tint = v.clamp(-100.0, 100.0);
     }
 
@@ -392,21 +646,46 @@ pub fn parse_xmp_preset(content: &str, fallback_name: &str, source: &str) -> Res
         p.effects.grain_roughness = v;
     }
 
-    let name = extract_tag_text(content, "crs:Name").unwrap_or_else(|| fallback_name.to_string());
-    let category = extract_tag_text(content, "crs:Group")
+    // Adaptive / Local Masks (Lightroom PV15+ MaskGroupBasedCorrections)
+    p.masks = extract_adaptive_masks(content);
+
+    let name = extract_tag_text(global_content, "crs:Name")
+        .or_else(|| extract_tag_text(content, "crs:Name"))
+        .unwrap_or_else(|| fallback_name.to_string());
+    let category = extract_tag_text(global_content, "crs:Group")
+        .or_else(|| extract_tag_text(content, "crs:Group"))
         .unwrap_or_else(|| "Imported Lightroom XMP".to_string());
     let slug: String = name
         .to_ascii_lowercase()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
         .collect();
+    let unique_suffix = extract_xml_attr(global_content, "crs:UUID")
+        .filter(|u| u.len() >= 8)
+        .map(|u| u[..8].to_ascii_lowercase())
+        .unwrap_or_else(|| short_fnv1a_hex(&format!("{category}/{name}/{fallback_name}")));
 
     Ok(PhotoPreset {
-        id: format!("{source}:{slug}"),
+        id: format!("{source}:{slug}-{unique_suffix}"),
         name,
         category,
-        description: format!("Imported Adobe Lightroom / Camera Raw XMP preset ({source})."),
-        tags: vec!["xmp".to_string(), "lightroom".to_string()],
+        description: if p.masks.is_empty() {
+            format!("Imported Adobe Lightroom / Camera Raw XMP preset ({source}).")
+        } else {
+            format!(
+                "Imported Adobe Lightroom Adaptive XMP preset ({} local mask(s)).",
+                p.masks.len()
+            )
+        },
+        tags: if p.masks.is_empty() {
+            vec!["xmp".to_string(), "lightroom".to_string()]
+        } else {
+            vec![
+                "xmp".to_string(),
+                "lightroom".to_string(),
+                "adaptive-mask".to_string(),
+            ]
+        },
         source: source.to_string(),
         favorite: false,
         params: p,
@@ -676,9 +955,11 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
         "   crs:GrainSize=\"{:.0}\"\n",
         p.effects.grain_size
     ));
+    let safe_name = escape_xml(name);
+    let safe_category = escape_xml(category);
     out.push_str("   crs:HasSettings=\"True\">\n");
-    out.push_str(&format!("   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{name}</rdf:li></rdf:Alt></crs:Name>\n"));
-    out.push_str(&format!("   <crs:Group><rdf:Alt><rdf:li xml:lang=\"x-default\">{category}</rdf:li></rdf:Alt></crs:Group>\n"));
+    out.push_str(&format!("   <crs:Name><rdf:Alt><rdf:li xml:lang=\"x-default\">{safe_name}</rdf:li></rdf:Alt></crs:Name>\n"));
+    out.push_str(&format!("   <crs:Group><rdf:Alt><rdf:li xml:lang=\"x-default\">{safe_category}</rdf:li></rdf:Alt></crs:Group>\n"));
     out.push_str(&fmt_curve("crs:ToneCurvePV2012", &p.tone_curve.rgb));
     out.push_str(&fmt_curve("crs:ToneCurvePV2012Red", &p.tone_curve.red));
     out.push_str(&fmt_curve("crs:ToneCurvePV2012Green", &p.tone_curve.green));

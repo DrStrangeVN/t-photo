@@ -1,5 +1,5 @@
 // language: TypeScript, file: src/components/TrayPopoverView.tsx, target: macOS Tahoe Liquid Glass Menu Bar Popover
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { FolderPlus, Moon, Power, Sparkles, Sun, Wand2, ExternalLink } from "lucide-react";
 import { api } from "../engine/tauriApi";
@@ -15,36 +15,54 @@ export const TrayPopoverView: React.FC = () => {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [glass, setGlass] = useState<number>(0.56);
   const [photoCount, setPhotoCount] = useState<number>(0);
+  const [presetCount, setPresetCount] = useState<number>(96);
+  const [pluginCount, setPluginCount] = useState<number>(18);
 
-  const applyVisualVars = (t: "dark" | "light", g: number) => {
+  const applyVisualVars = useCallback((t: "dark" | "light", g: number) => {
     document.documentElement.setAttribute("data-theme", t);
     const alpha = g <= 0.04 ? 1 : Number((1 - g * 0.78).toFixed(2));
     document.documentElement.style.setProperty("--window-alpha", String(alpha * 0.55));
     document.documentElement.style.setProperty("--panel-alpha", String(Math.max(0.32, alpha * 0.82)));
     document.documentElement.style.setProperty("--card-alpha", String(Math.max(0.36, alpha * 0.88)));
-  };
+  }, []);
+
+  const refreshCounts = useCallback(() => {
+    Promise.all([
+      api.listCatalogPhotos().catch(() => null),
+      api.listAllPresets().catch(() => null),
+      api.listPlugins().catch(() => null),
+    ]).then(([ph, pr, pl]) => {
+      if (ph) setPhotoCount(ph.length);
+      if (pr) setPresetCount(pr.length);
+      if (pl) setPluginCount(pl.length);
+    });
+  }, []);
 
   useEffect(() => {
     applyVisualVars(theme, glass);
-    api.listCatalogPhotos().then((list) => setPhotoCount(list.length)).catch(() => {});
+  }, [theme, glass, applyVisualVars]);
+
+  useEffect(() => {
+    refreshCounts();
+    const onFocus = () => refreshCounts();
+    window.addEventListener("focus", onFocus);
 
     const unsubPromise = listen<{ theme: "dark" | "light"; glassLevel: number }>(
       "studio-appearance-changed",
       (ev) => {
         setTheme(ev.payload.theme);
         setGlass(ev.payload.glassLevel);
-        applyVisualVars(ev.payload.theme, ev.payload.glassLevel);
       },
     );
     return () => {
+      window.removeEventListener("focus", onFocus);
       unsubPromise.then((u) => u());
     };
-  }, [theme, glass]);
+  }, [refreshCounts]);
 
   const changeAppearance = (nextTheme: "dark" | "light", nextGlass: number) => {
     setTheme(nextTheme);
     setGlass(nextGlass);
-    applyVisualVars(nextTheme, nextGlass);
     api.syncAppearanceAcrossWindows(nextTheme, nextGlass).catch(() => {});
   };
 
@@ -60,7 +78,7 @@ export const TrayPopoverView: React.FC = () => {
               <span className="font-medium">Photo</span>
             </div>
             <div className="text-[10px] font-mono-num" style={{ color: "var(--ink-3)" }}>
-              Rust GPU · MCP Online · 96 Presets
+              Rust GPU · MCP Online · {presetCount} Presets
             </div>
           </div>
         </div>
@@ -75,7 +93,7 @@ export const TrayPopoverView: React.FC = () => {
         </button>
       </div>
 
-      {/* Band 2: Telemetry Bento Card (Borderless 14px squircle, zero shadow) */}
+      {/* Band 2: Telemetry Bento Card */}
       <div className="glass-card p-3 space-y-2 mt-2.5">
         <div className="grid grid-cols-3 gap-2 text-center">
           <div className="p-1.5 rounded-lg" style={{ background: "var(--well-bg)" }}>
@@ -83,11 +101,13 @@ export const TrayPopoverView: React.FC = () => {
             <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Ảnh Studio</div>
           </div>
           <div className="p-1.5 rounded-lg" style={{ background: "var(--well-bg)" }}>
-            <div className="text-sm font-semibold font-mono-num">96+</div>
+            <div className="text-sm font-semibold font-mono-num">{presetCount}</div>
             <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Presets</div>
           </div>
           <div className="p-1.5 rounded-lg" style={{ background: "var(--well-bg)" }}>
-            <div className="text-sm font-semibold font-mono-num" style={{ color: "var(--ok)" }}>18</div>
+            <div className="text-sm font-semibold font-mono-num" style={{ color: "var(--ok)" }}>
+              {pluginCount}
+            </div>
             <div className="text-[10px]" style={{ color: "var(--ink-3)" }}>Plugins</div>
           </div>
         </div>
@@ -127,7 +147,7 @@ export const TrayPopoverView: React.FC = () => {
         >
           <span className="flex items-center gap-2">
             <Wand2 className="w-3.5 h-3.5" style={{ color: "var(--accent-text)" }} />
-            Mở kho 18 Plugin & MCP Hub
+            Mở kho {pluginCount} Plugin &amp; MCP Hub
           </span>
           <span className="text-[10px] font-mono-num" style={{ color: "var(--ink-3)" }}>⌘3</span>
         </button>
@@ -151,7 +171,7 @@ export const TrayPopoverView: React.FC = () => {
         </div>
       </div>
 
-      {/* Band 4: Footer Bar (MANDATORY 1-Click Quit Law — super-ui Section 2.1) */}
+      {/* Band 4: Footer Bar (1-Click Quit Law) */}
       <div className="flex items-center gap-2 mt-2.5">
         <button
           type="button"

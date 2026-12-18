@@ -17,6 +17,7 @@ use tauri::{Manager, PhysicalPosition, WindowEvent};
 pub struct AppState {
     pub db: Mutex<CatalogDb>,
     pub preview_cache: Mutex<HashMap<String, RgbImage>>,
+    pub active_photo_id: Mutex<Option<String>>,
     pub data_dir: PathBuf,
 }
 
@@ -75,6 +76,7 @@ pub fn run() {
     let state = Arc::new(AppState {
         db: Mutex::new(db),
         preview_cache: Mutex::new(HashMap::new()),
+        active_photo_id: Mutex::new(None),
         data_dir,
     });
 
@@ -143,6 +145,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::list_catalog_photos,
+            commands::set_active_photo,
             commands::import_photos,
             commands::get_photo_preview,
             commands::render_processed_preview,

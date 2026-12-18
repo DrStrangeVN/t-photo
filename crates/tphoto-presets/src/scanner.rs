@@ -2,8 +2,10 @@
 use crate::lrtemplate::load_lrtemplate_file;
 use crate::xmp::{load_xmp_file, PhotoPreset};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use tphoto_engine::params::DevelopParams;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalLutFile {
@@ -78,14 +80,20 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
                 root,
                 &["xmp", "lrtemplate"],
                 &mut preset_files,
-                max_presets,
+                max_presets.saturating_mul(2).max(1200),
                 0,
             );
         }
     }
+    preset_files.sort();
 
+    let neutral = DevelopParams::default();
+    let mut seen_ids: HashSet<String> = HashSet::new();
     let mut presets = Vec::new();
     for file in preset_files {
+        if presets.len() >= max_presets {
+            break;
+        }
         let ext = file
             .extension()
             .and_then(|e| e.to_str())
@@ -97,6 +105,13 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
             load_xmp_file(&file, "adobe-local")
         };
         if let Ok(mut pr) = parsed {
+            // Skip opaque binary-table-only camera profiles that have zero editable develop adjustments
+            if pr.params == neutral {
+                continue;
+            }
+            if !seen_ids.insert(pr.id.clone()) {
+                continue;
+            }
             // Derive clean category from parent folder if generic
             if pr.category == "Imported Lightroom XMP" {
                 if let Some(parent) = file
@@ -115,9 +130,10 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
     for root in &lut_roots {
         if root.exists() {
             scanned_roots.push(root.display().to_string());
-            collect_files(root, &["cube", "3dl"], &mut lut_files, 120, 0);
+            collect_files(root, &["cube", "3dl"], &mut lut_files, 160, 0);
         }
     }
+    lut_files.sort();
 
     let mut luts = Vec::new();
     for file in lut_files {

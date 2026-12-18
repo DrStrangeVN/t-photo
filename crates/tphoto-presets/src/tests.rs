@@ -70,3 +70,93 @@ fn invalid_xmp_returns_parse_error() {
     let err = parse_xmp_preset("<xml>not a preset</xml>", "Bad", "xmp");
     assert!(err.is_err());
 }
+
+#[test]
+fn xmp_xml_entities_escape_and_unescape_cleanly() {
+    let params = find_builtin_preset("cine-teal-orange")
+        .expect("preset exists")
+        .params;
+    let xmp = export_xmp_preset("Black & White <Leica>", "B&W \"Fine\" Art", &params);
+    assert!(xmp.contains("Black &amp; White &lt;Leica&gt;"));
+    assert!(xmp.contains("B&amp;W &quot;Fine&quot; Art"));
+    let parsed = parse_xmp_preset(&xmp, "Fallback", "xmp").expect("parse escaped xmp");
+    assert_eq!(parsed.name, "Black & White <Leica>");
+    assert_eq!(parsed.category, "B&W \"Fine\" Art");
+}
+
+#[test]
+fn xmp_parses_adobe_adaptive_sky_mask_corrections() {
+    let adaptive_xmp = r#"
+<x:xmpmeta xmlns:x="adobe:ns:meta/">
+ <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+  <rdf:Description rdf:about=""
+    xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/"
+   crs:UUID="C42FE0EA1021496BA6665AD97FB4CFF0"
+   crs:ProcessVersion="15.4"
+   crs:HasSettings="True">
+   <crs:Name><rdf:Alt><rdf:li xml:lang="x-default">Adaptive Sky &amp; Gold</rdf:li></rdf:Alt></crs:Name>
+   <crs:Group><rdf:Alt><rdf:li xml:lang="x-default">Adaptive: Sky</rdf:li></rdf:Alt></crs:Group>
+   <crs:MaskGroupBasedCorrections>
+    <rdf:Seq>
+     <rdf:li>
+      <rdf:Description
+       crs:What="Correction"
+       crs:CorrectionAmount="1"
+       crs:CorrectionActive="true"
+       crs:CorrectionName="Golden Hour"
+       crs:LocalExposure2012="-0.15"
+       crs:LocalSaturation="0.22"
+       crs:LocalClarity2012="0.18"
+       crs:LocalTemperature="0.26">
+      <crs:CorrectionMasks>
+       <rdf:Seq>
+        <rdf:li crs:What="Mask/Image" crs:MaskName="Sky 1" crs:MaskInverted="false" crs:MaskSubType="2"/>
+       </rdf:Seq>
+      </crs:CorrectionMasks>
+      </rdf:Description>
+     </rdf:li>
+    </rdf:Seq>
+   </crs:MaskGroupBasedCorrections>
+  </rdf:Description>
+ </rdf:RDF>
+</x:xmpmeta>
+"#;
+    let parsed = parse_xmp_preset(adaptive_xmp, "Fallback", "xmp").expect("parse adaptive xmp");
+    assert_eq!(parsed.name, "Adaptive Sky & Gold");
+    assert_eq!(parsed.params.masks.len(), 1);
+    let m = &parsed.params.masks[0];
+    assert_eq!(m.name, "Golden Hour");
+    assert!(matches!(
+        m.shape,
+        tphoto_engine::params::MaskShape::SkyAuto { .. }
+    ));
+    assert!((m.temp - 26.0).abs() < 0.2);
+    assert!((m.saturation - 22.0).abs() < 0.2);
+    assert!((m.clarity - 18.0).abs() < 0.2);
+    assert!((m.exposure - (-0.6)).abs() < 0.05);
+}
+
+#[test]
+fn local_adobe_scanner_produces_unique_non_empty_presets_without_xml_entities() {
+    let scan = crate::scanner::scan_local_adobe_assets(1000);
+    let mut ids = HashSet::new();
+    let neutral = tphoto_engine::params::DevelopParams::default();
+    for p in &scan.presets {
+        assert!(ids.insert(p.id.clone()), "duplicate scanned id: {}", p.id);
+        assert!(
+            !p.name.contains("&amp;"),
+            "unescaped &amp; in preset name: {}",
+            p.name
+        );
+        assert!(
+            !p.category.contains("&amp;"),
+            "unescaped &amp; in category: {}",
+            p.category
+        );
+        assert_ne!(
+            p.params, neutral,
+            "no-op preset slipped through: {}",
+            p.name
+        );
+    }
+}

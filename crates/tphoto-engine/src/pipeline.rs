@@ -645,22 +645,39 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         });
     }
 
-    // Stage 3: Multi-Scale Presence (Clarity + Texture) & Unsharp Mask Sharpening
-    let need_clarity = params.clarity.abs() > 1e-3;
+    // Stage 3: Multi-Scale Presence (Clarity + Texture) & Unsharp Mask Sharpening (Global + Local Masks)
+    let has_mask_clarity = active_masks.iter().any(|m| m.clarity.abs() > 1e-3);
+    let has_mask_sharpness = active_masks.iter().any(|m| m.sharpness.abs() > 1e-3);
+    let need_clarity = params.clarity.abs() > 1e-3 || has_mask_clarity;
     let need_texture = params.texture.abs() > 1e-3;
-    let need_sharpen = params.detail.sharpen_amount > 1e-3;
+    let need_sharpen = params.detail.sharpen_amount > 1e-3 || has_mask_sharpness;
 
     if need_clarity || need_texture || need_sharpen {
         if need_clarity {
             let rad = ((width.min(height) as f32 * 0.014).round() as usize).clamp(3, 18);
             let low = fast_gaussian_blur(&work, width, height, rad);
-            let amt = (params.clarity / 100.0) * 0.62;
+            let global_amt = (params.clarity / 100.0) * 0.62;
             work.par_iter_mut().enumerate().for_each(|(i, p)| {
-                let l = luminance(p[0], p[1], p[2]);
-                let mid_mask = 1.0 - (2.0 * l - 1.0).powi(2);
-                let gain = amt * (0.35 + 0.65 * mid_mask);
-                for c in 0..3 {
-                    p[c] = (p[c] + (p[c] - low[i][c]) * gain).clamp(0.0, 1.0);
+                let mut total_clarity = global_amt;
+                if has_mask_clarity {
+                    let x = i % width;
+                    let y = i / width;
+                    let nx = x as f32 / (width.max(1) as f32);
+                    let ny = y as f32 / (height.max(1) as f32);
+                    for mask in &active_masks {
+                        if mask.clarity.abs() > 1e-3 {
+                            let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
+                            total_clarity += (mask.clarity / 100.0) * 0.55 * mw;
+                        }
+                    }
+                }
+                if total_clarity.abs() > 1e-4 {
+                    let l = luminance(p[0], p[1], p[2]);
+                    let mid_mask = 1.0 - (2.0 * l - 1.0).powi(2);
+                    let gain = total_clarity * (0.35 + 0.65 * mid_mask);
+                    for c in 0..3 {
+                        p[c] = (p[c] + (p[c] - low[i][c]) * gain).clamp(0.0, 1.0);
+                    }
                 }
             });
         }
@@ -676,7 +693,19 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                     - luminance(fine_blur[i][0], fine_blur[i][1], fine_blur[i][2]))
                 .abs();
                 let edge_gate = if l_diff > mask_thresh { 1.0 } else { 0.0 };
-                let total = tex_amt + sh_amt * edge_gate;
+                let mut total = tex_amt + sh_amt * edge_gate;
+                if has_mask_sharpness {
+                    let x = i % width;
+                    let y = i / width;
+                    let nx = x as f32 / (width.max(1) as f32);
+                    let ny = y as f32 / (height.max(1) as f32);
+                    for mask in &active_masks {
+                        if mask.sharpness.abs() > 1e-3 {
+                            let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
+                            total += (mask.sharpness / 100.0) * 0.65 * mw;
+                        }
+                    }
+                }
                 if total.abs() > 1e-4 {
                     for c in 0..3 {
                         p[c] = (p[c] + (p[c] - fine_blur[i][c]) * total).clamp(0.0, 1.0);

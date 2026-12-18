@@ -127,6 +127,35 @@ pub fn list_catalog_photos(state: State<'_, Arc<AppState>>) -> Result<Vec<Catalo
 }
 
 #[tauri::command]
+pub fn set_active_photo(
+    photo_id: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Ok(mut guard) = state.active_photo_id.lock() {
+        *guard = photo_id;
+    }
+    Ok(())
+}
+
+fn collect_photos_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    children.sort();
+    for path in children {
+        if path.is_dir() {
+            collect_photos_recursive(&path, out, depth + 1);
+        } else if path.is_file() && is_supported_photo_path(&path) {
+            out.push(path);
+        }
+    }
+}
+
+#[tauri::command]
 pub fn import_photos(
     paths: Vec<String>,
     state: State<'_, Arc<AppState>>,
@@ -135,14 +164,7 @@ pub fn import_photos(
     for raw in paths {
         let p = PathBuf::from(raw);
         if p.is_dir() {
-            if let Ok(entries) = fs::read_dir(&p) {
-                for e in entries.flatten() {
-                    let ep = e.path();
-                    if ep.is_file() && is_supported_photo_path(&ep) {
-                        expanded.push(ep);
-                    }
-                }
-            }
+            collect_photos_recursive(&p, &mut expanded, 0);
         } else if p.is_file() && is_supported_photo_path(&p) {
             expanded.push(p);
         }
@@ -411,7 +433,7 @@ pub fn scan_and_import_local_adobe(
     import_into_catalog: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalAdobeScanResult, String> {
-    let scan = scan_local_adobe_assets(240);
+    let scan = scan_local_adobe_assets(1000);
     if import_into_catalog {
         let db = state.db.lock().map_err(|e| e.to_string())?;
         for preset in &scan.presets {
@@ -784,8 +806,10 @@ pub fn seed_samples_if_empty(app: &AppHandle, state: &AppState) {
                 .collect();
             files.sort();
             if !files.is_empty() {
-                for f in files {
-                    let _ = import_single_path(state, &f);
+                // Reverse import order so 01_dalat_sunrise.jpg has the newest timestamp and opens first
+                for f in files.iter().rev() {
+                    let _ = import_single_path(state, f);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
                 }
                 return;
             }

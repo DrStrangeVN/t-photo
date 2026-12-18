@@ -18,8 +18,9 @@ const SHORTCUTS: Array<[string, string]> = [
   ["⌘ ⇧ A", "Chạy AI Auto Enhance 1 chạm"],
   ["⌘ O / ⌘ E", "Nhập ảnh mới / Xuất ảnh chất lượng cao"],
   ["← / →", "Chuyển ảnh trước / sau trong Filmstrip"],
-  ["1 – 5", "Đánh sao nhanh cho ảnh đang chọn"],
-  ["P / X", "Đánh dấu Pick / Reject (Lightroom)"],
+  ["0 – 5", "Đánh sao nhanh (0 để xoá sao)"],
+  ["P / X / U", "Đánh dấu Pick / Reject / Gỡ cờ (Lightroom)"],
+  ["⌘ 1 – ⌘ 4", "Chuyển nhanh Thư viện · Chỉnh sửa · Plugins · AI & MCP"],
   ["F6 / F7 / F8", "Ẩn / hiện Filmstrip · Bảng Preset · Bảng Thông số"],
   ["Double-Click", "Nháy đúp vào bất kỳ thanh trượt nào để Reset về 0"],
 ];

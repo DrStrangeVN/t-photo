@@ -85,10 +85,39 @@ pub fn is_supported_photo_path(path: &Path) -> bool {
     )
 }
 
+/// Read EXIF Orientation tag (1..=8), returning 1 if absent or unreadable.
+fn read_exif_orientation(path: &Path) -> u32 {
+    let Ok(file) = File::open(path) else {
+        return 1;
+    };
+    let mut reader = BufReader::new(file);
+    let Ok(exif) = exif::Reader::new().read_from_container(&mut reader) else {
+        return 1;
+    };
+    exif.get_field(exif::Tag::Orientation, exif::In::PRIMARY)
+        .and_then(|f| f.value.get_uint(0))
+        .unwrap_or(1)
+}
+
+/// Apply standard EXIF Orientation (1..=8) so portrait camera/phone photos load upright.
+fn apply_exif_orientation(img: RgbImage, orientation: u32) -> RgbImage {
+    match orientation {
+        2 => image::imageops::flip_horizontal(&img),
+        3 => image::imageops::rotate180(&img),
+        4 => image::imageops::flip_vertical(&img),
+        5 => image::imageops::flip_horizontal(&image::imageops::rotate270(&img)),
+        6 => image::imageops::rotate90(&img),
+        7 => image::imageops::flip_horizontal(&image::imageops::rotate90(&img)),
+        8 => image::imageops::rotate270(&img),
+        _ => img,
+    }
+}
+
 /// Load any standard image OR macOS Camera RAW / HEIC / AVIF via Apple ImageIO (`sips`) fallback.
 pub fn load_image(path: &Path) -> Result<RgbImage> {
     if let Ok(dyn_img) = image::open(path) {
-        return Ok(dyn_img.to_rgb8());
+        let orient = read_exif_orientation(path);
+        return Ok(apply_exif_orientation(dyn_img.to_rgb8(), orient));
     }
 
     // macOS native ImageIO / CoreGraphics RAW & HEIC fallback via `sips`

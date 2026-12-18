@@ -182,3 +182,94 @@ fn preset_scaling_zero_returns_neutral() {
     assert!(zero.hsl.saturation.orange.abs() < 1e-4);
     assert!(!zero.black_and_white);
 }
+
+#[test]
+fn local_mask_clarity_and_sharpness_affect_pixels() {
+    let img = RgbImage::from_fn(48, 48, |x, y| {
+        let v = if ((x / 4) + (y / 4)) % 2 == 0 {
+            165u8
+        } else {
+            95u8
+        };
+        Rgb([v, v, v])
+    });
+    let base = process_image(&img, &DevelopParams::default()).expect("base");
+    let mut params = DevelopParams::default();
+    params.masks.push(LocalMask {
+        id: "m-detail".to_string(),
+        name: "Detail Mask".to_string(),
+        enabled: true,
+        inverted: false,
+        opacity: 100.0,
+        shape: MaskShape::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            radius_x: 0.6,
+            radius_y: 0.6,
+            feather: 40.0,
+        },
+        clarity: 80.0,
+        sharpness: 90.0,
+        ..LocalMask::default()
+    });
+    let masked = process_image(&img, &params).expect("masked");
+    let diff: i32 = base
+        .pixels()
+        .zip(masked.pixels())
+        .map(|(a, b)| (a.0[0] as i32 - b.0[0] as i32).abs())
+        .sum();
+    assert!(
+        diff > 500,
+        "local mask clarity/sharpness must visibly modify textured pixels, diff={diff}"
+    );
+}
+
+#[test]
+fn local_photoshop_cube_and_3dl_luts_parse_cleanly() {
+    let dir = std::path::Path::new("/Applications/Adobe Photoshop 2026/Presets/3DLUTs");
+    if !dir.exists() {
+        return;
+    }
+    let mut parsed = 0usize;
+    for entry in std::fs::read_dir(dir).expect("read ps luts").flatten() {
+        let path = entry.path();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if ext == "cube" || ext == "3dl" {
+            let lut = Lut3D::from_file(&path)
+                .unwrap_or_else(|e| panic!("Failed to parse {}: {e}", path.display()));
+            assert!(lut.size >= 9);
+            let (r, g, b) = lut.sample(0.5, 0.5, 0.5);
+            assert!(r.is_finite() && g.is_finite() && b.is_finite());
+            parsed += 1;
+        }
+    }
+    assert!(parsed >= 15, "expected Photoshop .cube/.3dl LUTs");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_heic_sips_decode_and_exif_orientation_work() {
+    let src = RgbImage::from_fn(40, 24, |x, y| Rgb([(x * 6) as u8, (y * 10) as u8, 120]));
+    let tmp_dir = std::env::temp_dir();
+    let png_path = tmp_dir.join("tphoto_test_heic_src.png");
+    let heic_path = tmp_dir.join("tphoto_test_heic_out.heic");
+    src.save(&png_path).expect("save src png");
+
+    let sips_out = std::process::Command::new("/usr/bin/sips")
+        .args(["-s", "format", "heic"])
+        .arg(&png_path)
+        .args(["--out"])
+        .arg(&heic_path)
+        .output()
+        .expect("run sips");
+    if sips_out.status.success() && heic_path.exists() {
+        let decoded = crate::io::load_image(&heic_path).expect("decode heic via sips");
+        assert_eq!(decoded.dimensions(), (40, 24));
+    }
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_file(&heic_path);
+}

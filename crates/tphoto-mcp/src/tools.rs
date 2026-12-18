@@ -186,12 +186,12 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "studio_live_command",
-            "description": "Send a live command directly to a running T-Photo macOS desktop window via its local MCP bridge (127.0.0.1:37421): apply_preset, apply_plugin, set_params, ai_prompt, or get_state.",
+            "description": "Send a live command directly to a running T-Photo macOS desktop window via its local MCP bridge (127.0.0.1:37421): apply_preset, apply_plugin, set_params (supports partial nested merge), ai_prompt, reset, or get_state.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["get_state", "apply_preset", "apply_plugin", "set_params", "ai_prompt"] },
+                    "action": { "type": "string", "enum": ["get_state", "apply_preset", "apply_plugin", "set_params", "ai_prompt", "reset"] },
                     "payload": { "type": "object" }
                 }
             }

@@ -97,6 +97,8 @@ const MainStudioApp: React.FC = () => {
   const [showClipping, setShowClipping] = useState(false);
   const [cropMode, setCropMode] = useState(false);
   const [wbPickerActive, setWbPickerActive] = useState(false);
+  const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
+  const [upscale2xPhotos, setUpscale2xPhotos] = useState<Record<string, boolean>>({});
   const [showLeftDock, setShowLeftDock] = useState(true);
   const [showRightDock, setShowRightDock] = useState(true);
   const [showFilmstrip, setShowFilmstrip] = useState(true);
@@ -112,6 +114,8 @@ const MainStudioApp: React.FC = () => {
   const [toast, setToast] = useState<string | null>(null);
 
   const saveTimerRef = useRef<number | null>(null);
+  const historyTimerRef = useRef<number | null>(null);
+  const historyIndexRef = useRef<number>(-1);
   const toastTimerRef = useRef<number | null>(null);
 
   const notify = useCallback((msg: string) => {
@@ -186,7 +190,12 @@ const MainStudioApp: React.FC = () => {
 
   // Open a photo in Develop studio
   const openPhoto = useCallback(async (photo: CatalogPhoto) => {
+    if (historyTimerRef.current !== null) {
+      window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
     setActivePhotoId(photo.id);
+    setSelectedMaskId(null);
     setParams(photo.develop);
     setActivePresetId(null);
     setActivePresetRaw(null);
@@ -199,7 +208,9 @@ const MainStudioApp: React.FC = () => {
         timestamp: new Date().toLocaleTimeString("vi-VN"),
       },
     ]);
+    historyIndexRef.current = 0;
     setHistoryIndex(0);
+    api.setActivePhoto(photo.id).catch(() => {});
 
     try {
       const prev = await api.getPhotoPreview(photo.id, 1800);
@@ -240,7 +251,24 @@ const MainStudioApp: React.FC = () => {
     boot();
   }, [loadThumbnails, openPhoto]);
 
-  // Debounced SQLite persistence + history commit
+  const pushHistorySnapshot = useCallback((next: DevelopParams, label: string) => {
+    setHistory((prev) => {
+      const curIdx = Math.min(historyIndexRef.current, prev.length - 1);
+      const sliced = curIdx >= 0 ? prev.slice(0, curIdx + 1) : prev;
+      const entry: HistoryEntry = {
+        id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        label,
+        params: next,
+        timestamp: new Date().toLocaleTimeString("vi-VN"),
+      };
+      const merged = [...sliced, entry].slice(-60);
+      historyIndexRef.current = merged.length - 1;
+      setHistoryIndex(merged.length - 1);
+      return merged;
+    });
+  }, []);
+
+  // Debounced SQLite persistence + immediate OR coalesced Undo/Redo history commit (fixes Undo on ALL sliders!)
   const commitParams = useCallback(
     (next: DevelopParams, label?: string) => {
       setParams(next);
@@ -251,19 +279,19 @@ const MainStudioApp: React.FC = () => {
         prev.map((p) => (p.id === activePhotoId ? { ...p, develop: next, edited: true } : p)),
       );
 
+      if (historyTimerRef.current !== null) {
+        window.clearTimeout(historyTimerRef.current);
+        historyTimerRef.current = null;
+      }
+
       if (label) {
-        setHistory((prev) => {
-          const sliced = prev.slice(0, historyIndex + 1);
-          const entry: HistoryEntry = {
-            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            label,
-            params: next,
-            timestamp: new Date().toLocaleTimeString("vi-VN"),
-          };
-          const merged = [...sliced, entry].slice(-50);
-          setHistoryIndex(merged.length - 1);
-          return merged;
-        });
+        pushHistorySnapshot(next, label);
+      } else {
+        // Coalesce continuous slider / tone curve / color wheel / mask drags into one clean Undo step
+        historyTimerRef.current = window.setTimeout(() => {
+          historyTimerRef.current = null;
+          pushHistorySnapshot(next, "Tinh chỉnh thông số");
+        }, 420);
       }
 
       if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
@@ -272,17 +300,27 @@ const MainStudioApp: React.FC = () => {
         api.savePhotoDevelop(pid, next).catch(() => {});
       }, 220);
     },
-    [activePhotoId, historyIndex],
+    [activePhotoId, pushHistorySnapshot],
   );
 
   const handleUndo = useCallback(() => {
+    if (historyTimerRef.current !== null) {
+      window.clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
     if (historyIndex <= 0) return;
     const idx = historyIndex - 1;
     const target = history[idx];
     if (!target) return;
+    historyIndexRef.current = idx;
     setHistoryIndex(idx);
     setParams(target.params);
-    if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+    if (activePhotoId) {
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
+      );
+      api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+    }
   }, [history, historyIndex, activePhotoId]);
 
   const handleRedo = useCallback(() => {
@@ -290,9 +328,15 @@ const MainStudioApp: React.FC = () => {
     const idx = historyIndex + 1;
     const target = history[idx];
     if (!target) return;
+    historyIndexRef.current = idx;
     setHistoryIndex(idx);
     setParams(target.params);
-    if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+    if (activePhotoId) {
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
+      );
+      api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+    }
   }, [history, historyIndex, activePhotoId]);
 
   // Actions
@@ -365,6 +409,9 @@ const MainStudioApp: React.FC = () => {
       if (!activePhotoId) return;
       const res = await api.runPlugin(activePhotoId, pluginId, params, intensity);
       commitParams(res.params, `Plugin: ${res.plugin_name}`);
+      if (res.upscale_2x_requested) {
+        setUpscale2xPhotos((prev) => ({ ...prev, [activePhotoId]: true }));
+      }
       setMode("develop");
       notify(res.summary);
     },
@@ -422,7 +469,29 @@ const MainStudioApp: React.FC = () => {
     [activePhotoId, params, commitParams, notify],
   );
 
-  // Listen to Tauri Events: Live MCP Bridge + Tray Popover Quick Actions + Appearance Sync + Native Drag&Drop
+  // Keep mutable handlers in a ref so Tauri IPC event listeners mount ONCE and never thrash on slider drags!
+  const eventHandlersRef = useRef({
+    activePhotoId,
+    photos,
+    handleImportFiles,
+    handleAutoEnhance,
+    pushHistorySnapshot,
+    loadThumbnails,
+    openPhoto,
+    notify,
+  });
+  eventHandlersRef.current = {
+    activePhotoId,
+    photos,
+    handleImportFiles,
+    handleAutoEnhance,
+    pushHistorySnapshot,
+    loadThumbnails,
+    openPhoto,
+    notify,
+  };
+
+  // Mount Tauri Event Listeners ONCE: Live MCP Bridge + Tray Popover + Appearance Sync + Native Drag&Drop
   useEffect(() => {
     const unsubs: Array<Promise<() => void>> = [];
 
@@ -435,34 +504,37 @@ const MainStudioApp: React.FC = () => {
 
     unsubs.push(
       listen<{ action: string }>("popover-quick-action", (ev) => {
-        if (ev.payload.action === "import") handleImportFiles();
-        else if (ev.payload.action === "auto-enhance") handleAutoEnhance();
+        if (ev.payload.action === "import") eventHandlersRef.current.handleImportFiles();
+        else if (ev.payload.action === "auto-enhance") eventHandlersRef.current.handleAutoEnhance();
         else if (ev.payload.action === "plugins") setMode("plugins");
       }),
     );
 
     unsubs.push(
-      listen<{ action: string; payload?: Record<string, unknown> }>("mcp-studio-command", async (ev) => {
-        const { action, payload } = ev.payload;
-        if (action === "apply_preset" && typeof payload?.preset === "string") {
-          const target = presets.find(
-            (p) =>
-              p.id.toLowerCase() === String(payload.preset).toLowerCase() ||
-              p.name.toLowerCase().includes(String(payload.preset).toLowerCase()),
-          );
-          if (target) handleSelectPreset(target);
-        } else if (action === "apply_plugin" && typeof payload?.plugin_id === "string") {
-          handleRunPlugin(String(payload.plugin_id), Number(payload.intensity ?? 100));
-        } else if (action === "ai_prompt" && typeof payload?.prompt === "string") {
-          await handleRunAiPrompt(String(payload.prompt), {
-            endpoint_url: "",
-            api_key: "",
-            model: "auto",
-            enabled: false,
-          });
-        } else if (action === "set_params" && payload?.params && typeof payload.params === "object") {
-          commitParams({ ...params, ...(payload.params as Partial<DevelopParams>) }, "MCP Live Develop");
+      listen<{
+        photo_id: string;
+        params: DevelopParams;
+        label: string;
+        summary: string;
+        upscale_2x_requested?: boolean;
+      }>("mcp-studio-state-updated", (ev) => {
+        const { photo_id, params: nextParams, label, summary, upscale_2x_requested } = ev.payload;
+        setPhotos((prev) =>
+          prev.map((p) => (p.id === photo_id ? { ...p, develop: nextParams, edited: true } : p)),
+        );
+        if (upscale_2x_requested) {
+          setUpscale2xPhotos((prev) => ({ ...prev, [photo_id]: true }));
         }
+        if (eventHandlersRef.current.activePhotoId === photo_id) {
+          setParams(nextParams);
+          eventHandlersRef.current.pushHistorySnapshot(nextParams, label || "MCP Live Edit");
+        } else {
+          const match = eventHandlersRef.current.photos.find((p) => p.id === photo_id);
+          if (match) {
+            eventHandlersRef.current.openPhoto({ ...match, develop: nextParams, edited: true });
+          }
+        }
+        eventHandlersRef.current.notify(summary || `MCP: ${label}`);
         api.getMcpHubInfo().then(setMcpInfo).catch(() => {});
       }),
     );
@@ -474,9 +546,9 @@ const MainStudioApp: React.FC = () => {
           if (added.length > 0) {
             const fresh = await api.listCatalogPhotos();
             setPhotos(fresh);
-            loadThumbnails(added);
-            openPhoto(added[0]);
-            notify(`Đã kéo thả ${added.length} ảnh vào T-Photo.`);
+            eventHandlersRef.current.loadThumbnails(added);
+            eventHandlersRef.current.openPhoto(added[0]);
+            eventHandlersRef.current.notify(`Đã kéo thả ${added.length} ảnh vào T-Photo.`);
           }
         }
       })
@@ -486,19 +558,7 @@ const MainStudioApp: React.FC = () => {
     return () => {
       unsubs.forEach((p) => p.then((u) => u()));
     };
-  }, [
-    presets,
-    params,
-    handleImportFiles,
-    handleAutoEnhance,
-    handleSelectPreset,
-    handleRunPlugin,
-    handleRunAiPrompt,
-    commitParams,
-    loadThumbnails,
-    openPhoto,
-    notify,
-  ]);
+  }, []);
 
   // Lightroom-Compatible Global Keyboard Shortcuts
   useEffect(() => {
@@ -511,6 +571,18 @@ const MainStudioApp: React.FC = () => {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
+      } else if (meta && e.key === "1") {
+        e.preventDefault();
+        setMode("library");
+      } else if (meta && e.key === "2") {
+        e.preventDefault();
+        setMode("develop");
+      } else if (meta && e.key === "3") {
+        e.preventDefault();
+        setMode("plugins");
+      } else if (meta && e.key === "4") {
+        e.preventDefault();
+        setMode("ai-mcp");
       } else if (meta && e.key.toLowerCase() === "o") {
         e.preventDefault();
         handleImportFiles();
@@ -536,6 +608,8 @@ const MainStudioApp: React.FC = () => {
         setShowClipping((c) => !c);
       } else if (e.key.toLowerCase() === "r") {
         setCropMode((c) => !c);
+      } else if (e.key === "Enter" && cropMode) {
+        setCropMode(false);
       } else if (e.key.toLowerCase() === "w") {
         setWbPickerActive((w) => !w);
       } else if (e.key === "Escape") {
@@ -557,12 +631,16 @@ const MainStudioApp: React.FC = () => {
       } else if (e.key === "ArrowLeft" && activePhotoId && photos.length > 1) {
         const i = photos.findIndex((p) => p.id === activePhotoId);
         if (i >= 0) openPhoto(photos[(i - 1 + photos.length) % photos.length]);
-      } else if (/^[1-5]$/.test(e.key) && activePhotoId) {
+      } else if (/^[0-5]$/.test(e.key) && activePhotoId) {
         const star = Number(e.key);
         api.updatePhotoMetadata(activePhotoId, star).catch(() => {});
         setPhotos((prev) => prev.map((p) => (p.id === activePhotoId ? { ...p, rating: star } : p)));
-      } else if ((e.key.toLowerCase() === "p" || e.key.toLowerCase() === "x") && activePhotoId) {
-        const flag = e.key.toLowerCase() === "p" ? "pick" : "reject";
+      } else if (
+        (e.key.toLowerCase() === "p" || e.key.toLowerCase() === "x" || e.key.toLowerCase() === "u") &&
+        activePhotoId
+      ) {
+        const k = e.key.toLowerCase();
+        const flag = k === "p" ? "pick" : k === "x" ? "reject" : "none";
         api.updatePhotoMetadata(activePhotoId, undefined, flag).catch(() => {});
         setPhotos((prev) => prev.map((p) => (p.id === activePhotoId ? { ...p, flag } : p)));
       }
@@ -581,6 +659,7 @@ const MainStudioApp: React.FC = () => {
     photos,
     openPhoto,
     notify,
+    cropMode,
   ]);
 
   const handleExportSingle = async (opts: ExportOptions) => {
@@ -680,8 +759,19 @@ const MainStudioApp: React.FC = () => {
           }}
           onDeletePhoto={async (id) => {
             await api.removePhotoFromCatalog(id);
-            setPhotos((prev) => prev.filter((p) => p.id !== id));
+            const remaining = photos.filter((p) => p.id !== id);
+            setPhotos(remaining);
             setSelectedIds((prev) => prev.filter((x) => x !== id));
+            if (activePhotoId === id) {
+              if (remaining.length > 0) {
+                openPhoto(remaining[0]);
+              } else {
+                setActivePhotoId(null);
+                setActivePreviewUrl(null);
+                setParams(defaultDevelopParams());
+                api.setActivePhoto(null).catch(() => {});
+              }
+            }
           }}
           onSyncSelected={async () => {
             const count = await api.syncDevelopToPhotos(params, selectedIds, true);
@@ -739,9 +829,15 @@ const MainStudioApp: React.FC = () => {
                 onJumpHistory={(idx) => {
                   const target = history[idx];
                   if (!target) return;
+                  historyIndexRef.current = idx;
                   setHistoryIndex(idx);
                   setParams(target.params);
-                  if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+                  if (activePhotoId) {
+                    setPhotos((prev) =>
+                      prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
+                    );
+                    api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+                  }
                 }}
               />
             )}
@@ -757,25 +853,35 @@ const MainStudioApp: React.FC = () => {
               onToggleCropMode={() => setCropMode((c) => !c)}
               wbPickerActive={wbPickerActive}
               onToggleWbPicker={() => setWbPickerActive((w) => !w)}
-              onWbPickSample={(td, tid) => {
+              onWbPickAbsolute={(temperature, tint) => {
                 commitParams(
                   {
                     ...params,
-                    temperature: Math.max(-100, Math.min(100, params.temperature + td)),
-                    tint: Math.max(-100, Math.min(100, params.tint + tid)),
+                    temperature: Math.max(-100, Math.min(100, temperature)),
+                    tint: Math.max(-100, Math.min(100, tint)),
                   },
                   "Eyedropper White Balance",
                 );
                 setWbPickerActive(false);
-                notify("Đã cân bằng trắng từ điểm chấm trung tính.");
+                notify(`Đã cân bằng trắng trung tính (Temp ${temperature >= 0 ? "+" : ""}${temperature}, Tint ${tint >= 0 ? "+" : ""}${tint}).`);
               }}
               backdrop={backdrop}
               onBackdropChange={setBackdrop}
               onHistogramUpdate={setHistogram}
-              onCropRectChange={(left, top, right, bottom) =>
-                commitParams({ ...params, crop: { ...params.crop, left, top, right, bottom } }, "Crop tỷ lệ")
+              onCropRectChange={(left, top, right, bottom, commit) =>
+                commitParams(
+                  { ...params, crop: { ...params.crop, left, top, right, bottom } },
+                  commit ? "Cắt khung ảnh (Crop)" : undefined,
+                )
               }
               hoverPresetName={hoverPreset?.name ?? null}
+              activeMask={params.masks.find((m) => m.id === selectedMaskId) ?? null}
+              onUpdateMask={(updated) =>
+                commitParams({
+                  ...params,
+                  masks: params.masks.map((m) => (m.id === updated.id ? updated : m)),
+                })
+              }
             />
 
             {showRightDock && (
@@ -791,6 +897,10 @@ const MainStudioApp: React.FC = () => {
                 onResetAll={() => {
                   setActivePresetId(null);
                   setActivePresetRaw(null);
+                  setSelectedMaskId(null);
+                  if (activePhotoId) {
+                    setUpscale2xPhotos((prev) => ({ ...prev, [activePhotoId]: false }));
+                  }
                   commitParams(defaultDevelopParams(), "Reset toàn bộ");
                   notify("Đã đưa ảnh về thông số gốc.");
                 }}
@@ -825,6 +935,8 @@ const MainStudioApp: React.FC = () => {
                   await api.exportPresetToXmp(dst, "T-Photo Custom Grade", "T-Photo", params);
                   notify(`Đã xuất Lightroom .xmp Preset: ${dst}`);
                 }}
+                selectedMaskId={selectedMaskId}
+                onSelectMaskId={setSelectedMaskId}
               />
             )}
           </div>
@@ -897,6 +1009,7 @@ const MainStudioApp: React.FC = () => {
         open={exportOpen}
         batchCount={selectedIds.length > 1 ? selectedIds.length : 1}
         defaultFilename={activePhoto?.filename ?? "photo.jpg"}
+        defaultUpscale2x={activePhotoId ? Boolean(upscale2xPhotos[activePhotoId]) : false}
         onClose={() => setExportOpen(false)}
         onExportSingle={handleExportSingle}
         onExportBatch={handleExportBatch}
