@@ -295,6 +295,42 @@ fn look_xml_parser_roundtrips_synthetic_and_all_local_photoshop_look_and_on1_lut
     let (sr, sg, sb) = lut.sample(0.25, 0.5, 0.75);
     assert!((sr - 0.25).abs() < 1e-4 && (sg - 0.5).abs() < 1e-4 && (sb - 0.75).abs() < 1e-4);
 
+    // 1b. Synthetic out-of-range HDR/negative .look (mimicking Adobe Bleach Bypass / Crisp_Warm)
+    // Vertices span -0.5 to 2.5; midpoint (0.5, 0.5, 0.5) MUST interpolate unclamped to 1.0 (not 0.5!)
+    let mut hdr_hex = String::new();
+    for b in 0..2 {
+        for g in 0..2 {
+            for r in 0..2 {
+                let vals = [
+                    if r == 0 { -0.5f32 } else { 2.5f32 },
+                    if g == 0 { -0.5f32 } else { 2.5f32 },
+                    if b == 0 { -0.5f32 } else { 2.5f32 },
+                ];
+                for v in vals {
+                    for byte in v.to_le_bytes() {
+                        hdr_hex.push_str(&format!("{byte:02X}"));
+                    }
+                }
+            }
+        }
+    }
+    let hdr_look = format!("<look><LUT><size>\"2\"</size><data>{hdr_hex}</data></LUT></look>");
+    let hdr_lut = Lut3D::from_look_str(&hdr_look, "HdrLook").expect("parse hdr .look");
+    assert_eq!(
+        hdr_lut.size, 33,
+        "out-of-range .look must resample unclamped onto 33^3 grid"
+    );
+    let (mr, mg, mb) = hdr_lut.sample(0.5, 0.5, 0.5);
+    assert!(
+        mr > 0.98 && mg > 0.98 && mb > 0.98,
+        "unclamped midpoint between -0.5 and 2.5 must be 1.0 (not premature-clamped 0.5), got ({mr}, {mg}, {mb})"
+    );
+    let (lr, _, _) = hdr_lut.sample(0.25, 0.25, 0.25);
+    assert!(
+        (lr - 0.25).abs() < 0.03,
+        "unclamped 0.25 between -0.5 and 2.5 must be 0.25, got {lr}"
+    );
+
     // 2. All 7 Photoshop .look XML LUTs on this Mac
     let ps_dir = std::path::Path::new("/Applications/Adobe Photoshop 2026/Presets/3DLUTs");
     if ps_dir.exists() {

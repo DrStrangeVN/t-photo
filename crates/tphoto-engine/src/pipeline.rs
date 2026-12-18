@@ -510,8 +510,7 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
         let pv = crop.perspective_v / 100.0 * 0.25;
         let ph = crop.perspective_h / 100.0 * 0.25;
 
-        let cx = (w as f32 - 1.0) * 0.5;
-        let cy = (h as f32 - 1.0) * 0.5;
+        let rot_aspect = w as f32 / h.max(1) as f32;
         let src = &working;
         let mut out_bytes = vec![0u8; (w * h * 3) as usize];
 
@@ -519,20 +518,37 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
             .par_chunks_mut((w * 3) as usize)
             .enumerate()
             .for_each(|(y, row)| {
-                let ny = (y as f32 / (h.max(1) as f32)) * 2.0 - 1.0;
+                let ny = ((y as f32 + 0.5) / h.max(1) as f32) * 2.0 - 1.0;
                 for x in 0..w {
-                    let nx = (x as f32 / (w.max(1) as f32)) * 2.0 - 1.0;
-                    // Perspective keystone adjustment
-                    let px = nx / (1.0 + ny * pv).max(0.35);
-                    let py = ny / (1.0 + nx * ph).max(0.35);
+                    let nx = ((x as f32 + 0.5) / w.max(1) as f32) * 2.0 - 1.0;
+                    // Perspective keystone adjustment (exact match to GLSL mapUvShared)
+                    let mut ux = nx / (1.0 + ny * pv).max(0.35);
+                    let mut uy = ny / (1.0 + ux * ph).max(0.35);
 
-                    let sx_c = (px * cx) / zoom;
-                    let sy_c = (py * cy) / zoom;
-                    let rx = sx_c * cos_a - sy_c * sin_a + cx;
-                    let ry = sx_c * sin_a + sy_c * cos_a + cy;
+                    if rad.abs() > 1e-4 {
+                        let px = (ux * rot_aspect) / zoom;
+                        let py = uy / zoom;
+                        let prx = px * cos_a - py * sin_a;
+                        let pry = px * sin_a + py * cos_a;
+                        ux = prx / rot_aspect.max(1e-4);
+                        uy = pry;
+                    }
 
-                    let x0 = rx.floor().clamp(0.0, (w - 1) as f32) as u32;
-                    let y0 = ry.floor().clamp(0.0, (h - 1) as f32) as u32;
+                    let u = ux * 0.5 + 0.5;
+                    let v = uy * 0.5 + 0.5;
+                    let dst = (x * 3) as usize;
+                    if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+                        row[dst] = 15;
+                        row[dst + 1] = 18;
+                        row[dst + 2] = 23;
+                        continue;
+                    }
+
+                    let rx = (u * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+                    let ry = (v * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+
+                    let x0 = rx.floor() as u32;
+                    let y0 = ry.floor() as u32;
                     let x1 = (x0 + 1).min(w - 1);
                     let y1 = (y0 + 1).min(h - 1);
                     let fx = (rx - x0 as f32).clamp(0.0, 1.0);
@@ -546,8 +562,8 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
                     for c in 0..3 {
                         let top = p00[c] as f32 + (p10[c] as f32 - p00[c] as f32) * fx;
                         let bot = p01[c] as f32 + (p11[c] as f32 - p01[c] as f32) * fx;
-                        let v = top + (bot - top) * fy;
-                        row[(x * 3) as usize + c] = v.round().clamp(0.0, 255.0) as u8;
+                        let val = top + (bot - top) * fy;
+                        row[dst + c] = val.round().clamp(0.0, 255.0) as u8;
                     }
                 }
             });

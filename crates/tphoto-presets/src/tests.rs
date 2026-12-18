@@ -25,19 +25,36 @@ fn catalog_has_152_unique_presets_across_19_categories() {
 #[test]
 fn xmp_export_and_parse_roundtrip_matches_lightroom_schema() {
     let preset = find_builtin_preset("cine-teal-orange").expect("preset exists");
-    let xmp = export_xmp_preset(&preset.name, &preset.category, &preset.params);
+    let mut params = preset.params.clone();
+    params.detail.sharpen_detail = 62.0;
+    params.detail.sharpen_masking = 34.0;
+    params.effects.vignette_midpoint = 42.0;
+    params.effects.vignette_roundness = -55.0;
+    params.effects.vignette_feather = 68.0;
+    params.effects.grain_roughness = 77.0;
+    params.tone_curve.shadows = 14.0;
+    params.tone_curve.highlights = -18.0;
+
+    let xmp = export_xmp_preset(&preset.name, &preset.category, &params);
     assert!(xmp.contains("crs:ProcessVersion=\"11.0\""));
     assert!(xmp.contains("crs:BlueHue=\"-48\""));
+    assert!(xmp.contains("crs:PostCropVignetteRoundness=\"-55\""));
+    assert!(xmp.contains("crs:GrainFrequency=\"77\""));
 
     let parsed = parse_xmp_preset(&xmp, "Fallback", "xmp").expect("parse exported xmp");
     assert_eq!(parsed.name, preset.name);
     assert_eq!(parsed.category, preset.category);
-    assert!((parsed.params.contrast - preset.params.contrast).abs() < 1.0);
-    assert!((parsed.params.calibration.blue_hue - preset.params.calibration.blue_hue).abs() < 1.0);
+    assert!((parsed.params.contrast - params.contrast).abs() < 1.0);
+    assert!((parsed.params.calibration.blue_hue - params.calibration.blue_hue).abs() < 1.0);
     assert!(
-        (parsed.params.color_grading.shadows.hue - preset.params.color_grading.shadows.hue).abs()
-            < 1.0
+        (parsed.params.color_grading.shadows.hue - params.color_grading.shadows.hue).abs() < 1.0
     );
+    assert!((parsed.params.detail.sharpen_detail - 62.0).abs() < 1.0);
+    assert!((parsed.params.detail.sharpen_masking - 34.0).abs() < 1.0);
+    assert!((parsed.params.effects.vignette_roundness - (-55.0)).abs() < 1.0);
+    assert!((parsed.params.effects.grain_roughness - 77.0).abs() < 1.0);
+    assert!((parsed.params.tone_curve.shadows - 14.0).abs() < 1.0);
+    assert!((parsed.params.tone_curve.highlights - (-18.0)).abs() < 1.0);
 }
 
 #[test]

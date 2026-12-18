@@ -150,6 +150,34 @@ struct PartialToneCurve {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct PartialDetail {
+    sharpen_amount: Option<f32>,
+    sharpen_radius: Option<f32>,
+    sharpen_detail: Option<f32>,
+    sharpen_masking: Option<f32>,
+    noise_luminance: Option<f32>,
+    noise_color: Option<f32>,
+    skin_smooth: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialEffects {
+    vignette_amount: Option<f32>,
+    vignette_midpoint: Option<f32>,
+    vignette_roundness: Option<f32>,
+    vignette_feather: Option<f32>,
+    grain_amount: Option<f32>,
+    grain_size: Option<f32>,
+    grain_roughness: Option<f32>,
+    halation: Option<f32>,
+    orton_glow: Option<f32>,
+    fade: Option<f32>,
+    chromatic_fix: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct LlmDevelopDelta {
     temperature: Option<f32>,
     tint: Option<f32>,
@@ -183,6 +211,8 @@ struct LlmDevelopDelta {
     grain_size: Option<f32>,
     grain_roughness: Option<f32>,
     black_and_white: Option<bool>,
+    detail: Option<PartialDetail>,
+    effects: Option<PartialEffects>,
     hsl: Option<PartialHsl>,
     color_grading: Option<PartialColorGrading>,
     calibration: Option<PartialCalibration>,
@@ -415,7 +445,7 @@ fn call_openai_compatible(
         "Respond ONLY with a compact JSON object (no markdown fences) containing Lightroom Develop fields to set:\n",
         "Basic: temperature (-100..100), tint (-100..100), exposure (-3..3), contrast (-100..100), highlights (-100..100), shadows (-100..100), whites (-100..100), blacks (-100..100), texture (-100..100), clarity (-100..100), dehaze (-100..100), vibrance (-100..100), saturation (-100..100), black_and_white (bool).\n",
         "Detail/Effects: sharpen_amount (0..120), sharpen_radius (0.5..3.0), sharpen_detail (0..100), sharpen_masking (0..100), noise_luminance (0..80), noise_color (0..80), skin_smooth (0..80), halation (0..80), orton_glow (0..60), fade (0..50), chromatic_fix (0..100), vignette_amount (-60..40), vignette_roundness (-100..100), grain_amount (0..50), grain_roughness (0..100).\n",
-        "Optional nested objects: hsl:{hue,saturation,luminance:{red,orange,yellow,green,aqua,blue,purple,magenta}}, color_grading:{shadows,midtones,highlights,global:{hue(0..360),saturation(0..100),luminance(-100..100)}}, calibration:{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}, tone_curve:{highlights,lights,darks,shadows}, lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional array), explanation (concise Vietnamese/English summary)."
+        "Optional nested objects: hsl:{hue,saturation,luminance:{red,orange,yellow,green,aqua,blue,purple,magenta}}, color_grading:{shadows,midtones,highlights,global:{hue(0..360),saturation(0..100),luminance(-100..100)}}, calibration:{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}, tone_curve:{highlights,lights,darks,shadows}, lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional 1-3 ids ONLY from: crisp-ultra-studio-hd, crisp-master-pop, fuji-classic-chrome, fuji-velvia-50, kodak-portra-400, kodak-gold-200, cinestill-800t-glow, vn-dalat-mist, vn-saigon-neon, vn-hoian-lantern, vn-hanoi-autumn, portrait-korean-porcelain, portrait-golden-skin, cine-teal-orange, cine-kodak-2383, bw-leica-mono, wedding-creamy-ivory, mf-hasselblad-natural), explanation (concise Vietnamese/English summary)."
     );
 
     let payload = serde_json::json!({
@@ -490,6 +520,64 @@ fn call_openai_compatible(
     }
     if let Some(v) = delta.saturation {
         next.saturation = v.clamp(-100.0, 100.0);
+    }
+    if let Some(d) = delta.detail {
+        if let Some(v) = d.sharpen_amount {
+            next.detail.sharpen_amount = v.clamp(0.0, 150.0);
+        }
+        if let Some(v) = d.sharpen_radius {
+            next.detail.sharpen_radius = v.clamp(0.5, 3.0);
+        }
+        if let Some(v) = d.sharpen_detail {
+            next.detail.sharpen_detail = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = d.sharpen_masking {
+            next.detail.sharpen_masking = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = d.noise_luminance {
+            next.detail.noise_luminance = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = d.noise_color {
+            next.detail.noise_color = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = d.skin_smooth {
+            next.detail.skin_smooth = v.clamp(0.0, 100.0);
+        }
+    }
+    if let Some(e) = delta.effects {
+        if let Some(v) = e.halation {
+            next.effects.halation = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.orton_glow {
+            next.effects.orton_glow = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.fade {
+            next.effects.fade = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.chromatic_fix {
+            next.effects.chromatic_fix = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.vignette_amount {
+            next.effects.vignette_amount = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = e.vignette_midpoint {
+            next.effects.vignette_midpoint = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.vignette_roundness {
+            next.effects.vignette_roundness = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = e.vignette_feather {
+            next.effects.vignette_feather = v.clamp(5.0, 100.0);
+        }
+        if let Some(v) = e.grain_amount {
+            next.effects.grain_amount = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = e.grain_size {
+            next.effects.grain_size = v.clamp(5.0, 100.0);
+        }
+        if let Some(v) = e.grain_roughness {
+            next.effects.grain_roughness = v.clamp(0.0, 100.0);
+        }
     }
     if let Some(v) = delta.sharpen_amount {
         next.detail.sharpen_amount = v.clamp(0.0, 150.0);

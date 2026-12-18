@@ -17,7 +17,7 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_presets",
-            "description": "List T-Photo's 96 handcrafted pro presets (Fujifilm, Kodak, Instant Crisp, Vietnam Signature, Portrait, Cinematic, Landscape, Street, Food/Product, Wedding, B&W, Editorial). Optional filter by category or keyword.",
+            "description": "List T-Photo's 152 handcrafted pro presets across 19 categories (Instant Crisp, Fujifilm, Kodak, Vietnam Signature, Portrait, Cinematic, Landscape, Street, Food/Product, Wedding, B&W, Editorial, Medium Format, Golden Hour, Matte Analog, Night Neon, Aerial Drone, Sports Action, Documentary). Optional filter by category or keyword.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -28,7 +28,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "list_plugins",
-            "description": "List all 18 built-in One-Click Pro Plugins and any user-installed plugins.",
+            "description": "List all 24 built-in One-Click Pro Plugins and any user-installed plugins.",
             "inputSchema": { "type": "object", "properties": {} }
         },
         {
@@ -59,7 +59,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "apply_plugin",
-            "description": "Apply any of T-Photo's 18 One-Click Pro Plugins (ultra-crisp-hd, ai-auto-enhance, portrait-skin-glow, cinema-halation-35mm, hdr-fusion-boost, ai-denoise-pro, sky-drama-enhancer, golden-hour-relight, super-resolution-2x, etc.).",
+            "description": "Apply any of T-Photo's 24 One-Click Pro Plugins (ultra-crisp-hd, ai-auto-enhance, portrait-skin-glow, cinema-halation-35mm, hdr-fusion-boost, ai-denoise-pro, sky-drama-enhancer, golden-hour-relight, super-resolution-2x, chromatic-defringe-pro, wong-kar-wai-cinema, portrait-eyes-pop, aerial-drone-clarity, wedding-creamy-ivory, darkroom-silver-gelatin, etc.).",
             "inputSchema": {
                 "type": "object",
                 "required": ["input_path", "output_path", "plugin_id"],
@@ -73,7 +73,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "develop_image",
-            "description": "Render an image using explicit Lightroom-compatible DevelopParams JSON (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Texture, Clarity, Dehaze, Vibrance, Saturation, ToneCurve, 8-ch HSL, 3-way ColorGrading, Calibration, Detail, Effects, Halation, Orton, Masks, Crop, LUT).",
+            "description": "Render an image using explicit Lightroom-compatible DevelopParams JSON (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Texture, Clarity, Dehaze, Vibrance, Saturation, ToneCurve, 8-ch HSL, 3-way ColorGrading, Calibration, Detail including SharpenRadius/Detail/Masking, Effects including ChromaticFix/VignetteRoundness/GrainRoughness/Halation/Orton, HealSpots, LocalMasks, Crop, and 3D LUTs including .cube/.3dl/.look).",
             "inputSchema": {
                 "type": "object",
                 "required": ["input_path", "output_path", "params"],

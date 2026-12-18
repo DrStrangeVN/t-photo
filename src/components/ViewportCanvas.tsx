@@ -106,6 +106,7 @@ export const ViewportCanvas: React.FC<Props> = ({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<WebGLPhotoEngine | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const uploadedImgRef = useRef<HTMLImageElement | null>(null);
 
   const [engineReady, setEngineReady] = useState(false);
   const [imageLoadedSeq, setImageLoadedSeq] = useState(0);
@@ -168,8 +169,10 @@ export const ViewportCanvas: React.FC<Props> = ({
       engineRef.current = eng;
       setWebglError(null);
       setEngineReady(true);
+      uploadedImgRef.current = null;
       if (imgRef.current) {
         eng.setImage(imgRef.current);
+        uploadedImgRef.current = imgRef.current;
       }
     } catch (err) {
       engineRef.current = null;
@@ -183,6 +186,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       }
       engineRef.current?.dispose();
       engineRef.current = null;
+      uploadedImgRef.current = null;
       setEngineReady(false);
     };
   }, []);
@@ -201,6 +205,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       setImgSize({ w: img.naturalWidth || 1200, h: img.naturalHeight || 800 });
       if (engineRef.current) {
         engineRef.current.setImage(img);
+        uploadedImgRef.current = img;
         engineRef.current.setLut3D(lutTexture);
         engineRef.current.render(params, compareMode, splitPos, showClipping, cropMode);
         onHistogramUpdate(engineRef.current.sampleHistogram());
@@ -225,7 +230,10 @@ export const ViewportCanvas: React.FC<Props> = ({
     const engine = engineRef.current;
     const img = imgRef.current;
     if (!engineReady || !engine || !img) return;
-    engine.setImage(img);
+    if (uploadedImgRef.current !== img) {
+      engine.setImage(img);
+      uploadedImgRef.current = img;
+    }
     engine.setLut3D(lutTexture);
     engine.render(params, compareMode, splitPos, showClipping, cropMode);
 
@@ -270,10 +278,11 @@ export const ViewportCanvas: React.FC<Props> = ({
     }
 
     if (healMode && !cropMode) {
-      // Pick clean nearby donor automatically (flip left if near right border)
-      const offset = Math.max(0.06, healRadius * 2.2);
-      const sx = vx + offset <= 0.96 ? vx + offset : Math.max(0.04, vx - offset);
-      const sy = Math.max(0.04, Math.min(0.96, vy - offset * 0.25));
+      // Aspect-aware auto-donor placement so target & donor circles never overlap even on tall 9:16 portraits
+      const offsetX = Math.max(0.06, healRadius * 2.5) / Math.max(0.25, aspectRatio);
+      const offsetY = Math.max(0.03, healRadius * 0.65);
+      const sx = vx + offsetX <= 0.95 ? vx + offsetX : Math.max(0.05, vx - offsetX);
+      const sy = vy - offsetY >= 0.05 ? vy - offsetY : Math.min(0.95, vy + offsetY);
       const newSpot: HealSpot = {
         id: `heal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         x: Number(vx.toFixed(4)),
@@ -635,12 +644,12 @@ export const ViewportCanvas: React.FC<Props> = ({
               ))}
             </svg>
             {healSpots.map((spot) => {
-              const rxPct = (spot.radius / Math.max(0.1, aspectRatio)) * 100;
-              const ryPct = spot.radius * 100;
+              const targetDiaPx = Math.max(16, Math.round(spot.radius * 2 * stageH));
+              const donorDiaPx = Math.max(14, Math.round(spot.radius * 2 * stageH));
               const isSel = selectedHealId === spot.id;
               return (
                 <React.Fragment key={spot.id}>
-                  {/* Target Circle */}
+                  {/* Target Circle (true circular px diameter matching GLSL u_outAspect) */}
                   <div
                     onPointerDown={(e) => {
                       e.stopPropagation();
@@ -652,8 +661,8 @@ export const ViewportCanvas: React.FC<Props> = ({
                     style={{
                       left: `${spot.x * 100}%`,
                       top: `${spot.y * 100}%`,
-                      width: `${Math.max(2.6, rxPct * 2)}%`,
-                      height: `${Math.max(2.6, ryPct * 2)}%`,
+                      width: `${targetDiaPx}px`,
+                      height: `${targetDiaPx}px`,
                       border: `1.5px solid ${isSel ? "#F43F5E" : "#FFFFFF"}`,
                       background: isSel ? "rgba(244,63,94,0.12)" : "transparent",
                     }}
@@ -690,8 +699,8 @@ export const ViewportCanvas: React.FC<Props> = ({
                     style={{
                       left: `${spot.source_x * 100}%`,
                       top: `${spot.source_y * 100}%`,
-                      width: `${Math.max(2.2, rxPct * 2)}%`,
-                      height: `${Math.max(2.2, ryPct * 2)}%`,
+                      width: `${donorDiaPx}px`,
+                      height: `${donorDiaPx}px`,
                       border: `1.5px dashed ${isSel ? "#34D399" : "rgba(255,255,255,0.7)"}`,
                     }}
                   />

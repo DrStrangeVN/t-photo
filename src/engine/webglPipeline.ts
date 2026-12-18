@@ -158,6 +158,8 @@ uniform float u_lutSize;
 uniform float u_lutIntensity;
 
 uniform vec4 u_cropRect;
+uniform vec4 u_effectCropRect;
+uniform float u_inCropMode;
 uniform vec4 u_geom;
 uniform int u_rot90;
 uniform int u_flipH;
@@ -378,11 +380,14 @@ vec3 gradeColor(vec3 col) {
 }
 
 vec3 sampleMappedSource(vec2 postUv) {
-  vec2 suv = mapUvShared(clamp(postUv, 0.0, 1.0), u_cropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
+  vec2 suv = mapUvShared(clamp(postUv, 0.0, 1.0), u_effectCropRect, u_geom, u_rot90, u_flipH, u_flipV, u_rotAspect);
   return texture(u_image, clamp(suv, 0.0, 1.0)).rgb;
 }
 
 vec3 applyHealSpots(vec2 postUv, vec3 baseCol) {
+  if (postUv.x < 0.0 || postUv.x > 1.0 || postUv.y < 0.0 || postUv.y > 1.0) {
+    return baseCol;
+  }
   vec3 col = baseCol;
   for (int i = 0; i < 16; i++) {
     if (i >= u_healCount) break;
@@ -430,15 +435,18 @@ void main() {
   }
 
   vec3 srcCol = texture(u_image, uv).rgb;
+  vec2 effectUv = u_inCropMode > 0.5
+    ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
+    : v_uv;
   if (u_healCount > 0) {
-    srcCol = applyHealSpots(v_uv, srcCol);
+    srcCol = applyHealSpots(effectUv, srcCol);
   }
   vec3 c = gradeColor(srcCol);
 
   // Local Adjustment Masks (Tone & Color, identical order to Rust Stage 1)
   for (int i = 0; i < 6; i++) {
     if (i >= u_maskCount) break;
-    float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
+    float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
     if (mw <= 1e-4) continue;
     vec3 mc = c;
     float mt = u_maskColor[i].x / 100.0;
@@ -519,6 +527,8 @@ uniform sampler2D u_wideBlur;
 uniform sampler2D u_halationBlur;
 
 uniform vec4 u_cropRect;
+uniform vec4 u_effectCropRect;
+uniform float u_inCropMode;
 uniform vec4 u_geom;
 uniform int u_rot90;
 uniform int u_flipH;
@@ -566,6 +576,9 @@ void main() {
   }
 
   vec3 c = baseSample.rgb;
+  vec2 effectUv = u_inCropMode > 0.5
+    ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
+    : v_uv;
 
   // Stage 2: Chromatic Aberration Defringe + Edge-Preserving Bilateral Denoise & Portrait Skin Smooth
   if (u_sharpen.y > 0.5 && (u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5 || u_detail2.y > 0.5)) {
@@ -613,7 +626,7 @@ void main() {
     for (int i = 0; i < 6; i++) {
       if (i >= u_maskCount) break;
       if (abs(u_maskDetail[i].x) > 0.5) {
-        float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
+        float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
         totalClarity += (u_maskDetail[i].x / 100.0) * 0.55 * mw;
       }
     }
@@ -636,7 +649,7 @@ void main() {
     for (int i = 0; i < 6; i++) {
       if (i >= u_maskCount) break;
       if (abs(u_maskDetail[i].y) > 0.5) {
-        float mw = evalMaskWeightShared(i, v_uv, c, u_maskMeta, u_maskGeom);
+        float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
         shTotal += (u_maskDetail[i].y / 100.0) * 0.65 * mw;
       }
     }
@@ -1314,6 +1327,12 @@ export class WebGLPhotoEngine {
     const cropT = cropMode ? 0 : params.crop.top;
     const cropR = cropMode ? 1 : params.crop.right;
     const cropB = cropMode ? 1 : params.crop.bottom;
+    const effL = Math.max(0, Math.min(0.98, params.crop.left));
+    const effT = Math.max(0, Math.min(0.98, params.crop.top));
+    const effR = Math.max(effL + 0.02, Math.min(1, params.crop.right));
+    const effB = Math.max(effT + 0.02, Math.min(1, params.crop.bottom));
+    const croppedDims = computeCroppedDimensions(this.imgWidth, this.imgHeight, params.crop, false);
+    const healAspect = croppedDims.width / Math.max(1, croppedDims.height);
     const straightenRad = (params.crop.straighten * Math.PI) / 180;
 
     // Clear sampler bindings 1..4 from any previous frame so ANGLE/Metal never sees FBO feedback hazards
@@ -1344,6 +1363,8 @@ export class WebGLPhotoEngine {
     gl.uniform1f(this.loc(this.baseProg, "u_lutIntensity"), params.lut_intensity);
 
     gl.uniform4f(this.loc(this.baseProg, "u_cropRect"), cropL, cropT, cropR, cropB);
+    gl.uniform4f(this.loc(this.baseProg, "u_effectCropRect"), effL, effT, effR, effB);
+    gl.uniform1f(this.loc(this.baseProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
     gl.uniform4f(
       this.loc(this.baseProg, "u_geom"),
       straightenRad,
@@ -1423,7 +1444,7 @@ export class WebGLPhotoEngine {
       healMeta[o + 3] = h.heal_mode ? 1.0 : 0.0;
     });
     gl.uniform1i(this.loc(this.baseProg, "u_healCount"), activeHeals.length);
-    gl.uniform1f(this.loc(this.baseProg, "u_outAspect"), outW / Math.max(1, outH));
+    gl.uniform1f(this.loc(this.baseProg, "u_outAspect"), healAspect);
     gl.uniform4fv(this.loc(this.baseProg, "u_healPos"), healPos);
     gl.uniform4fv(this.loc(this.baseProg, "u_healMeta"), healMeta);
 
@@ -1481,6 +1502,8 @@ export class WebGLPhotoEngine {
     gl.uniform1i(this.loc(this.compositeProg, "u_halationBlur"), 4);
 
     gl.uniform4f(this.loc(this.compositeProg, "u_cropRect"), cropL, cropT, cropR, cropB);
+    gl.uniform4f(this.loc(this.compositeProg, "u_effectCropRect"), effL, effT, effR, effB);
+    gl.uniform1f(this.loc(this.compositeProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
     gl.uniform4f(
       this.loc(this.compositeProg, "u_geom"),
       straightenRad,

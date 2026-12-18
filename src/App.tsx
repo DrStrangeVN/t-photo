@@ -272,10 +272,10 @@ const MainStudioApp: React.FC = () => {
       }
       // Auto-discover local agy-forge (127.0.0.1:24180/v1/models) and enable live LLM Bridge seamlessly when online
       discoverLlm("http://127.0.0.1:24180/v1/chat/completions", "", true);
-      // Discover local Photoshop (.cube/.3dl/.look) & ON1 (.cube) LUTs
+      // Discover local Photoshop (.cube/.3dl/.look) & ON1 (.cube) LUTs without re-parsing XMP presets
       api
-        .scanAndImportLocalAdobe(false)
-        .then((scan) => setLocalLuts(scan.luts))
+        .listLocalLuts()
+        .then(setLocalLuts)
         .catch(() => {});
     };
     boot();

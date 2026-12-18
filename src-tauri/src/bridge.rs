@@ -3,7 +3,7 @@ use crate::AppState;
 use serde_json::{json, Value};
 use std::path::Path;
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use tphoto_ai::direct_photo_edit;
 use tphoto_engine::{analyze_image, load_image, resize_fit, DevelopParams};
@@ -96,6 +96,49 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
 
     if let Ok(db) = state.db.lock() {
         let _ = db.log_mcp(action, &format!("Live MCP command: {action}"));
+    }
+
+    if action == "toggle_popover" || action == "show_popover" || action == "hide_popover" {
+        let Some(pop) = app.get_webview_window("tray-popover") else {
+            return (
+                404,
+                json!({ "status": "error", "message": "tray-popover window not found" }),
+            );
+        };
+        let is_vis = pop.is_visible().unwrap_or(false);
+        let want_show = match action {
+            "show_popover" => true,
+            "hide_popover" => false,
+            _ => !is_vis,
+        };
+        if want_show {
+            let scale = pop.scale_factor().unwrap_or(2.0);
+            let pop_w = (356.0 * scale) as i32;
+            let (mut x, mut y) = ((1200.0 * scale) as i32, (42.0 * scale) as i32);
+            if let Some(tray) = app.tray_by_id("t-photo-tray") {
+                if let Ok(Some(rect)) = tray.rect() {
+                    let rp = rect.position.to_physical::<i32>(scale);
+                    let rs = rect.size.to_physical::<i32>(scale);
+                    x = rp.x + rs.width / 2 - pop_w / 2;
+                    y = rp.y + rs.height + (6.0 * scale) as i32;
+                }
+            }
+            if let Ok(Some(mon)) = pop.current_monitor() {
+                let mp = mon.position();
+                let ms = mon.size();
+                let max_x = mp.x + ms.width as i32 - pop_w - 8;
+                x = x.clamp(mp.x + 8, max_x.max(mp.x + 8));
+            }
+            let _ = pop.set_position(PhysicalPosition::new(x, y));
+            let _ = pop.show();
+            let _ = pop.set_focus();
+        } else {
+            let _ = pop.hide();
+        }
+        return (
+            200,
+            json!({ "status": "ok", "action": action, "visible": want_show }),
+        );
     }
 
     if action == "get_state" {
@@ -232,7 +275,21 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
                 let analysis = load_image(Path::new(&photo.path))
                     .ok()
                     .map(|img| analyze_image(&resize_fit(&img, 640)));
-                let suggestion = direct_photo_edit(prompt, &photo.develop, analysis.as_ref(), None);
+                let llm_cfg: Option<tphoto_ai::LlmConfig> = payload
+                    .get("llm_config")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .or_else(|| {
+                        if payload["use_llm"].as_bool().unwrap_or(false) {
+                            Some(tphoto_ai::LlmConfig {
+                                enabled: true,
+                                ..tphoto_ai::LlmConfig::default()
+                            })
+                        } else {
+                            None
+                        }
+                    });
+                let suggestion =
+                    direct_photo_edit(prompt, &photo.develop, analysis.as_ref(), llm_cfg.as_ref());
                 (
                     suggestion.params,
                     format!("MCP AI: {}", prompt.chars().take(28).collect::<String>()),
@@ -326,6 +383,15 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
                             .lock()
                             .ok()
                             .and_then(|g| g.clone());
+                        let tray_status = state_clone
+                            .tray_status
+                            .lock()
+                            .ok()
+                            .map(|g| g.clone())
+                            .unwrap_or_default();
+                        let tray_live_rect = app_clone
+                            .tray_by_id("t-photo-tray")
+                            .map(|t| format!("{:?}", t.rect()));
                         (
                             200u16,
                             json!({
@@ -334,7 +400,9 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "bridge": BRIDGE_ADDR,
                                 "catalog_photos": photo_count,
-                                "active_photo_id": active_id
+                                "active_photo_id": active_id,
+                                "tray_status": tray_status,
+                                "tray_live_rect": tray_live_rect
                             }),
                         )
                     } else if method == Method::Post && url == "/api/mcp/command" {

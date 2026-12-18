@@ -747,6 +747,47 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
         "   crs:ConvertToGrayscale=\"{}\"\n",
         if p.black_and_white { "True" } else { "False" }
     ));
+    if p.black_and_white {
+        out.push_str(&format!("   crs:GrayMixerRed=\"{:+.0}\"\n", p.bw_mix.red));
+        out.push_str(&format!(
+            "   crs:GrayMixerOrange=\"{:+.0}\"\n",
+            p.bw_mix.orange
+        ));
+        out.push_str(&format!(
+            "   crs:GrayMixerYellow=\"{:+.0}\"\n",
+            p.bw_mix.yellow
+        ));
+        out.push_str(&format!(
+            "   crs:GrayMixerGreen=\"{:+.0}\"\n",
+            p.bw_mix.green
+        ));
+        out.push_str(&format!("   crs:GrayMixerAqua=\"{:+.0}\"\n", p.bw_mix.aqua));
+        out.push_str(&format!("   crs:GrayMixerBlue=\"{:+.0}\"\n", p.bw_mix.blue));
+        out.push_str(&format!(
+            "   crs:GrayMixerPurple=\"{:+.0}\"\n",
+            p.bw_mix.purple
+        ));
+        out.push_str(&format!(
+            "   crs:GrayMixerMagenta=\"{:+.0}\"\n",
+            p.bw_mix.magenta
+        ));
+    }
+    out.push_str(&format!(
+        "   crs:ParametricShadows=\"{:+.0}\"\n",
+        p.tone_curve.shadows
+    ));
+    out.push_str(&format!(
+        "   crs:ParametricDarks=\"{:+.0}\"\n",
+        p.tone_curve.darks
+    ));
+    out.push_str(&format!(
+        "   crs:ParametricLights=\"{:+.0}\"\n",
+        p.tone_curve.lights
+    ));
+    out.push_str(&format!(
+        "   crs:ParametricHighlights=\"{:+.0}\"\n",
+        p.tone_curve.highlights
+    ));
     out.push_str(&format!(
         "   crs:HueAdjustmentRed=\"{:+.0}\"\n",
         p.hsl.hue.red
@@ -936,6 +977,14 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
         p.detail.sharpen_radius
     ));
     out.push_str(&format!(
+        "   crs:SharpenDetail=\"{:.0}\"\n",
+        p.detail.sharpen_detail
+    ));
+    out.push_str(&format!(
+        "   crs:SharpenEdgeMasking=\"{:.0}\"\n",
+        p.detail.sharpen_masking
+    ));
+    out.push_str(&format!(
         "   crs:LuminanceSmoothing=\"{:.0}\"\n",
         p.detail.noise_luminance
     ));
@@ -948,12 +997,28 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
         p.effects.vignette_amount
     ));
     out.push_str(&format!(
+        "   crs:PostCropVignetteMidpoint=\"{:.0}\"\n",
+        p.effects.vignette_midpoint
+    ));
+    out.push_str(&format!(
+        "   crs:PostCropVignetteRoundness=\"{:+.0}\"\n",
+        p.effects.vignette_roundness
+    ));
+    out.push_str(&format!(
+        "   crs:PostCropVignetteFeather=\"{:.0}\"\n",
+        p.effects.vignette_feather
+    ));
+    out.push_str(&format!(
         "   crs:GrainAmount=\"{:.0}\"\n",
         p.effects.grain_amount
     ));
     out.push_str(&format!(
         "   crs:GrainSize=\"{:.0}\"\n",
         p.effects.grain_size
+    ));
+    out.push_str(&format!(
+        "   crs:GrainFrequency=\"{:.0}\"\n",
+        p.effects.grain_roughness
     ));
     let safe_name = escape_xml(name);
     let safe_category = escape_xml(category);

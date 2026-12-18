@@ -135,7 +135,7 @@ export const AiMcpHubView: React.FC<Props> = ({
                 <h2 className="text-sm font-semibold">T-Photo AI Director (Tiếng Việt &amp; English)</h2>
               </div>
               <span
-                className="flex items-center gap-1.5 text-[10px] font-mono-num px-2.5 py-0.5 rounded-full"
+                className="flex items-center gap-1.5 text-[10px] font-mono-num px-2.5 py-0.5 rounded-full whitespace-nowrap shrink-0"
                 style={{
                   background:
                     llmCfg.enabled && llmDiscovery?.reachable
@@ -399,7 +399,7 @@ export const AiMcpHubView: React.FC<Props> = ({
                 <h2 className="text-sm font-semibold">Native Rust MCP Server (`t-photo-mcp`)</h2>
               </div>
               <span
-                className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono-num"
+                className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono-num whitespace-nowrap shrink-0"
                 style={{ background: "rgba(52, 211, 153, 0.16)", color: "var(--ok)" }}
               >
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />

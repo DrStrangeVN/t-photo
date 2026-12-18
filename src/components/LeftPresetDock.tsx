@@ -299,8 +299,8 @@ export const LeftPresetDock: React.FC<Props> = ({
               </button>
             </div>
 
-            {/* Category Quick-Filter Pills */}
-            <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
+            {/* Category Quick-Filter Pills (clean multi-row wrap — zero right-edge clipping!) */}
+            <div className="flex flex-wrap items-center gap-1">
               {QUICK_FILTERS.map((qf) => {
                 const active = quickFilter === qf.id;
                 return (

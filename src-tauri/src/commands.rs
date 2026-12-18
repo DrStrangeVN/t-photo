@@ -26,7 +26,7 @@ use tphoto_plugins::{
 };
 use tphoto_presets::{
     builtin_presets, export_xmp_preset, load_lrtemplate_file, load_xmp_file,
-    scan_local_adobe_assets, LocalAdobeScanResult, PhotoPreset,
+    scan_local_adobe_assets, scan_local_luts_only, LocalAdobeScanResult, LocalLutFile, PhotoPreset,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -432,6 +432,11 @@ pub fn import_preset_files(
 }
 
 #[tauri::command]
+pub fn list_local_luts() -> Vec<LocalLutFile> {
+    scan_local_luts_only().0
+}
+
+#[tauri::command]
 pub fn scan_and_import_local_adobe(
     import_into_catalog: bool,
     state: State<'_, Arc<AppState>>,
@@ -457,21 +462,26 @@ pub fn spawn_first_boot_adobe_import(app: AppHandle, state: Arc<AppState>) {
             .as_deref()
             == Some("1");
 
-        let scan = scan_local_adobe_assets(1200);
-        let mut imported_count = 0usize;
-        if !already_imported && !scan.presets.is_empty() {
-            if let Ok(db) = state.db.lock() {
-                if let Ok(n) = db.save_user_presets_batch(&scan.presets) {
-                    imported_count = n;
-                    let _ = db.set_meta("adobe_auto_imported", "1");
+        let (imported_count, luts) = if !already_imported {
+            let scan = scan_local_adobe_assets(1200);
+            let mut n_imported = 0usize;
+            if !scan.presets.is_empty() {
+                if let Ok(db) = state.db.lock() {
+                    if let Ok(n) = db.save_user_presets_batch(&scan.presets) {
+                        n_imported = n;
+                        let _ = db.set_meta("adobe_auto_imported", "1");
+                    }
                 }
             }
-        }
+            (n_imported, scan.luts)
+        } else {
+            (0, scan_local_luts_only().0)
+        };
         let _ = app.emit(
             "local-assets-ready",
             json!({
                 "presetsImported": imported_count,
-                "luts": scan.luts,
+                "luts": luts,
             }),
         );
     });

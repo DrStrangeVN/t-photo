@@ -74,12 +74,9 @@ fn candidate_home_dirs() -> Vec<PathBuf> {
     homes
 }
 
-/// Scan local macOS Adobe Lightroom / CameraRaw / Photoshop / ON1 directories on the user's machine.
-/// Keeps zero proprietary assets in git while letting photographers auto-load their installed presets & LUTs!
-pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
-    let mut preset_roots: Vec<PathBuf> = vec![PathBuf::from(
-        "/Library/Application Support/Adobe/CameraRaw/Settings",
-    )];
+/// Fast scan of locally installed Photoshop (`.cube`/`.3dl`/`.look`), ON1 (`.cube`), and User 3D LUTs
+/// without re-parsing hundreds of Adobe XMP presets.
+pub fn scan_local_luts_only() -> (Vec<LocalLutFile>, Vec<String>) {
     let mut lut_roots: Vec<PathBuf> = vec![
         PathBuf::from("/Applications/Adobe Photoshop 2026/Presets/3DLUTs"),
         PathBuf::from("/Applications/Adobe Photoshop 2025/Presets/3DLUTs"),
@@ -88,12 +85,73 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
         PathBuf::from("/Library/Application Support/ON1/Extras 2025/LUTs"),
         PathBuf::from("/Library/Application Support/ON1/LUTs"),
     ];
+    for h in candidate_home_dirs() {
+        lut_roots.push(h.join("Library/Application Support/T-Photo/luts"));
+    }
+
+    let mut scanned_roots = Vec::new();
+    let mut lut_files = Vec::new();
+    let mut seen_lut_roots: HashSet<PathBuf> = HashSet::new();
+    for root in &lut_roots {
+        if root.exists() && seen_lut_roots.insert(root.clone()) {
+            scanned_roots.push(root.display().to_string());
+            collect_files(root, &["cube", "3dl", "look"], &mut lut_files, 400, 0);
+        }
+    }
+    lut_files.sort();
+    lut_files.dedup();
+
+    let mut luts = Vec::new();
+    for file in lut_files {
+        let name = file
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Local LUT")
+            .to_string();
+        let path_str = file.display().to_string();
+        let source = if path_str.contains("/ON1/") {
+            "local-on1"
+        } else if path_str.contains("Photoshop") {
+            "local-photoshop"
+        } else {
+            "local-user"
+        };
+        let display_name = if source == "local-on1" {
+            if let Some(parent) = file
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .filter(|p| *p != "LUTs")
+            {
+                format!("ON1 · {parent} · {name}")
+            } else {
+                format!("ON1 · {name}")
+            }
+        } else {
+            name
+        };
+        luts.push(LocalLutFile {
+            id: path_str.clone(),
+            name: display_name,
+            path: path_str,
+            source: source.to_string(),
+        });
+    }
+
+    (luts, scanned_roots)
+}
+
+/// Scan local macOS Adobe Lightroom / CameraRaw / Photoshop / ON1 directories on the user's machine.
+/// Keeps zero proprietary assets in git while letting photographers auto-load their installed presets & LUTs!
+pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
+    let mut preset_roots: Vec<PathBuf> = vec![PathBuf::from(
+        "/Library/Application Support/Adobe/CameraRaw/Settings",
+    )];
 
     for h in candidate_home_dirs() {
         preset_roots.push(h.join("Library/Application Support/Adobe/CameraRaw/Settings"));
         preset_roots.push(h.join("Library/Application Support/Adobe/Lightroom/Develop Presets"));
         preset_roots.push(h.join("Library/Application Support/T-Photo/presets"));
-        lut_roots.push(h.join("Library/Application Support/T-Photo/luts"));
     }
 
     let mut scanned_roots = Vec::new();
@@ -153,53 +211,8 @@ pub fn scan_local_adobe_assets(max_presets: usize) -> LocalAdobeScanResult {
         }
     }
 
-    let mut lut_files = Vec::new();
-    let mut seen_lut_roots: HashSet<PathBuf> = HashSet::new();
-    for root in &lut_roots {
-        if root.exists() && seen_lut_roots.insert(root.clone()) {
-            scanned_roots.push(root.display().to_string());
-            collect_files(root, &["cube", "3dl", "look"], &mut lut_files, 400, 0);
-        }
-    }
-    lut_files.sort();
-    lut_files.dedup();
-
-    let mut luts = Vec::new();
-    for file in lut_files {
-        let name = file
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("Local LUT")
-            .to_string();
-        let path_str = file.display().to_string();
-        let source = if path_str.contains("/ON1/") {
-            "local-on1"
-        } else if path_str.contains("Photoshop") {
-            "local-photoshop"
-        } else {
-            "local-user"
-        };
-        let display_name = if source == "local-on1" {
-            if let Some(parent) = file
-                .parent()
-                .and_then(|p| p.file_name())
-                .and_then(|n| n.to_str())
-                .filter(|p| *p != "LUTs")
-            {
-                format!("ON1 · {parent} · {name}")
-            } else {
-                format!("ON1 · {name}")
-            }
-        } else {
-            name
-        };
-        luts.push(LocalLutFile {
-            id: path_str.clone(),
-            name: display_name,
-            path: path_str,
-            source: source.to_string(),
-        });
-    }
+    let (luts, lut_roots_scanned) = scan_local_luts_only();
+    scanned_roots.extend(lut_roots_scanned);
 
     LocalAdobeScanResult {
         presets,

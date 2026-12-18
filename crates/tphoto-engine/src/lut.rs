@@ -286,11 +286,7 @@ impl Lut3D {
                     break;
                 }
                 let val = f32::from_le_bytes(le);
-                floats.push(if val.is_finite() {
-                    val.clamp(0.0, 1.0)
-                } else {
-                    0.0
-                });
+                floats.push(if val.is_finite() { val } else { 0.0 });
             }
 
             if !valid || floats.len() != expected_floats {
@@ -298,15 +294,55 @@ impl Lut3D {
                 continue;
             }
 
-            let mut data = Vec::with_capacity(size * size * size);
+            let mut raw_data = Vec::with_capacity(size * size * size);
+            let mut has_out_of_range = false;
             for rgb in floats.as_chunks::<3>().0 {
-                data.push(*rgb);
+                if rgb.iter().any(|&v| !(0.0..=1.0).contains(&v)) {
+                    has_out_of_range = true;
+                }
+                raw_data.push(*rgb);
+            }
+
+            // Adobe SpeedGrade/Photoshop .look LUTs (e.g. Bleach Bypass up to 3.74, Crisp_Warm down to -0.17)
+            // store coarse 8x8x8/16x16x16 unclamped scene-referred vertices. Resampling via unclamped f32
+            // trilinear interpolation onto a 33x33x33 grid before clamping to 0..=1 prevents 50+/255 highlight/shadow
+            // slope distortion in both Rust CPU and WebGL2 RGB8 3D textures.
+            if has_out_of_range {
+                let raw_lut = Self {
+                    title: fallback_title.to_string(),
+                    size,
+                    data: raw_data,
+                };
+                let target_size = 33usize;
+                let denom = (target_size - 1) as f32;
+                let mut resampled = Vec::with_capacity(target_size * target_size * target_size);
+                for b in 0..target_size {
+                    for g in 0..target_size {
+                        for r in 0..target_size {
+                            let (sr, sg, sb) = raw_lut.sample(
+                                r as f32 / denom,
+                                g as f32 / denom,
+                                b as f32 / denom,
+                            );
+                            resampled.push([
+                                sr.clamp(0.0, 1.0),
+                                sg.clamp(0.0, 1.0),
+                                sb.clamp(0.0, 1.0),
+                            ]);
+                        }
+                    }
+                }
+                return Ok(Self {
+                    title: fallback_title.to_string(),
+                    size: target_size,
+                    data: resampled,
+                });
             }
 
             return Ok(Self {
                 title: fallback_title.to_string(),
                 size,
-                data,
+                data: raw_data,
             });
         }
 

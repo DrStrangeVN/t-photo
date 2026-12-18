@@ -190,7 +190,7 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     p_geom.crop.rotate_90 = 1;
     p_geom.crop.flip_horizontal = true;
     p_geom.crop.straighten = 5.0;
-    cases.push(("geometry_crop_rotate_straighten", p_geom, 7.5));
+    cases.push(("geometry_crop_rotate_straighten", p_geom, 2.0));
 
     // Case 5: Local Adjustment Masks (Linear + Radial + Sky)
     let mut p_masks = DevelopParams::default();
@@ -257,6 +257,38 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     p_bw.effects.vignette_roundness = 75.0;
     cases.push(("vignette_roundness_fade_bw", p_bw, 3.0));
 
+    // Case 8: Adobe Photoshop .look XML 3D LUT (Bleach Bypass.look with HDR >1.0 resampled vertices!)
+    let ps_bleach = std::path::Path::new(
+        "/Applications/Adobe Photoshop 2026/Presets/3DLUTs/Bleach Bypass.look",
+    );
+    let ps_lut_json = if ps_bleach.exists() {
+        let bleach_id = ps_bleach.display().to_string();
+        let bleach_lut = resolve_lut(&bleach_id).expect("resolve Bleach Bypass.look");
+        let mut bleach_u8 = Vec::with_capacity(bleach_lut.data.len() * 3);
+        for px in &bleach_lut.data {
+            bleach_u8.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+            bleach_u8.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+            bleach_u8.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        }
+        cases.push((
+            "photoshop_look_bleach_bypass",
+            DevelopParams {
+                lut_id: Some(bleach_id.clone()),
+                lut_intensity: 82.0,
+                ..DevelopParams::default()
+            },
+            3.0,
+        ));
+        serde_json::json!({
+            "id": bleach_id,
+            "title": bleach_lut.title,
+            "size": bleach_lut.size,
+            "rgb_u8": bleach_u8,
+        })
+    } else {
+        serde_json::Value::Null
+    };
+
     // Prepare Kodak 2383 LUT payload matching load_lut_texture command
     let kodak = resolve_lut("lut:kodak-2383").expect("resolve kodak lut");
     let mut kodak_u8 = Vec::with_capacity(kodak.data.len() * 3);
@@ -282,6 +314,7 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
 (async () => {{
   const srcUrl = {src_url};
   const lutPayload = {lut_json};
+  const psLutPayload = {ps_lut_json};
   const cases = {cases_json};
   const img = new Image();
   await new Promise((res, rej) => {{ img.onload = res; img.onerror = rej; img.src = srcUrl; }});
@@ -291,7 +324,10 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
   const gl = canvas.getContext("webgl2");
   const results = [];
   for (const tc of cases) {{
-    engine.setLut3D(tc.params.lut_id ? lutPayload : null);
+    const activeLut = tc.params.lut_id
+      ? (psLutPayload && tc.params.lut_id === psLutPayload.id ? psLutPayload : lutPayload)
+      : null;
+    engine.setLut3D(activeLut);
     engine.render(tc.params, "off", 0.5, false, false);
     const w = canvas.width;
     const h = canvas.height;
@@ -327,6 +363,7 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
         bundle_code = bundle_code,
         src_url = serde_json::to_string(&src_data_url).expect("json url"),
         lut_json = lut_json,
+        ps_lut_json = ps_lut_json,
         cases_json = serde_json::to_string(&cases_json).expect("json cases"),
     );
 

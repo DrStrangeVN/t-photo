@@ -11,6 +11,7 @@ import type {
   LlmDiscoveryResult,
   LlmTestResult,
   LocalAdobeScanResult,
+  LocalLutFile,
   LutTexturePayload,
   McpHubInfo,
   PhotoPreset,
@@ -90,6 +91,7 @@ export const api = {
     invoke<string>("export_preset_to_xmp", { outputPath, name, category, params }),
 
   listBuiltinLuts: () => invoke<BuiltinLutInfo[]>("list_builtin_luts"),
+  listLocalLuts: () => invoke<LocalLutFile[]>("list_local_luts"),
   loadLutTexture: (lutId: string) => invoke<LutTexturePayload>("load_lut_texture", { lutId }),
   exportGradeAsCubeLut: (
     outputPath: string,

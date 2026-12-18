@@ -10,6 +10,7 @@ use image::RgbImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, PhysicalPosition, WindowEvent};
@@ -18,6 +19,7 @@ pub struct AppState {
     pub db: Mutex<CatalogDb>,
     pub preview_cache: Mutex<HashMap<String, RgbImage>>,
     pub active_photo_id: Mutex<Option<String>>,
+    pub tray_status: Mutex<String>,
     pub data_dir: PathBuf,
 }
 
@@ -84,6 +86,7 @@ pub fn run() {
         db: Mutex::new(db),
         preview_cache: Mutex::new(HashMap::new()),
         active_photo_id: Mutex::new(None),
+        tray_status: Mutex::new("initializing".to_string()),
         data_dir,
     });
 
@@ -96,27 +99,47 @@ pub fn run() {
             if let Some(main_win) = app.get_webview_window("main") {
                 apply_macos_liquid_glass(&main_win, false);
             }
+            // Track popover blur timestamp so clicking the menu bar icon while open cleanly closes instead of bouncing back open
+            let popover_last_blur: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
             if let Some(pop_win) = app.get_webview_window("tray-popover") {
                 apply_macos_liquid_glass(&pop_win, true);
                 let pop_clone = pop_win.clone();
+                let blur_stamp = popover_last_blur.clone();
                 pop_win.on_window_event(move |evt| {
                     if let WindowEvent::Focused(false) = evt {
-                        let _ = pop_clone.hide();
+                        if pop_clone.is_visible().unwrap_or(false) {
+                            if let Ok(mut guard) = blur_stamp.lock() {
+                                *guard = Some(Instant::now());
+                            }
+                            let _ = pop_clone.hide();
+                        }
                     }
                 });
             }
 
             // Build adaptive macOS Menu Bar Icon -> synchronized Liquid Glass Popover (never plain NSMenu!)
+            let blur_check = popover_last_blur.clone();
             let mut tray_builder = TrayIconBuilder::with_id("t-photo-tray")
+                .autosave_name("com.drstrange.tphoto.tray")
                 .tooltip("T-Photo Pro Studio")
-                .on_tray_icon_event(|tray, event| {
+                .show_menu_on_left_click(false)
+                .show_menu_on_right_click(false)
+                .on_tray_icon_event(move |tray, event| {
                     if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
+                        button: MouseButton::Left | MouseButton::Right,
                         button_state: MouseButtonState::Up,
                         rect,
                         ..
                     } = event
                     {
+                        // If popover just hid on mouseDown blur (<280ms ago), honor toggle-off without bouncing open
+                        if let Ok(mut guard) = blur_check.lock() {
+                            if let Some(ts) = guard.take() {
+                                if ts.elapsed() < Duration::from_millis(280) {
+                                    return;
+                                }
+                            }
+                        }
                         let app_handle = tray.app_handle();
                         if let Some(pop) = app_handle.get_webview_window("tray-popover") {
                             let is_vis = pop.is_visible().unwrap_or(false);
@@ -127,7 +150,13 @@ pub fn run() {
                                 let pop_w = (356.0 * scale) as i32;
                                 let rect_pos = rect.position.to_physical::<i32>(scale);
                                 let rect_size = rect.size.to_physical::<i32>(scale);
-                                let x = (rect_pos.x + rect_size.width / 2 - pop_w / 2).max(8);
+                                let mut x = (rect_pos.x + rect_size.width / 2 - pop_w / 2).max(8);
+                                if let Ok(Some(mon)) = pop.current_monitor() {
+                                    let m_pos = mon.position();
+                                    let m_size = mon.size();
+                                    let max_x = m_pos.x + m_size.width as i32 - pop_w - 8;
+                                    x = x.clamp(m_pos.x + 8, max_x.max(m_pos.x + 8));
+                                }
                                 let y = rect_pos.y + rect_size.height + (6.0 * scale) as i32;
                                 let _ = pop.set_position(PhysicalPosition::new(x, y));
                                 let _ = pop.show();
@@ -137,10 +166,51 @@ pub fn run() {
                     }
                 });
 
-            if let Some(icon) = load_tray_icon(app) {
+            let icon_loaded = load_tray_icon(app);
+            let icon_desc = icon_loaded
+                .as_ref()
+                .map(|i| format!("{}x{}", i.width(), i.height()))
+                .unwrap_or_else(|| "none".to_string());
+            if let Some(icon) = icon_loaded {
                 tray_builder = tray_builder.icon_templated(icon);
             }
-            let _ = tray_builder.build(app);
+            match tray_builder.build(app) {
+                Ok(tray) => {
+                    let rect_desc = format!("{:?}", tray.rect());
+                    let msg = format!("ok icon={icon_desc} rect={rect_desc}");
+                    eprintln!("[T-Photo tray] {msg}");
+                    if let Ok(mut st) = state.tray_status.lock() {
+                        *st = msg;
+                    }
+                    // Work around tray-icon 0.27 macOS layout race: during setup(), NSStatusBarButton.frame()
+                    // has height=0 so TaoTrayTarget initializes at 0px height and misses clicks. Calling
+                    // set_tooltip() after AppKit lays out the menu bar invokes tray_target.update_dimensions().
+                    let tray_handle = app.handle().clone();
+                    let tray_state = state.clone();
+                    std::thread::spawn(move || {
+                        for delay_ms in [350u64, 1200u64] {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                            let h = tray_handle.clone();
+                            let st_clone = tray_state.clone();
+                            let _ = tray_handle.run_on_main_thread(move || {
+                                if let Some(t) = h.tray_by_id("t-photo-tray") {
+                                    let _ = t.set_tooltip(Some("T-Photo Pro Studio"));
+                                    if let Ok(mut st) = st_clone.tray_status.lock() {
+                                        *st = format!("ok synced rect={:?}", t.rect());
+                                    }
+                                }
+                            });
+                        }
+                    });
+                }
+                Err(err) => {
+                    let msg = format!("err icon={icon_desc} error={err}");
+                    eprintln!("[T-Photo tray] FAILED: {msg}");
+                    if let Ok(mut st) = state.tray_status.lock() {
+                        *st = msg;
+                    }
+                }
+            }
 
             // Seed 4 photorealistic studio sample photos on first run
             commands::seed_samples_if_empty(app.handle(), &state);
@@ -172,6 +242,7 @@ pub fn run() {
             commands::scan_and_import_local_adobe,
             commands::export_preset_to_xmp,
             commands::list_builtin_luts,
+            commands::list_local_luts,
             commands::load_lut_texture,
             commands::export_grade_as_cube_lut,
             commands::list_plugins,
