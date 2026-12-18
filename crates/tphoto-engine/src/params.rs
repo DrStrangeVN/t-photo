@@ -1,0 +1,578 @@
+// language: Rust, file: crates/tphoto-engine/src/params.rs, target: macOS aarch64
+use serde::{Deserialize, Serialize};
+
+/// Single control point on a Tone Curve in normalized 0..=255 Lightroom coordinates.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurvePoint {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl CurvePoint {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+}
+
+/// Parametric + Point Tone Curves matching Adobe Lightroom PV11+.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToneCurve {
+    pub highlights: f32, // -100..=100
+    pub lights: f32,     // -100..=100
+    pub darks: f32,      // -100..=100
+    pub shadows: f32,    // -100..=100
+    pub rgb: Vec<CurvePoint>,
+    pub red: Vec<CurvePoint>,
+    pub green: Vec<CurvePoint>,
+    pub blue: Vec<CurvePoint>,
+}
+
+impl Default for ToneCurve {
+    fn default() -> Self {
+        let linear = vec![CurvePoint::new(0.0, 0.0), CurvePoint::new(255.0, 255.0)];
+        Self {
+            highlights: 0.0,
+            lights: 0.0,
+            darks: 0.0,
+            shadows: 0.0,
+            rgb: linear.clone(),
+            red: linear.clone(),
+            green: linear.clone(),
+            blue: linear,
+        }
+    }
+}
+
+/// 8-Channel Lightroom HSL / Color Mixer (-100..=100 per channel).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HslChannels {
+    pub red: f32,
+    pub orange: f32,
+    pub yellow: f32,
+    pub green: f32,
+    pub aqua: f32,
+    pub blue: f32,
+    pub purple: f32,
+    pub magenta: f32,
+}
+
+impl HslChannels {
+    pub fn as_array(&self) -> [f32; 8] {
+        [
+            self.red,
+            self.orange,
+            self.yellow,
+            self.green,
+            self.aqua,
+            self.blue,
+            self.purple,
+            self.magenta,
+        ]
+    }
+
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            red: (self.red * factor).clamp(-100.0, 100.0),
+            orange: (self.orange * factor).clamp(-100.0, 100.0),
+            yellow: (self.yellow * factor).clamp(-100.0, 100.0),
+            green: (self.green * factor).clamp(-100.0, 100.0),
+            aqua: (self.aqua * factor).clamp(-100.0, 100.0),
+            blue: (self.blue * factor).clamp(-100.0, 100.0),
+            purple: (self.purple * factor).clamp(-100.0, 100.0),
+            magenta: (self.magenta * factor).clamp(-100.0, 100.0),
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.as_array().iter().all(|v| v.abs() < 1e-4)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HslAdjustments {
+    pub hue: HslChannels,
+    pub saturation: HslChannels,
+    pub luminance: HslChannels,
+}
+
+impl HslAdjustments {
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            hue: self.hue.scale(factor),
+            saturation: self.saturation.scale(factor),
+            luminance: self.luminance.scale(factor),
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.hue.is_neutral() && self.saturation.is_neutral() && self.luminance.is_neutral()
+    }
+}
+
+/// Single Lightroom Color Grading wheel.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorWheel {
+    pub hue: f32,        // 0..=360 degrees
+    pub saturation: f32, // 0..=100
+    pub luminance: f32,  // -100..=100
+}
+
+impl ColorWheel {
+    pub const fn new(hue: f32, saturation: f32, luminance: f32) -> Self {
+        Self {
+            hue,
+            saturation,
+            luminance,
+        }
+    }
+
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            hue: self.hue,
+            saturation: (self.saturation * factor).clamp(0.0, 100.0),
+            luminance: (self.luminance * factor).clamp(-100.0, 100.0),
+        }
+    }
+}
+
+/// 3-Way + Global Color Grading (Lightroom Classic PV11+).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ColorGrading {
+    pub shadows: ColorWheel,
+    pub midtones: ColorWheel,
+    pub highlights: ColorWheel,
+    pub global: ColorWheel,
+    pub blending: f32, // 0..=100 (default 50)
+    pub balance: f32,  // -100..=100 (default 0)
+}
+
+impl Default for ColorGrading {
+    fn default() -> Self {
+        Self {
+            shadows: ColorWheel::default(),
+            midtones: ColorWheel::default(),
+            highlights: ColorWheel::default(),
+            global: ColorWheel::default(),
+            blending: 50.0,
+            balance: 0.0,
+        }
+    }
+}
+
+impl ColorGrading {
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            shadows: self.shadows.scale(factor),
+            midtones: self.midtones.scale(factor),
+            highlights: self.highlights.scale(factor),
+            global: self.global.scale(factor),
+            blending: self.blending,
+            balance: self.balance,
+        }
+    }
+}
+
+/// Camera Calibration primaries (secret behind pro Lightroom Teal/Orange & Fuji looks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraCalibration {
+    pub shadow_tint: f32,      // -100..=100
+    pub red_hue: f32,          // -100..=100
+    pub red_saturation: f32,   // -100..=100
+    pub green_hue: f32,        // -100..=100
+    pub green_saturation: f32, // -100..=100
+    pub blue_hue: f32,         // -100..=100
+    pub blue_saturation: f32,  // -100..=100
+}
+
+impl CameraCalibration {
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            shadow_tint: (self.shadow_tint * factor).clamp(-100.0, 100.0),
+            red_hue: (self.red_hue * factor).clamp(-100.0, 100.0),
+            red_saturation: (self.red_saturation * factor).clamp(-100.0, 100.0),
+            green_hue: (self.green_hue * factor).clamp(-100.0, 100.0),
+            green_saturation: (self.green_saturation * factor).clamp(-100.0, 100.0),
+            blue_hue: (self.blue_hue * factor).clamp(-100.0, 100.0),
+            blue_saturation: (self.blue_saturation * factor).clamp(-100.0, 100.0),
+        }
+    }
+
+    pub fn is_neutral(&self) -> bool {
+        self.shadow_tint.abs() < 1e-4
+            && self.red_hue.abs() < 1e-4
+            && self.red_saturation.abs() < 1e-4
+            && self.green_hue.abs() < 1e-4
+            && self.green_saturation.abs() < 1e-4
+            && self.blue_hue.abs() < 1e-4
+            && self.blue_saturation.abs() < 1e-4
+    }
+}
+
+/// Detail panel (Sharpening & Noise Reduction).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DetailParams {
+    pub sharpen_amount: f32,  // 0..=150
+    pub sharpen_radius: f32,  // 0.5..=3.0
+    pub sharpen_detail: f32,  // 0..=100
+    pub sharpen_masking: f32, // 0..=100
+    pub noise_luminance: f32, // 0..=100
+    pub noise_color: f32,     // 0..=100
+    pub skin_smooth: f32,     // 0..=100 (frequency-separated portrait skin retouch)
+}
+
+impl Default for DetailParams {
+    fn default() -> Self {
+        Self {
+            sharpen_amount: 0.0,
+            sharpen_radius: 1.0,
+            sharpen_detail: 25.0,
+            sharpen_masking: 0.0,
+            noise_luminance: 0.0,
+            noise_color: 0.0,
+            skin_smooth: 0.0,
+        }
+    }
+}
+
+/// Effects & Optical Character (Vignette, Grain, 35mm Halation, Orton Glow, Lens).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectsParams {
+    pub vignette_amount: f32,    // -100..=100
+    pub vignette_midpoint: f32,  // 0..=100
+    pub vignette_roundness: f32, // -100..=100
+    pub vignette_feather: f32,   // 0..=100
+    pub grain_amount: f32,       // 0..=100
+    pub grain_size: f32,         // 0..=100
+    pub grain_roughness: f32,    // 0..=100
+    pub halation: f32,           // 0..=100 (35mm optical red/amber highlight bloom)
+    pub orton_glow: f32,         // 0..=100 (dreamy soft-focus highlight glow)
+    pub fade: f32,               // 0..=100 (film matte black lift)
+    pub chromatic_fix: f32,      // 0..=100 (defringe purple/green chromatic aberration)
+}
+
+impl Default for EffectsParams {
+    fn default() -> Self {
+        Self {
+            vignette_amount: 0.0,
+            vignette_midpoint: 50.0,
+            vignette_roundness: 0.0,
+            vignette_feather: 50.0,
+            grain_amount: 0.0,
+            grain_size: 25.0,
+            grain_roughness: 50.0,
+            halation: 0.0,
+            orton_glow: 0.0,
+            fade: 0.0,
+            chromatic_fix: 0.0,
+        }
+    }
+}
+
+/// Crop, Straighten, Rotation, Flip & Perspective Geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CropTransform {
+    pub left: f32,       // 0.0..=1.0
+    pub top: f32,        // 0.0..=1.0
+    pub right: f32,      // 0.0..=1.0
+    pub bottom: f32,     // 0.0..=1.0
+    pub straighten: f32, // -45.0..=45.0 degrees
+    pub rotate_90: i32,  // 0, 1, 2, 3 quarter turns clockwise
+    pub flip_horizontal: bool,
+    pub flip_vertical: bool,
+    pub perspective_v: f32, // -100..=100
+    pub perspective_h: f32, // -100..=100
+}
+
+impl Default for CropTransform {
+    fn default() -> Self {
+        Self {
+            left: 0.0,
+            top: 0.0,
+            right: 1.0,
+            bottom: 1.0,
+            straighten: 0.0,
+            rotate_90: 0,
+            flip_horizontal: false,
+            flip_vertical: false,
+            perspective_v: 0.0,
+            perspective_h: 0.0,
+        }
+    }
+}
+
+impl CropTransform {
+    pub fn is_identity(&self) -> bool {
+        self.left <= 1e-4
+            && self.top <= 1e-4
+            && (self.right - 1.0).abs() <= 1e-4
+            && (self.bottom - 1.0).abs() <= 1e-4
+            && self.straighten.abs() <= 1e-4
+            && self.rotate_90.rem_euclid(4) == 0
+            && !self.flip_horizontal
+            && !self.flip_vertical
+            && self.perspective_v.abs() <= 1e-4
+            && self.perspective_h.abs() <= 1e-4
+    }
+}
+
+/// Local Mask kind (Lightroom Masking parity).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MaskShape {
+    LinearGradient {
+        start_x: f32,
+        start_y: f32,
+        end_x: f32,
+        end_y: f32,
+    },
+    RadialGradient {
+        center_x: f32,
+        center_y: f32,
+        radius_x: f32,
+        radius_y: f32,
+        feather: f32, // 0..=100
+    },
+    LuminanceRange {
+        min_luma: f32,   // 0..=1
+        max_luma: f32,   // 0..=1
+        smoothness: f32, // 0..=1
+    },
+    ColorRange {
+        target_hue: f32, // 0..=360
+        hue_range: f32,  // 5..=180
+        min_sat: f32,    // 0..=1
+    },
+    SkyAuto {
+        horizon_y: f32, // 0.1..=0.9 (default 0.55)
+        feather: f32,   // 0..=100
+    },
+    SubjectRadial {
+        center_x: f32,
+        center_y: f32,
+        radius: f32,
+        feather: f32,
+    },
+}
+
+/// Non-destructive local adjustment mask layer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalMask {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub inverted: bool,
+    pub opacity: f32, // 0..=100
+    pub shape: MaskShape,
+    pub exposure: f32,   // -4..=4
+    pub contrast: f32,   // -100..=100
+    pub highlights: f32, // -100..=100
+    pub shadows: f32,    // -100..=100
+    pub temp: f32,       // -100..=100
+    pub tint: f32,       // -100..=100
+    pub saturation: f32, // -100..=100
+    pub clarity: f32,    // -100..=100
+    pub dehaze: f32,     // -100..=100
+    pub sharpness: f32,  // -100..=100
+}
+
+impl Default for LocalMask {
+    fn default() -> Self {
+        Self {
+            id: "mask-1".to_string(),
+            name: "Mask 1".to_string(),
+            enabled: true,
+            inverted: false,
+            opacity: 100.0,
+            shape: MaskShape::RadialGradient {
+                center_x: 0.5,
+                center_y: 0.5,
+                radius_x: 0.35,
+                radius_y: 0.35,
+                feather: 60.0,
+            },
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            temp: 0.0,
+            tint: 0.0,
+            saturation: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            sharpness: 0.0,
+        }
+    }
+}
+
+/// Complete non-destructive Lightroom PV11+ Develop parameter graph.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DevelopParams {
+    // White Balance
+    pub temperature: f32, // -100..=100 (relative WB shift; 0 = As Shot / 5500K neutral)
+    pub tint: f32,        // -100..=100 (green..magenta)
+
+    // Basic Tone
+    pub exposure: f32,   // -5.0..=5.0 EV
+    pub contrast: f32,   // -100..=100
+    pub highlights: f32, // -100..=100
+    pub shadows: f32,    // -100..=100
+    pub whites: f32,     // -100..=100
+    pub blacks: f32,     // -100..=100
+
+    // Presence
+    pub texture: f32,    // -100..=100
+    pub clarity: f32,    // -100..=100
+    pub dehaze: f32,     // -100..=100
+    pub vibrance: f32,   // -100..=100
+    pub saturation: f32, // -100..=100
+
+    // Monochrome toggle + B&W channel mix
+    pub black_and_white: bool,
+    pub bw_mix: HslChannels,
+
+    // Advanced Color & Tone Modules
+    pub tone_curve: ToneCurve,
+    pub hsl: HslAdjustments,
+    pub color_grading: ColorGrading,
+    pub calibration: CameraCalibration,
+    pub detail: DetailParams,
+    pub effects: EffectsParams,
+    pub crop: CropTransform,
+
+    // 3D LUT reference (built-in id or path to .cube/.3dl)
+    pub lut_id: Option<String>,
+    pub lut_intensity: f32, // 0..=100
+
+    // Local Adjustment Masks
+    pub masks: Vec<LocalMask>,
+}
+
+impl Default for DevelopParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            tint: 0.0,
+            exposure: 0.0,
+            contrast: 0.0,
+            highlights: 0.0,
+            shadows: 0.0,
+            whites: 0.0,
+            blacks: 0.0,
+            texture: 0.0,
+            clarity: 0.0,
+            dehaze: 0.0,
+            vibrance: 0.0,
+            saturation: 0.0,
+            black_and_white: false,
+            bw_mix: HslChannels::default(),
+            tone_curve: ToneCurve::default(),
+            hsl: HslAdjustments::default(),
+            color_grading: ColorGrading::default(),
+            calibration: CameraCalibration::default(),
+            detail: DetailParams::default(),
+            effects: EffectsParams::default(),
+            crop: CropTransform::default(),
+            lut_id: None,
+            lut_intensity: 100.0,
+            masks: Vec::new(),
+        }
+    }
+}
+
+impl DevelopParams {
+    /// Scale preset strength smoothly from 0% (neutral) to 200% (double intensity), matching Lightroom Preset Amount!
+    pub fn scaled(&self, amount_percent: f32) -> Self {
+        let f = (amount_percent / 100.0).clamp(0.0, 2.0);
+        let scale_curve = |pts: &[CurvePoint]| -> Vec<CurvePoint> {
+            pts.iter()
+                .map(|p| CurvePoint {
+                    x: p.x,
+                    y: (p.x + (p.y - p.x) * f).clamp(0.0, 255.0),
+                })
+                .collect()
+        };
+
+        Self {
+            temperature: (self.temperature * f).clamp(-100.0, 100.0),
+            tint: (self.tint * f).clamp(-100.0, 100.0),
+            exposure: (self.exposure * f).clamp(-5.0, 5.0),
+            contrast: (self.contrast * f).clamp(-100.0, 100.0),
+            highlights: (self.highlights * f).clamp(-100.0, 100.0),
+            shadows: (self.shadows * f).clamp(-100.0, 100.0),
+            whites: (self.whites * f).clamp(-100.0, 100.0),
+            blacks: (self.blacks * f).clamp(-100.0, 100.0),
+            texture: (self.texture * f).clamp(-100.0, 100.0),
+            clarity: (self.clarity * f).clamp(-100.0, 100.0),
+            dehaze: (self.dehaze * f).clamp(-100.0, 100.0),
+            vibrance: (self.vibrance * f).clamp(-100.0, 100.0),
+            saturation: (self.saturation * f).clamp(-100.0, 100.0),
+            black_and_white: self.black_and_white && f > 0.01,
+            bw_mix: self.bw_mix.scale(f),
+            tone_curve: ToneCurve {
+                highlights: (self.tone_curve.highlights * f).clamp(-100.0, 100.0),
+                lights: (self.tone_curve.lights * f).clamp(-100.0, 100.0),
+                darks: (self.tone_curve.darks * f).clamp(-100.0, 100.0),
+                shadows: (self.tone_curve.shadows * f).clamp(-100.0, 100.0),
+                rgb: scale_curve(&self.tone_curve.rgb),
+                red: scale_curve(&self.tone_curve.red),
+                green: scale_curve(&self.tone_curve.green),
+                blue: scale_curve(&self.tone_curve.blue),
+            },
+            hsl: self.hsl.scale(f),
+            color_grading: self.color_grading.scale(f),
+            calibration: self.calibration.scale(f),
+            detail: DetailParams {
+                sharpen_amount: (self.detail.sharpen_amount * f).clamp(0.0, 150.0),
+                sharpen_radius: self.detail.sharpen_radius,
+                sharpen_detail: self.detail.sharpen_detail,
+                sharpen_masking: self.detail.sharpen_masking,
+                noise_luminance: (self.detail.noise_luminance * f).clamp(0.0, 100.0),
+                noise_color: (self.detail.noise_color * f).clamp(0.0, 100.0),
+                skin_smooth: (self.detail.skin_smooth * f).clamp(0.0, 100.0),
+            },
+            effects: EffectsParams {
+                vignette_amount: (self.effects.vignette_amount * f).clamp(-100.0, 100.0),
+                vignette_midpoint: self.effects.vignette_midpoint,
+                vignette_roundness: self.effects.vignette_roundness,
+                vignette_feather: self.effects.vignette_feather,
+                grain_amount: (self.effects.grain_amount * f).clamp(0.0, 100.0),
+                grain_size: self.effects.grain_size,
+                grain_roughness: self.effects.grain_roughness,
+                halation: (self.effects.halation * f).clamp(0.0, 100.0),
+                orton_glow: (self.effects.orton_glow * f).clamp(0.0, 100.0),
+                fade: (self.effects.fade * f).clamp(0.0, 100.0),
+                chromatic_fix: (self.effects.chromatic_fix * f).clamp(0.0, 100.0),
+            },
+            crop: self.crop,
+            lut_id: self.lut_id.clone(),
+            lut_intensity: (self.lut_intensity * f).clamp(0.0, 100.0),
+            masks: self
+                .masks
+                .iter()
+                .map(|m| {
+                    let mut c = m.clone();
+                    c.opacity = (m.opacity * f).clamp(0.0, 100.0);
+                    c
+                })
+                .collect(),
+        }
+    }
+
+    /// Merge non-crop develop look onto existing photo while preserving user's crop & geometry.
+    pub fn apply_look_preserving_crop(&self, look: &DevelopParams, amount_percent: f32) -> Self {
+        let mut next = look.scaled(amount_percent);
+        next.crop = self.crop;
+        next
+    }
+}

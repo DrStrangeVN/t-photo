@@ -1,0 +1,183 @@
+@import "tailwindcss";
+
+/*
+ * T-Photo — Option 01 Cupertino Liquid Monolith + Apple Liquid Glass (macOS Tahoe 26)
+ * Media Pillar Accent: #F43F5E (Studio Coral) — strictly 1 accent, zero neon slop, zero drop shadows.
+ */
+:root {
+  --glass-tr: 0.56;
+  --window-alpha: 0.24;
+  --sidebar-alpha: 0.34;
+  --panel-alpha: 0.52;
+  --card-alpha: 0.46;
+
+  color-scheme: dark;
+  --accent: #F43F5E;
+  --accent-rgb: 244, 63, 94;
+  --accent-soft: rgba(244, 63, 94, 0.16);
+  --accent-soft-hover: rgba(244, 63, 94, 0.24);
+  --accent-text: #FB7185;
+
+  --window-bg: rgba(16, 19, 25, var(--window-alpha));
+  --sidebar-bg: rgba(18, 21, 28, var(--sidebar-alpha));
+  --panel-bg: rgba(20, 24, 32, var(--panel-alpha));
+  --card-bg: rgba(28, 33, 44, var(--card-alpha));
+  --control-bg: rgba(255, 255, 255, 0.075);
+  --control-hover: rgba(255, 255, 255, 0.12);
+  --well-bg: rgba(255, 255, 255, 0.055);
+  --hairline: rgba(255, 255, 255, 0.09);
+  --hairline-strong: rgba(255, 255, 255, 0.15);
+
+  --canvas-dark: #0F1116;
+  --canvas-gray: #2A2C32;
+  --canvas-black: #050608;
+  --canvas-light: #E8EBF0;
+
+  --ink-1: #F3F5F9;
+  --ink-2: #A6B1C4;
+  --ink-3: #717E94;
+
+  --ok: #34D399;
+  --warn: #FBBF24;
+  --err: #F87171;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+  --font-mono: "SF Mono", "JetBrains Mono", ui-monospace, Menlo, monospace;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --accent: #E11D48;
+  --accent-rgb: 225, 29, 72;
+  --accent-soft: rgba(225, 29, 72, 0.12);
+  --accent-soft-hover: rgba(225, 29, 72, 0.19);
+  --accent-text: #BE123C;
+
+  --window-bg: rgba(238, 241, 246, var(--window-alpha));
+  --sidebar-bg: rgba(244, 246, 250, var(--sidebar-alpha));
+  --panel-bg: rgba(250, 251, 253, var(--panel-alpha));
+  --card-bg: rgba(255, 255, 255, var(--card-alpha));
+  --control-bg: rgba(15, 23, 42, 0.06);
+  --control-hover: rgba(15, 23, 42, 0.11);
+  --well-bg: rgba(15, 23, 42, 0.045);
+  --hairline: rgba(15, 23, 42, 0.085);
+  --hairline-strong: rgba(15, 23, 42, 0.15);
+
+  --ink-1: #141923;
+  --ink-2: #4C576B;
+  --ink-3: #7A869B;
+
+  --ok: #10B981;
+  --warn: #D97706;
+  --err: #DC2626;
+}
+
+html,
+body,
+#root {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-ui);
+  color: var(--ink-1);
+  background: transparent;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.studio-shell {
+  background: var(--window-bg);
+}
+
+.glass-sidebar {
+  background: var(--sidebar-bg);
+  border-color: var(--hairline);
+}
+
+.glass-panel {
+  background: var(--panel-bg);
+  border-color: var(--hairline);
+}
+
+.glass-card {
+  background: var(--card-bg);
+  border-radius: 16px;
+}
+
+.glass-pill {
+  background: var(--panel-bg);
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+}
+
+/* Studio precision range slider (Lightroom style, zero glare) */
+input[type="range"].lr-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--control-bg);
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].lr-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--ink-1);
+  border: 2px solid var(--accent);
+  cursor: pointer;
+  transition: transform 0.12s ease;
+}
+
+input[type="range"].lr-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}
+
+input[type="range"].lr-slider.temp-track {
+  background: linear-gradient(90deg, #3B82F6 0%, rgba(160,168,184,0.35) 50%, #F59E0B 100%);
+}
+
+input[type="range"].lr-slider.tint-track {
+  background: linear-gradient(90deg, #22C55E 0%, rgba(160,168,184,0.35) 50%, #EC4899 100%);
+}
+
+/* Custom ultra-thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.24);
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --window-alpha: 1;
+    --sidebar-alpha: 1;
+    --panel-alpha: 1;
+    --card-alpha: 1;
+  }
+}

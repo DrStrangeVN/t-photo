@@ -1,0 +1,190 @@
+// language: TypeScript, file: src/engine/tauriApi.ts, target: Tauri v2 IPC
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type {
+  AiEditSuggestion,
+  BuiltinLutInfo,
+  CatalogPhoto,
+  DevelopParams,
+  ImageAnalysis,
+  LlmConfig,
+  LocalAdobeScanResult,
+  LutTexturePayload,
+  McpHubInfo,
+  PhotoPreset,
+  PhotoSnapshot,
+  PluginApplyResult,
+  PluginInfo,
+} from "../types/photo";
+
+export interface PreviewPayload {
+  photo_id: string;
+  data_url: string;
+  width: number;
+  height: number;
+}
+
+export interface ExportOptions {
+  format: "jpeg" | "png" | "webp" | "tiff";
+  quality: number;
+  max_edge: number | null;
+  upscale_2x: boolean;
+}
+
+export interface BatchExportRequest {
+  photo_ids: string[];
+  output_dir: string;
+  format: "jpeg" | "png" | "webp" | "tiff";
+  quality: number;
+  max_edge: number | null;
+  upscale_2x: boolean;
+  suffix: string;
+}
+
+export interface BatchExportResult {
+  succeeded: number;
+  failed: number;
+  outputs: string[];
+  errors: string[];
+}
+
+export const api = {
+  listCatalogPhotos: () => invoke<CatalogPhoto[]>("list_catalog_photos"),
+  importPhotos: (paths: string[]) => invoke<CatalogPhoto[]>("import_photos", { paths }),
+  getPhotoPreview: (photoId: string, maxEdge?: number) =>
+    invoke<PreviewPayload>("get_photo_preview", { photoId, maxEdge }),
+  renderProcessedPreview: (photoId: string, params: DevelopParams, maxEdge?: number) =>
+    invoke<PreviewPayload>("render_processed_preview", { photoId, params, maxEdge }),
+  savePhotoDevelop: (photoId: string, params: DevelopParams) =>
+    invoke<void>("save_photo_develop", { photoId, params }),
+  updatePhotoMetadata: (
+    photoId: string,
+    rating?: number,
+    flag?: string,
+    colorLabel?: string,
+  ) => invoke<void>("update_photo_metadata", { photoId, rating, flag, colorLabel }),
+  removePhotoFromCatalog: (photoId: string) =>
+    invoke<void>("remove_photo_from_catalog", { photoId }),
+  syncDevelopToPhotos: (
+    sourceParams: DevelopParams,
+    targetPhotoIds: string[],
+    preserveCrop: boolean,
+  ) => invoke<number>("sync_develop_to_photos", { sourceParams, targetPhotoIds, preserveCrop }),
+  analyzeCatalogPhoto: (photoId: string, params?: DevelopParams) =>
+    invoke<ImageAnalysis>("analyze_catalog_photo", { photoId, params }),
+  computePhotoAutoEnhance: (photoId: string) =>
+    invoke<DevelopParams>("compute_photo_auto_enhance", { photoId }),
+
+  listAllPresets: () => invoke<PhotoPreset[]>("list_all_presets"),
+  togglePresetFavorite: (presetId: string) =>
+    invoke<boolean>("toggle_preset_favorite", { presetId }),
+  saveCustomPreset: (name: string, category: string, description: string, params: DevelopParams) =>
+    invoke<PhotoPreset>("save_custom_preset", { name, category, description, params }),
+  importPresetFiles: (paths: string[]) => invoke<PhotoPreset[]>("import_preset_files", { paths }),
+  scanAndImportLocalAdobe: (importIntoCatalog: boolean) =>
+    invoke<LocalAdobeScanResult>("scan_and_import_local_adobe", { importIntoCatalog }),
+  exportPresetToXmp: (outputPath: string, name: string, category: string, params: DevelopParams) =>
+    invoke<string>("export_preset_to_xmp", { outputPath, name, category, params }),
+
+  listBuiltinLuts: () => invoke<BuiltinLutInfo[]>("list_builtin_luts"),
+  loadLutTexture: (lutId: string) => invoke<LutTexturePayload>("load_lut_texture", { lutId }),
+  exportGradeAsCubeLut: (
+    outputPath: string,
+    title: string,
+    params: DevelopParams,
+    size?: number,
+  ) => invoke<string>("export_grade_as_cube_lut", { outputPath, title, params, size }),
+
+  listPlugins: () => invoke<PluginInfo[]>("list_plugins"),
+  runPlugin: (
+    photoId: string,
+    pluginId: string,
+    baseParams: DevelopParams,
+    intensity: number,
+  ) => invoke<PluginApplyResult>("run_plugin", { photoId, pluginId, baseParams, intensity }),
+  runColorMatchExport: (photoId: string, referencePath: string, strength: number) =>
+    invoke<CatalogPhoto>("run_color_match_export", { photoId, referencePath, strength }),
+  installCustomPlugin: (manifest: {
+    id: string;
+    name: string;
+    category: string;
+    badge: string;
+    description: string;
+    params: DevelopParams;
+  }) => invoke<string>("install_custom_plugin", { manifest }),
+
+  aiDirectPhoto: (
+    photoId: string | null,
+    prompt: string,
+    baseParams: DevelopParams,
+    llmConfig?: LlmConfig,
+  ) => invoke<AiEditSuggestion>("ai_direct_photo", { photoId, prompt, baseParams, llmConfig }),
+
+  createSnapshot: (photoId: string, name: string, params: DevelopParams) =>
+    invoke<PhotoSnapshot>("create_snapshot", { photoId, name, params }),
+  listSnapshots: (photoId: string) => invoke<PhotoSnapshot[]>("list_snapshots", { photoId }),
+
+  exportSinglePhoto: (
+    photoId: string,
+    params: DevelopParams,
+    outputPath: string,
+    options: ExportOptions,
+  ) => invoke<string>("export_single_photo", { photoId, params, outputPath, options }),
+  batchExportPhotos: (req: BatchExportRequest) =>
+    invoke<BatchExportResult>("batch_export_photos", { req }),
+
+  getMcpHubInfo: () => invoke<McpHubInfo>("get_mcp_hub_info"),
+  syncAppearanceAcrossWindows: (theme: string, glassLevel: number) =>
+    invoke<void>("sync_appearance_across_windows", { theme, glassLevel }),
+  openMainWindow: () => invoke<void>("open_main_window"),
+  triggerQuickActionFromPopover: (action: string) =>
+    invoke<void>("trigger_quick_action_from_popover", { action }),
+  quitApp: () => invoke<void>("quit_app"),
+
+  pickPhotoFiles: async (): Promise<string[]> => {
+    const res = await open({
+      multiple: true,
+      filters: [
+        {
+          name: "Photos & Camera RAW",
+          extensions: [
+            "jpg", "jpeg", "png", "webp", "tif", "tiff", "heic", "heif", "avif",
+            "dng", "cr2", "cr3", "nef", "arw", "raf", "orf", "rw2",
+          ],
+        },
+      ],
+    });
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+  },
+
+  pickFolder: async (): Promise<string | null> => {
+    const res = await open({ directory: true, multiple: false });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickPresetFiles: async (): Promise<string[]> => {
+    const res = await open({
+      multiple: true,
+      filters: [{ name: "Lightroom Presets (.xmp / .lrtemplate)", extensions: ["xmp", "lrtemplate"] }],
+    });
+    if (!res) return [];
+    return Array.isArray(res) ? res : [res];
+  },
+
+  pickLutFile: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "3D LUT (.cube / .3dl)", extensions: ["cube", "3dl"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickSavePath: async (defaultName: string, ext: string): Promise<string | null> => {
+    const res = await save({
+      defaultPath: defaultName,
+      filters: [{ name: ext.toUpperCase(), extensions: [ext] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+};

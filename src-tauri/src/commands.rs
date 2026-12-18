@@ -1,0 +1,794 @@
+// language: Rust, file: src-tauri/src/commands.rs, target: macOS aarch64
+use crate::bridge::BRIDGE_ADDR;
+use crate::catalog_db::{CatalogPhoto, McpLogEntry, PhotoSnapshot};
+use crate::AppState;
+use chrono::Utc;
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tauri::{AppHandle, Emitter, Manager, State};
+use tphoto_ai::{direct_photo_edit, AiEditSuggestion, LlmConfig};
+use tphoto_engine::{
+    analyze_image, builtin_luts, color_match_lab, compute_auto_enhance, encode_jpeg_data_url,
+    export_image, is_supported_photo_path, load_image, process_image, read_exif, resize_fit,
+    resolve_lut, BuiltinLutInfo, DevelopParams, ExportFormat, ExportOptions, ImageAnalysis, Lut3D,
+};
+use tphoto_plugins::{
+    apply_any_plugin, list_all_plugins, save_user_plugin, PluginApplyResult, PluginInfo,
+    UserPluginManifest,
+};
+use tphoto_presets::{
+    builtin_presets, export_xmp_preset, load_lrtemplate_file, load_xmp_file,
+    scan_local_adobe_assets, LocalAdobeScanResult, PhotoPreset,
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewPayload {
+    pub photo_id: String,
+    pub data_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LutTexturePayload {
+    pub id: String,
+    pub title: String,
+    pub size: usize,
+    /// Flattened RGB f32 triples (size^3 * 3) for instant WebGL2 3D/2D LUT shader upload!
+    pub rgb_u8: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExportRequest {
+    pub photo_ids: Vec<String>,
+    pub output_dir: String,
+    pub format: ExportFormat,
+    pub quality: u8,
+    pub max_edge: Option<u32>,
+    pub upscale_2x: bool,
+    pub suffix: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchExportResult {
+    pub succeeded: usize,
+    pub failed: usize,
+    pub outputs: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpHubInfo {
+    pub bridge_url: String,
+    pub mcp_binary_path: String,
+    pub mcp_config_json: String,
+    pub tools: Value,
+    pub logs: Vec<McpLogEntry>,
+}
+
+fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, String> {
+    if !path.exists() || !path.is_file() {
+        return Err(format!("File not found: {}", path.display()));
+    }
+    let img = load_image(path).map_err(|e| e.to_string())?;
+    let exif = read_exif(path, img.width(), img.height());
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled")
+        .to_string();
+
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.display().to_string();
+
+    // Check if already in catalog to keep existing edits
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    if let Ok(existing) = db.list_photos() {
+        if let Some(found) = existing.into_iter().find(|p| p.path == path_str) {
+            return Ok(found);
+        }
+    }
+
+    let photo = CatalogPhoto {
+        id: uuid::Uuid::new_v4().to_string(),
+        path: path_str,
+        filename,
+        width: img.width(),
+        height: img.height(),
+        file_size: exif.file_size_bytes,
+        format_label: exif.format_label.clone(),
+        rating: 0,
+        flag: "none".to_string(),
+        color_label: "none".to_string(),
+        edited: false,
+        develop: DevelopParams::default(),
+        exif,
+        imported_at: Utc::now().to_rfc3339(),
+    };
+    db.upsert_photo(&photo)?;
+
+    // Cache downscaled preview copy for instant loading
+    if let Ok(mut cache) = state.preview_cache.lock() {
+        cache.insert(photo.id.clone(), resize_fit(&img, 1800));
+    }
+
+    Ok(photo)
+}
+
+#[tauri::command]
+pub fn list_catalog_photos(state: State<'_, Arc<AppState>>) -> Result<Vec<CatalogPhoto>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_photos()
+}
+
+#[tauri::command]
+pub fn import_photos(
+    paths: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<CatalogPhoto>, String> {
+    let mut expanded: Vec<PathBuf> = Vec::new();
+    for raw in paths {
+        let p = PathBuf::from(raw);
+        if p.is_dir() {
+            if let Ok(entries) = fs::read_dir(&p) {
+                for e in entries.flatten() {
+                    let ep = e.path();
+                    if ep.is_file() && is_supported_photo_path(&ep) {
+                        expanded.push(ep);
+                    }
+                }
+            }
+        } else if p.is_file() && is_supported_photo_path(&p) {
+            expanded.push(p);
+        }
+    }
+
+    let mut imported = Vec::new();
+    for path in expanded {
+        if let Ok(photo) = import_single_path(&state, &path) {
+            imported.push(photo);
+        }
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+pub fn get_photo_preview(
+    photo_id: String,
+    max_edge: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PreviewPayload, String> {
+    let target_edge = max_edge.unwrap_or(1600).clamp(160, 2600);
+
+    // Try memory cache first for sub-5ms Develop switching
+    let cached_img = {
+        let cache = state.preview_cache.lock().map_err(|e| e.to_string())?;
+        cache.get(&photo_id).cloned()
+    };
+
+    let source_img = if let Some(img) = cached_img {
+        img
+    } else {
+        let photo = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+        let working = resize_fit(&full, 1800);
+        if let Ok(mut cache) = state.preview_cache.lock() {
+            if cache.len() > 24 {
+                cache.clear();
+            }
+            cache.insert(photo_id.clone(), working.clone());
+        }
+        working
+    };
+
+    let resized = resize_fit(&source_img, target_edge);
+    let quality = if target_edge <= 480 { 82 } else { 91 };
+    let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
+    Ok(PreviewPayload {
+        photo_id,
+        data_url,
+        width: resized.width(),
+        height: resized.height(),
+    })
+}
+
+#[tauri::command]
+pub fn render_processed_preview(
+    photo_id: String,
+    params: DevelopParams,
+    max_edge: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PreviewPayload, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+    let working = resize_fit(&full, max_edge.unwrap_or(1400).clamp(240, 2400));
+    let rendered = process_image(&working, &params).map_err(|e| e.to_string())?;
+    let data_url = encode_jpeg_data_url(&rendered, 92).map_err(|e| e.to_string())?;
+    Ok(PreviewPayload {
+        photo_id,
+        data_url,
+        width: rendered.width(),
+        height: rendered.height(),
+    })
+}
+
+#[tauri::command]
+pub fn save_photo_develop(
+    photo_id: String,
+    params: DevelopParams,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.update_develop(&photo_id, &params)
+}
+
+#[tauri::command]
+pub fn update_photo_metadata(
+    photo_id: String,
+    rating: Option<u8>,
+    flag: Option<String>,
+    color_label: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.update_metadata(&photo_id, rating, flag.as_deref(), color_label.as_deref())
+}
+
+#[tauri::command]
+pub fn remove_photo_from_catalog(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Ok(mut cache) = state.preview_cache.lock() {
+        cache.remove(&photo_id);
+    }
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_photo(&photo_id)
+}
+
+#[tauri::command]
+pub fn sync_develop_to_photos(
+    source_params: DevelopParams,
+    target_photo_ids: Vec<String>,
+    preserve_crop: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let mut count = 0usize;
+    for id in target_photo_ids {
+        if let Some(existing) = db.get_photo(&id)? {
+            let next = if preserve_crop {
+                existing
+                    .develop
+                    .apply_look_preserving_crop(&source_params, 100.0)
+            } else {
+                source_params.clone()
+            };
+            db.update_develop(&id, &next)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+#[tauri::command]
+pub fn analyze_catalog_photo(
+    photo_id: String,
+    params: Option<DevelopParams>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<ImageAnalysis, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+    let sample = resize_fit(&full, 720);
+    let target = if let Some(p) = params {
+        process_image(&sample, &p).map_err(|e| e.to_string())?
+    } else {
+        sample
+    };
+    Ok(analyze_image(&target))
+}
+
+#[tauri::command]
+pub fn compute_photo_auto_enhance(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DevelopParams, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+    let sample = resize_fit(&full, 720);
+    let analysis = analyze_image(&sample);
+    let mut auto = compute_auto_enhance(&analysis);
+    auto.crop = photo.develop.crop;
+    Ok(auto)
+}
+
+#[tauri::command]
+pub fn list_all_presets(state: State<'_, Arc<AppState>>) -> Result<Vec<PhotoPreset>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let favs: HashSet<String> = db.list_favorite_preset_ids()?.into_iter().collect();
+    let mut all = builtin_presets();
+    let user_presets = db.list_user_presets()?;
+    all.extend(user_presets);
+    for p in &mut all {
+        if favs.contains(&p.id) {
+            p.favorite = true;
+        }
+    }
+    Ok(all)
+}
+
+#[tauri::command]
+pub fn toggle_preset_favorite(
+    preset_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<bool, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.toggle_favorite_preset(&preset_id)
+}
+
+#[tauri::command]
+pub fn save_custom_preset(
+    name: String,
+    category: String,
+    description: String,
+    params: DevelopParams,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PhotoPreset, String> {
+    let slug: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let preset = PhotoPreset {
+        id: format!("user:{slug}-{}", &uuid::Uuid::new_v4().to_string()[..6]),
+        name,
+        category: if category.trim().is_empty() {
+            "User Presets".to_string()
+        } else {
+            category
+        },
+        description,
+        tags: vec!["custom".to_string(), "user".to_string()],
+        source: "user".to_string(),
+        favorite: true,
+        params,
+    };
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.save_user_preset(&preset)?;
+    Ok(preset)
+}
+
+#[tauri::command]
+pub fn import_preset_files(
+    paths: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PhotoPreset>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    let mut imported = Vec::new();
+    for raw in paths {
+        let p = Path::new(&raw);
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        let parsed = if ext == "lrtemplate" {
+            load_lrtemplate_file(p)
+        } else {
+            load_xmp_file(p, "xmp")
+        };
+        if let Ok(preset) = parsed {
+            db.save_user_preset(&preset)?;
+            imported.push(preset);
+        }
+    }
+    Ok(imported)
+}
+
+#[tauri::command]
+pub fn scan_and_import_local_adobe(
+    import_into_catalog: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<LocalAdobeScanResult, String> {
+    let scan = scan_local_adobe_assets(240);
+    if import_into_catalog {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        for preset in &scan.presets {
+            let _ = db.save_user_preset(preset);
+        }
+    }
+    Ok(scan)
+}
+
+#[tauri::command]
+pub fn export_preset_to_xmp(
+    output_path: String,
+    name: String,
+    category: String,
+    params: DevelopParams,
+) -> Result<String, String> {
+    let xmp = export_xmp_preset(&name, &category, &params);
+    if let Some(parent) = Path::new(&output_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&output_path, xmp).map_err(|e| e.to_string())?;
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub fn list_builtin_luts() -> Vec<BuiltinLutInfo> {
+    builtin_luts()
+}
+
+#[tauri::command]
+pub fn load_lut_texture(lut_id: String) -> Result<LutTexturePayload, String> {
+    let lut = resolve_lut(&lut_id).map_err(|e| e.to_string())?;
+    let mut rgb_u8 = Vec::with_capacity(lut.data.len() * 3);
+    for px in &lut.data {
+        rgb_u8.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
+        rgb_u8.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
+        rgb_u8.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+    }
+    Ok(LutTexturePayload {
+        id: lut_id,
+        title: lut.title,
+        size: lut.size,
+        rgb_u8,
+    })
+}
+
+#[tauri::command]
+pub fn export_grade_as_cube_lut(
+    output_path: String,
+    title: String,
+    params: DevelopParams,
+    size: Option<usize>,
+) -> Result<String, String> {
+    let lut = Lut3D::bake_from_params(&params, title, size.unwrap_or(33));
+    let text = lut.to_cube_string();
+    if let Some(parent) = Path::new(&output_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+    }
+    fs::write(&output_path, text).map_err(|e| e.to_string())?;
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub fn list_plugins() -> Vec<PluginInfo> {
+    list_all_plugins()
+}
+
+#[tauri::command]
+pub fn run_plugin(
+    photo_id: String,
+    plugin_id: String,
+    base_params: DevelopParams,
+    intensity: f32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PluginApplyResult, String> {
+    let img_opt = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .and_then(|p| load_image(Path::new(&p.path)).ok())
+            .map(|i| resize_fit(&i, 720))
+    };
+    apply_any_plugin(&plugin_id, &base_params, img_opt.as_ref(), intensity)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn run_color_match_export(
+    photo_id: String,
+    reference_path: String,
+    strength: f32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let target = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+    let reference = load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?;
+    let matched = color_match_lab(&target, &reference, strength).map_err(|e| e.to_string())?;
+
+    let out_dir = state.data_dir.join("color-matched");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let stem = Path::new(&photo.filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let out_path = out_dir.join(format!(
+        "{stem}_colormatch_{}.jpg",
+        &uuid::Uuid::new_v4().to_string()[..6]
+    ));
+    export_image(&matched, &out_path, &ExportOptions::default()).map_err(|e| e.to_string())?;
+    import_single_path(&state, &out_path)
+}
+
+#[tauri::command]
+pub fn install_custom_plugin(manifest: UserPluginManifest) -> Result<String, String> {
+    let p = save_user_plugin(&manifest).map_err(|e| e.to_string())?;
+    Ok(p.display().to_string())
+}
+
+#[tauri::command]
+pub fn ai_direct_photo(
+    photo_id: Option<String>,
+    prompt: String,
+    base_params: DevelopParams,
+    llm_config: Option<LlmConfig>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AiEditSuggestion, String> {
+    let analysis = if let Some(pid) = photo_id {
+        let photo = {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&pid)?
+        };
+        photo
+            .and_then(|p| load_image(Path::new(&p.path)).ok())
+            .map(|i| analyze_image(&resize_fit(&i, 640)))
+    } else {
+        None
+    };
+
+    Ok(direct_photo_edit(
+        &prompt,
+        &base_params,
+        analysis.as_ref(),
+        llm_config.as_ref(),
+    ))
+}
+
+#[tauri::command]
+pub fn create_snapshot(
+    photo_id: String,
+    name: String,
+    params: DevelopParams,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PhotoSnapshot, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.add_snapshot(&photo_id, &name, &params)
+}
+
+#[tauri::command]
+pub fn list_snapshots(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<PhotoSnapshot>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_snapshots(&photo_id)
+}
+
+#[tauri::command]
+pub fn export_single_photo(
+    photo_id: String,
+    params: DevelopParams,
+    output_path: String,
+    options: ExportOptions,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+    let processed = process_image(&full, &params).map_err(|e| e.to_string())?;
+    export_image(&processed, Path::new(&output_path), &options).map_err(|e| e.to_string())?;
+    Ok(output_path)
+}
+
+#[tauri::command]
+pub fn batch_export_photos(
+    req: BatchExportRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BatchExportResult, String> {
+    let photos: Vec<CatalogPhoto> = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let mut selected = Vec::new();
+        for id in &req.photo_ids {
+            if let Some(p) = db.get_photo(id)? {
+                selected.push(p);
+            }
+        }
+        selected
+    };
+
+    fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
+    let ext = match req.format {
+        ExportFormat::Jpeg => "jpg",
+        ExportFormat::Png => "png",
+        ExportFormat::Webp => "webp",
+        ExportFormat::Tiff => "tiff",
+    };
+
+    let results: Vec<Result<String, String>> = photos
+        .par_iter()
+        .map(|photo| {
+            let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+            let processed = process_image(&full, &photo.develop).map_err(|e| e.to_string())?;
+            let stem = Path::new(&photo.filename)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("photo");
+            let suffix = if req.suffix.is_empty() {
+                "_tphoto"
+            } else {
+                req.suffix.as_str()
+            };
+            let out_path = Path::new(&req.output_dir).join(format!("{stem}{suffix}.{ext}"));
+            let opts = ExportOptions {
+                format: req.format,
+                quality: req.quality,
+                max_edge: req.max_edge,
+                upscale_2x: req.upscale_2x,
+            };
+            export_image(&processed, &out_path, &opts).map_err(|e| e.to_string())?;
+            Ok(out_path.display().to_string())
+        })
+        .collect();
+
+    let outputs: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().ok().cloned())
+        .collect();
+    let errors: Vec<String> = results
+        .iter()
+        .filter_map(|r| r.as_ref().err().cloned())
+        .collect();
+    Ok(BatchExportResult {
+        succeeded: outputs.len(),
+        failed: errors.len(),
+        outputs,
+        errors,
+    })
+}
+
+#[tauri::command]
+pub fn get_mcp_hub_info(state: State<'_, Arc<AppState>>) -> Result<McpHubInfo, String> {
+    let cargo_bin = std::env::var("HOME")
+        .map(|h| format!("{h}/.cargo/bin/t-photo-mcp"))
+        .unwrap_or_else(|_| "/usr/local/bin/t-photo-mcp".to_string());
+
+    let mcp_binary_path = if Path::new(&cargo_bin).exists() {
+        cargo_bin
+    } else if Path::new("/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp").exists() {
+        "/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp".to_string()
+    } else {
+        cargo_bin
+    };
+
+    let config = json!({
+        "mcpServers": {
+            "t-photo": {
+                "command": mcp_binary_path,
+                "args": []
+            }
+        }
+    });
+    let mcp_config_json =
+        serde_json::to_string_pretty(&config).unwrap_or_else(|_| "{}".to_string());
+    let logs = state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .list_mcp_logs(30)?;
+
+    Ok(McpHubInfo {
+        bridge_url: format!("http://{BRIDGE_ADDR}"),
+        mcp_binary_path,
+        mcp_config_json,
+        tools: tphoto_mcp::tools::tool_definitions(),
+        logs,
+    })
+}
+
+#[tauri::command]
+pub fn sync_appearance_across_windows(
+    app: AppHandle,
+    theme: String,
+    glass_level: f32,
+) -> Result<(), String> {
+    let _ = app.emit(
+        "studio-appearance-changed",
+        json!({ "theme": theme, "glassLevel": glass_level }),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+pub fn open_main_window(app: AppHandle) -> Result<(), String> {
+    if let Some(pop) = app.get_webview_window("tray-popover") {
+        let _ = pop.hide();
+    }
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.show();
+        let _ = win.unminimize();
+        let _ = win.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn trigger_quick_action_from_popover(app: AppHandle, action: String) -> Result<(), String> {
+    open_main_window(app.clone())?;
+    let _ = app.emit("popover-quick-action", json!({ "action": action }));
+    Ok(())
+}
+
+/// Mandatory direct 1-click Quit command for T-Photo Menu Bar Popover (`super-ui` Section 2.1).
+#[tauri::command]
+pub fn quit_app(app: AppHandle) {
+    app.exit(0);
+}
+
+/// Seed the 4 built-in photorealistic studio sample photos on first launch so Trí can test presets immediately.
+pub fn seed_samples_if_empty(app: &AppHandle, state: &AppState) {
+    let is_empty = state
+        .db
+        .lock()
+        .ok()
+        .and_then(|db| db.list_photos().ok())
+        .map(|v| v.is_empty())
+        .unwrap_or(false);
+    if !is_empty {
+        return;
+    }
+
+    let mut sample_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        sample_dirs.push(res_dir.join("resources/samples"));
+        sample_dirs.push(res_dir.join("samples"));
+    }
+    // Dev fallback
+    if let Ok(cwd) = std::env::current_dir() {
+        sample_dirs.push(cwd.join("src-tauri/resources/samples"));
+        sample_dirs.push(cwd.join("resources/samples"));
+    }
+
+    for dir in sample_dirs {
+        if !dir.exists() {
+            continue;
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file() && is_supported_photo_path(p))
+                .collect();
+            files.sort();
+            if !files.is_empty() {
+                for f in files {
+                    let _ = import_single_path(state, &f);
+                }
+                return;
+            }
+        }
+    }
+}

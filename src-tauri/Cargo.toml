@@ -1,0 +1,35 @@
+[package]
+name = "t-photo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "t_photo_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tphoto-engine = { path = "../crates/tphoto-engine" }
+tphoto-presets = { path = "../crates/tphoto-presets" }
+tphoto-plugins = { path = "../crates/tphoto-plugins" }
+tphoto-ai = { path = "../crates/tphoto-ai" }
+tphoto-mcp = { path = "../crates/tphoto-mcp" }
+tauri = { version = "2", features = ["macos-private-api", "tray-icon", "image-png", "protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+window-vibrancy = "0.6"
+rusqlite = { version = "0.44", features = ["bundled"] }
+tiny_http = "0.12"
+image = { version = "0.25", default-features = true }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+
+[lints]
+workspace = true

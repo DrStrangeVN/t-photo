@@ -1,0 +1,14 @@
+[package]
+name = "tphoto-presets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tphoto-engine = { path = "../tphoto-engine" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+
+[lints]
+workspace = true

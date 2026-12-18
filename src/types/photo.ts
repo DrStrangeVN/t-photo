@@ -1,0 +1,495 @@
+// language: TypeScript, file: src/types/photo.ts, target: React 19 + Tauri v2
+
+export interface CurvePoint {
+  x: number;
+  y: number;
+}
+
+export interface ToneCurve {
+  highlights: number;
+  lights: number;
+  darks: number;
+  shadows: number;
+  rgb: CurvePoint[];
+  red: CurvePoint[];
+  green: CurvePoint[];
+  blue: CurvePoint[];
+}
+
+export interface HslChannels {
+  red: number;
+  orange: number;
+  yellow: number;
+  green: number;
+  aqua: number;
+  blue: number;
+  purple: number;
+  magenta: number;
+}
+
+export interface HslAdjustments {
+  hue: HslChannels;
+  saturation: HslChannels;
+  luminance: HslChannels;
+}
+
+export interface ColorWheel {
+  hue: number;
+  saturation: number;
+  luminance: number;
+}
+
+export interface ColorGrading {
+  shadows: ColorWheel;
+  midtones: ColorWheel;
+  highlights: ColorWheel;
+  global: ColorWheel;
+  blending: number;
+  balance: number;
+}
+
+export interface CameraCalibration {
+  shadow_tint: number;
+  red_hue: number;
+  red_saturation: number;
+  green_hue: number;
+  green_saturation: number;
+  blue_hue: number;
+  blue_saturation: number;
+}
+
+export interface DetailParams {
+  sharpen_amount: number;
+  sharpen_radius: number;
+  sharpen_detail: number;
+  sharpen_masking: number;
+  noise_luminance: number;
+  noise_color: number;
+  skin_smooth: number;
+}
+
+export interface EffectsParams {
+  vignette_amount: number;
+  vignette_midpoint: number;
+  vignette_roundness: number;
+  vignette_feather: number;
+  grain_amount: number;
+  grain_size: number;
+  grain_roughness: number;
+  halation: number;
+  orton_glow: number;
+  fade: number;
+  chromatic_fix: number;
+}
+
+export interface CropTransform {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  straighten: number;
+  rotate_90: number;
+  flip_horizontal: boolean;
+  flip_vertical: boolean;
+  perspective_v: number;
+  perspective_h: number;
+}
+
+export type MaskShape =
+  | { type: "linear_gradient"; start_x: number; start_y: number; end_x: number; end_y: number }
+  | { type: "radial_gradient"; center_x: number; center_y: number; radius_x: number; radius_y: number; feather: number }
+  | { type: "luminance_range"; min_luma: number; max_luma: number; smoothness: number }
+  | { type: "color_range"; target_hue: number; hue_range: number; min_sat: number }
+  | { type: "sky_auto"; horizon_y: number; feather: number }
+  | { type: "subject_radial"; center_x: number; center_y: number; radius: number; feather: number };
+
+export interface LocalMask {
+  id: string;
+  name: string;
+  enabled: boolean;
+  inverted: boolean;
+  opacity: number;
+  shape: MaskShape;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  temp: number;
+  tint: number;
+  saturation: number;
+  clarity: number;
+  dehaze: number;
+  sharpness: number;
+}
+
+export interface DevelopParams {
+  temperature: number;
+  tint: number;
+  exposure: number;
+  contrast: number;
+  highlights: number;
+  shadows: number;
+  whites: number;
+  blacks: number;
+  texture: number;
+  clarity: number;
+  dehaze: number;
+  vibrance: number;
+  saturation: number;
+  black_and_white: boolean;
+  bw_mix: HslChannels;
+  tone_curve: ToneCurve;
+  hsl: HslAdjustments;
+  color_grading: ColorGrading;
+  calibration: CameraCalibration;
+  detail: DetailParams;
+  effects: EffectsParams;
+  crop: CropTransform;
+  lut_id: string | null;
+  lut_intensity: number;
+  masks: LocalMask[];
+}
+
+export interface ExifMetadata {
+  camera_make: string | null;
+  camera_model: string | null;
+  lens_model: string | null;
+  focal_length: string | null;
+  aperture: string | null;
+  shutter_speed: string | null;
+  iso: string | null;
+  date_taken: string | null;
+  width: number;
+  height: number;
+  file_size_bytes: number;
+  format_label: string;
+}
+
+export interface CatalogPhoto {
+  id: string;
+  path: string;
+  filename: string;
+  width: number;
+  height: number;
+  file_size: number;
+  format_label: string;
+  rating: number;
+  flag: "none" | "pick" | "reject";
+  color_label: "none" | "red" | "yellow" | "green" | "blue" | "purple";
+  edited: boolean;
+  develop: DevelopParams;
+  exif: ExifMetadata;
+  imported_at: string;
+}
+
+export interface PhotoPreset {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+  tags: string[];
+  source: string;
+  favorite: boolean;
+  params: DevelopParams;
+}
+
+export interface BuiltinLutInfo {
+  id: string;
+  name: string;
+  category: string;
+  description: string;
+}
+
+export interface LutTexturePayload {
+  id: string;
+  title: string;
+  size: number;
+  rgb_u8: number[];
+}
+
+export interface PluginInfo {
+  id: string;
+  name: string;
+  category: string;
+  badge: string;
+  description: string;
+  requires_reference: boolean;
+  supports_intensity: boolean;
+  source: string;
+}
+
+export interface PluginApplyResult {
+  plugin_id: string;
+  plugin_name: string;
+  params: DevelopParams;
+  summary: string;
+  upscale_2x_requested: boolean;
+}
+
+export interface HistogramData {
+  r: number[];
+  g: number[];
+  b: number[];
+  luma: number[];
+  shadow_clip_pct: number;
+  highlight_clip_pct: number;
+}
+
+export interface ImageAnalysis {
+  width: number;
+  height: number;
+  mean_luma: number;
+  contrast_std: number;
+  p02_luma: number;
+  p98_luma: number;
+  dynamic_range: number;
+  avg_saturation: number;
+  color_cast_rb: number;
+  color_cast_gm: number;
+  sharpness_score: number;
+  scene_tags: string[];
+  diagnosis: string[];
+  histogram: HistogramData;
+}
+
+export interface AiEditSuggestion {
+  params: DevelopParams;
+  explanation: string;
+  matched_intents: string[];
+  recommended_preset_ids: string[];
+  provider: string;
+}
+
+export interface LlmConfig {
+  endpoint_url: string;
+  api_key: string;
+  model: string;
+  enabled: boolean;
+}
+
+export interface PhotoSnapshot {
+  id: string;
+  photo_id: string;
+  name: string;
+  develop: DevelopParams;
+  created_at: string;
+}
+
+export interface LocalLutFile {
+  id: string;
+  name: string;
+  path: string;
+  source: string;
+}
+
+export interface LocalAdobeScanResult {
+  presets: PhotoPreset[];
+  luts: LocalLutFile[];
+  scanned_roots: string[];
+}
+
+export interface McpLogEntry {
+  id: number;
+  action: string;
+  summary: string;
+  timestamp: string;
+}
+
+export interface McpHubInfo {
+  bridge_url: string;
+  mcp_binary_path: string;
+  mcp_config_json: string;
+  tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
+  logs: McpLogEntry[];
+}
+
+export type StudioMode = "library" | "develop" | "plugins" | "ai-mcp";
+export type CompareMode = "off" | "before" | "split-v" | "split-h";
+export type CanvasBackdrop = "dark" | "gray" | "black" | "light";
+
+export function defaultHslChannels(): HslChannels {
+  return { red: 0, orange: 0, yellow: 0, green: 0, aqua: 0, blue: 0, purple: 0, magenta: 0 };
+}
+
+export function defaultDevelopParams(): DevelopParams {
+  const linear = (): CurvePoint[] => [
+    { x: 0, y: 0 },
+    { x: 255, y: 255 },
+  ];
+  return {
+    temperature: 0,
+    tint: 0,
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    texture: 0,
+    clarity: 0,
+    dehaze: 0,
+    vibrance: 0,
+    saturation: 0,
+    black_and_white: false,
+    bw_mix: defaultHslChannels(),
+    tone_curve: {
+      highlights: 0,
+      lights: 0,
+      darks: 0,
+      shadows: 0,
+      rgb: linear(),
+      red: linear(),
+      green: linear(),
+      blue: linear(),
+    },
+    hsl: {
+      hue: defaultHslChannels(),
+      saturation: defaultHslChannels(),
+      luminance: defaultHslChannels(),
+    },
+    color_grading: {
+      shadows: { hue: 0, saturation: 0, luminance: 0 },
+      midtones: { hue: 0, saturation: 0, luminance: 0 },
+      highlights: { hue: 0, saturation: 0, luminance: 0 },
+      global: { hue: 0, saturation: 0, luminance: 0 },
+      blending: 50,
+      balance: 0,
+    },
+    calibration: {
+      shadow_tint: 0,
+      red_hue: 0,
+      red_saturation: 0,
+      green_hue: 0,
+      green_saturation: 0,
+      blue_hue: 0,
+      blue_saturation: 0,
+    },
+    detail: {
+      sharpen_amount: 0,
+      sharpen_radius: 1.0,
+      sharpen_detail: 25,
+      sharpen_masking: 0,
+      noise_luminance: 0,
+      noise_color: 0,
+      skin_smooth: 0,
+    },
+    effects: {
+      vignette_amount: 0,
+      vignette_midpoint: 50,
+      vignette_roundness: 0,
+      vignette_feather: 50,
+      grain_amount: 0,
+      grain_size: 25,
+      grain_roughness: 50,
+      halation: 0,
+      orton_glow: 0,
+      fade: 0,
+      chromatic_fix: 0,
+    },
+    crop: {
+      left: 0,
+      top: 0,
+      right: 1,
+      bottom: 1,
+      straighten: 0,
+      rotate_90: 0,
+      flip_horizontal: false,
+      flip_vertical: false,
+      perspective_v: 0,
+      perspective_h: 0,
+    },
+    lut_id: null,
+    lut_intensity: 100,
+    masks: [],
+  };
+}
+
+export function scaleDevelopParams(src: DevelopParams, amountPercent: number): DevelopParams {
+  const f = Math.max(0, Math.min(2, amountPercent / 100));
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const scHsl = (c: HslChannels): HslChannels => ({
+    red: clamp(c.red * f, -100, 100),
+    orange: clamp(c.orange * f, -100, 100),
+    yellow: clamp(c.yellow * f, -100, 100),
+    green: clamp(c.green * f, -100, 100),
+    aqua: clamp(c.aqua * f, -100, 100),
+    blue: clamp(c.blue * f, -100, 100),
+    purple: clamp(c.purple * f, -100, 100),
+    magenta: clamp(c.magenta * f, -100, 100),
+  });
+  const scCurve = (pts: CurvePoint[]): CurvePoint[] =>
+    pts.map((p) => ({ x: p.x, y: clamp(p.x + (p.y - p.x) * f, 0, 255) }));
+  const scWheel = (w: ColorWheel): ColorWheel => ({
+    hue: w.hue,
+    saturation: clamp(w.saturation * f, 0, 100),
+    luminance: clamp(w.luminance * f, -100, 100),
+  });
+
+  return {
+    ...src,
+    temperature: clamp(src.temperature * f, -100, 100),
+    tint: clamp(src.tint * f, -100, 100),
+    exposure: clamp(src.exposure * f, -5, 5),
+    contrast: clamp(src.contrast * f, -100, 100),
+    highlights: clamp(src.highlights * f, -100, 100),
+    shadows: clamp(src.shadows * f, -100, 100),
+    whites: clamp(src.whites * f, -100, 100),
+    blacks: clamp(src.blacks * f, -100, 100),
+    texture: clamp(src.texture * f, -100, 100),
+    clarity: clamp(src.clarity * f, -100, 100),
+    dehaze: clamp(src.dehaze * f, -100, 100),
+    vibrance: clamp(src.vibrance * f, -100, 100),
+    saturation: clamp(src.saturation * f, -100, 100),
+    black_and_white: src.black_and_white && f > 0.01,
+    bw_mix: scHsl(src.bw_mix),
+    tone_curve: {
+      highlights: clamp(src.tone_curve.highlights * f, -100, 100),
+      lights: clamp(src.tone_curve.lights * f, -100, 100),
+      darks: clamp(src.tone_curve.darks * f, -100, 100),
+      shadows: clamp(src.tone_curve.shadows * f, -100, 100),
+      rgb: scCurve(src.tone_curve.rgb),
+      red: scCurve(src.tone_curve.red),
+      green: scCurve(src.tone_curve.green),
+      blue: scCurve(src.tone_curve.blue),
+    },
+    hsl: {
+      hue: scHsl(src.hsl.hue),
+      saturation: scHsl(src.hsl.saturation),
+      luminance: scHsl(src.hsl.luminance),
+    },
+    color_grading: {
+      ...src.color_grading,
+      shadows: scWheel(src.color_grading.shadows),
+      midtones: scWheel(src.color_grading.midtones),
+      highlights: scWheel(src.color_grading.highlights),
+      global: scWheel(src.color_grading.global),
+    },
+    calibration: {
+      shadow_tint: clamp(src.calibration.shadow_tint * f, -100, 100),
+      red_hue: clamp(src.calibration.red_hue * f, -100, 100),
+      red_saturation: clamp(src.calibration.red_saturation * f, -100, 100),
+      green_hue: clamp(src.calibration.green_hue * f, -100, 100),
+      green_saturation: clamp(src.calibration.green_saturation * f, -100, 100),
+      blue_hue: clamp(src.calibration.blue_hue * f, -100, 100),
+      blue_saturation: clamp(src.calibration.blue_saturation * f, -100, 100),
+    },
+    detail: {
+      ...src.detail,
+      sharpen_amount: clamp(src.detail.sharpen_amount * f, 0, 150),
+      noise_luminance: clamp(src.detail.noise_luminance * f, 0, 100),
+      noise_color: clamp(src.detail.noise_color * f, 0, 100),
+      skin_smooth: clamp(src.detail.skin_smooth * f, 0, 100),
+    },
+    effects: {
+      ...src.effects,
+      vignette_amount: clamp(src.effects.vignette_amount * f, -100, 100),
+      grain_amount: clamp(src.effects.grain_amount * f, 0, 100),
+      halation: clamp(src.effects.halation * f, 0, 100),
+      orton_glow: clamp(src.effects.orton_glow * f, 0, 100),
+      fade: clamp(src.effects.fade * f, 0, 100),
+      chromatic_fix: clamp(src.effects.chromatic_fix * f, 0, 100),
+    },
+    lut_intensity: clamp(src.lut_intensity * f, 0, 100),
+    masks: src.masks.map((m) => ({ ...m, opacity: clamp(m.opacity * f, 0, 100) })),
+  };
+}

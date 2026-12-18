@@ -1,0 +1,917 @@
+// language: TypeScript, file: src/App.tsx, target: React 19 + Tauri v2
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { api, type ExportOptions } from "./engine/tauriApi";
+import type { LiveHistogram } from "./engine/webglPipeline";
+import {
+  type AiEditSuggestion,
+  type BuiltinLutInfo,
+  type CanvasBackdrop,
+  type CatalogPhoto,
+  type CompareMode,
+  type DevelopParams,
+  type ImageAnalysis,
+  type LlmConfig,
+  type LocalLutFile,
+  type LutTexturePayload,
+  type McpHubInfo,
+  type PhotoPreset,
+  type PhotoSnapshot,
+  type PluginInfo,
+  type StudioMode,
+  defaultDevelopParams,
+  scaleDevelopParams,
+} from "./types/photo";
+import { TopBar } from "./components/TopBar";
+import { LibraryView } from "./components/LibraryView";
+import { LeftPresetDock, type HistoryEntry } from "./components/LeftPresetDock";
+import { ViewportCanvas } from "./components/ViewportCanvas";
+import { RightInspector } from "./components/RightInspector";
+import { Filmstrip } from "./components/Filmstrip";
+import { PluginsLabView } from "./components/PluginsLabView";
+import { AiMcpHubView } from "./components/AiMcpHubView";
+import { ExportModal } from "./components/ExportModal";
+import { ShortcutModal } from "./components/ShortcutModal";
+import { TrayPopoverView } from "./components/TrayPopoverView";
+
+const EMPTY_HISTOGRAM: LiveHistogram = {
+  r: new Array(64).fill(0),
+  g: new Array(64).fill(0),
+  b: new Array(64).fill(0),
+  luma: new Array(64).fill(0),
+  shadowClip: false,
+  highlightClip: false,
+};
+
+export const App: React.FC = () => {
+  const isPopover = useMemo(
+    () => new URLSearchParams(window.location.search).get("view") === "popover",
+    [],
+  );
+
+  if (isPopover) {
+    return <TrayPopoverView />;
+  }
+
+  return <MainStudioApp />;
+};
+
+const MainStudioApp: React.FC = () => {
+  const [mode, setMode] = useState<StudioMode>("develop");
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+  const [glassLevel, setGlassLevel] = useState<number>(0.56);
+  const [backdrop, setBackdrop] = useState<CanvasBackdrop>("dark");
+
+  // Catalog & active photo
+  const [photos, setPhotos] = useState<CatalogPhoto[]>([]);
+  const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
+  const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  // Develop state + undo/redo history + snapshots
+  const [params, setParams] = useState<DevelopParams>(defaultDevelopParams);
+  const [history, setHistory] = useState<HistoryEntry[]>([]);
+  const [historyIndex, setHistoryIndex] = useState<number>(-1);
+  const [snapshots, setSnapshots] = useState<PhotoSnapshot[]>([]);
+  const [clipboardParams, setClipboardParams] = useState<DevelopParams | null>(null);
+
+  // Presets, 3D LUTs & Plugins
+  const [presets, setPresets] = useState<PhotoPreset[]>([]);
+  const [activePresetId, setActivePresetId] = useState<string | null>(null);
+  const [activePresetRaw, setActivePresetRaw] = useState<DevelopParams | null>(null);
+  const [hoverPreset, setHoverPreset] = useState<PhotoPreset | null>(null);
+  const [presetAmount, setPresetAmount] = useState<number>(100);
+  const [scanningAdobe, setScanningAdobe] = useState(false);
+
+  const [builtinLuts, setBuiltinLuts] = useState<BuiltinLutInfo[]>([]);
+  const [localLuts, setLocalLuts] = useState<LocalLutFile[]>([]);
+  const [lutTexture, setLutTexture] = useState<LutTexturePayload | null>(null);
+  const lutCacheRef = useRef<Map<string, LutTexturePayload>>(new Map());
+
+  const [plugins, setPlugins] = useState<PluginInfo[]>([]);
+
+  // Viewport tools & docks
+  const [compareMode, setCompareMode] = useState<CompareMode>("off");
+  const [showClipping, setShowClipping] = useState(false);
+  const [cropMode, setCropMode] = useState(false);
+  const [wbPickerActive, setWbPickerActive] = useState(false);
+  const [showLeftDock, setShowLeftDock] = useState(true);
+  const [showRightDock, setShowRightDock] = useState(true);
+  const [showFilmstrip, setShowFilmstrip] = useState(true);
+  const [histogram, setHistogram] = useState<LiveHistogram>(EMPTY_HISTOGRAM);
+
+  // AI & MCP Hub
+  const [analysis, setAnalysis] = useState<ImageAnalysis | null>(null);
+  const [mcpInfo, setMcpInfo] = useState<McpHubInfo | null>(null);
+
+  // Modals & Toast
+  const [exportOpen, setExportOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const saveTimerRef = useRef<number | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToast(null), 3200);
+  }, []);
+
+  const applyThemeAndGlass = useCallback((t: "dark" | "light", g: number) => {
+    document.documentElement.setAttribute("data-theme", t);
+    const solid = g <= 0.04;
+    const wAlpha = solid ? 1.0 : Number(Math.max(0.08, (1 - g) * 0.65).toFixed(2));
+    const sAlpha = solid ? 1.0 : Number(Math.max(0.14, (1 - g) * 0.78).toFixed(2));
+    const pAlpha = solid ? 1.0 : Number(Math.max(0.28, (1 - g) * 0.88).toFixed(2));
+    const cAlpha = solid ? 1.0 : Number(Math.max(0.30, (1 - g) * 0.86).toFixed(2));
+    document.documentElement.style.setProperty("--window-alpha", String(wAlpha));
+    document.documentElement.style.setProperty("--sidebar-alpha", String(sAlpha));
+    document.documentElement.style.setProperty("--panel-alpha", String(pAlpha));
+    document.documentElement.style.setProperty("--card-alpha", String(cAlpha));
+  }, []);
+
+  useEffect(() => {
+    applyThemeAndGlass(theme, glassLevel);
+  }, [theme, glassLevel, applyThemeAndGlass]);
+
+  const activePhoto = useMemo(
+    () => photos.find((p) => p.id === activePhotoId) ?? null,
+    [photos, activePhotoId],
+  );
+
+  // Effective params rendered on GPU (instant live preview when hovering over any of the 96+ presets!)
+  const displayedParams = useMemo(() => {
+    if (hoverPreset) {
+      const scaled = scaleDevelopParams(hoverPreset.params, presetAmount);
+      return { ...scaled, crop: params.crop };
+    }
+    return params;
+  }, [hoverPreset, presetAmount, params]);
+
+  // Load 3D LUT texture on demand whenever displayedParams.lut_id changes
+  useEffect(() => {
+    const id = displayedParams.lut_id;
+    if (!id) {
+      setLutTexture(null);
+      return;
+    }
+    const cached = lutCacheRef.current.get(id);
+    if (cached) {
+      setLutTexture(cached);
+      return;
+    }
+    api
+      .loadLutTexture(id)
+      .then((payload) => {
+        lutCacheRef.current.set(id, payload);
+        setLutTexture(payload);
+      })
+      .catch(() => setLutTexture(null));
+  }, [displayedParams.lut_id]);
+
+  // Load thumbnails incrementally for catalog photos
+  const loadThumbnails = useCallback(async (list: CatalogPhoto[]) => {
+    for (const p of list) {
+      api
+        .getPhotoPreview(p.id, 420)
+        .then((res) => {
+          setThumbnails((prev) => ({ ...prev, [p.id]: res.data_url }));
+        })
+        .catch(() => {});
+    }
+  }, []);
+
+  // Open a photo in Develop studio
+  const openPhoto = useCallback(async (photo: CatalogPhoto) => {
+    setActivePhotoId(photo.id);
+    setParams(photo.develop);
+    setActivePresetId(null);
+    setActivePresetRaw(null);
+    setPresetAmount(100);
+    setHistory([
+      {
+        id: `init-${Date.now()}`,
+        label: "Mở ảnh",
+        params: photo.develop,
+        timestamp: new Date().toLocaleTimeString("vi-VN"),
+      },
+    ]);
+    setHistoryIndex(0);
+
+    try {
+      const prev = await api.getPhotoPreview(photo.id, 1800);
+      setActivePreviewUrl(prev.data_url);
+    } catch {
+      setActivePreviewUrl(null);
+    }
+
+    api.listSnapshots(photo.id).then(setSnapshots).catch(() => setSnapshots([]));
+    api.analyzeCatalogPhoto(photo.id).then(setAnalysis).catch(() => {});
+  }, []);
+
+  // Initial Studio Boot: Catalog + 96 Presets + 12 LUTs + 18 Plugins + MCP Hub + Local Photoshop LUTs
+  useEffect(() => {
+    const boot = async () => {
+      const [cat, pr, luts, plugs, mcp] = await Promise.all([
+        api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
+        api.listAllPresets().catch(() => [] as PhotoPreset[]),
+        api.listBuiltinLuts().catch(() => [] as BuiltinLutInfo[]),
+        api.listPlugins().catch(() => [] as PluginInfo[]),
+        api.getMcpHubInfo().catch(() => null),
+      ]);
+      setPhotos(cat);
+      setPresets(pr);
+      setBuiltinLuts(luts);
+      setPlugins(plugs);
+      setMcpInfo(mcp);
+      loadThumbnails(cat);
+      if (cat.length > 0) {
+        openPhoto(cat[0]);
+      }
+      // Quietly discover local Photoshop .cube/.3dl LUTs without mutating preset list until user clicks Scan Adobe
+      api
+        .scanAndImportLocalAdobe(false)
+        .then((scan) => setLocalLuts(scan.luts))
+        .catch(() => {});
+    };
+    boot();
+  }, [loadThumbnails, openPhoto]);
+
+  // Debounced SQLite persistence + history commit
+  const commitParams = useCallback(
+    (next: DevelopParams, label?: string) => {
+      setParams(next);
+      if (!activePhotoId) return;
+
+      // Update in-memory catalog record
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === activePhotoId ? { ...p, develop: next, edited: true } : p)),
+      );
+
+      if (label) {
+        setHistory((prev) => {
+          const sliced = prev.slice(0, historyIndex + 1);
+          const entry: HistoryEntry = {
+            id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            label,
+            params: next,
+            timestamp: new Date().toLocaleTimeString("vi-VN"),
+          };
+          const merged = [...sliced, entry].slice(-50);
+          setHistoryIndex(merged.length - 1);
+          return merged;
+        });
+      }
+
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      const pid = activePhotoId;
+      saveTimerRef.current = window.setTimeout(() => {
+        api.savePhotoDevelop(pid, next).catch(() => {});
+      }, 220);
+    },
+    [activePhotoId, historyIndex],
+  );
+
+  const handleUndo = useCallback(() => {
+    if (historyIndex <= 0) return;
+    const idx = historyIndex - 1;
+    const target = history[idx];
+    if (!target) return;
+    setHistoryIndex(idx);
+    setParams(target.params);
+    if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+  }, [history, historyIndex, activePhotoId]);
+
+  const handleRedo = useCallback(() => {
+    if (historyIndex >= history.length - 1) return;
+    const idx = historyIndex + 1;
+    const target = history[idx];
+    if (!target) return;
+    setHistoryIndex(idx);
+    setParams(target.params);
+    if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+  }, [history, historyIndex, activePhotoId]);
+
+  // Actions
+  const handleImportFiles = useCallback(async () => {
+    const paths = await api.pickPhotoFiles();
+    if (!paths.length) return;
+    const added = await api.importPhotos(paths);
+    if (added.length > 0) {
+      const fresh = await api.listCatalogPhotos();
+      setPhotos(fresh);
+      loadThumbnails(added);
+      openPhoto(added[0]);
+      notify(`Đã nhập ${added.length} ảnh vào Studio.`);
+    }
+  }, [loadThumbnails, openPhoto, notify]);
+
+  const handleImportFolder = useCallback(async () => {
+    const dir = await api.pickFolder();
+    if (!dir) return;
+    const added = await api.importPhotos([dir]);
+    if (added.length > 0) {
+      const fresh = await api.listCatalogPhotos();
+      setPhotos(fresh);
+      loadThumbnails(added);
+      notify(`Đã nhập ${added.length} ảnh từ thư mục.`);
+    } else {
+      notify("Không tìm thấy ảnh hợp lệ trong thư mục đã chọn.");
+    }
+  }, [loadThumbnails, notify]);
+
+  const handleAutoEnhance = useCallback(async () => {
+    if (!activePhotoId) return;
+    const auto = await api.computePhotoAutoEnhance(activePhotoId);
+    commitParams(auto, "AI Auto Enhance");
+    notify("Đã áp dụng AI Auto Enhance tối ưu ánh sáng & màu.");
+  }, [activePhotoId, commitParams, notify]);
+
+  const handleInstantCrisp = useCallback(async () => {
+    if (!activePhotoId) return;
+    const res = await api.runPlugin(activePhotoId, "ultra-crisp-hd", params, 100);
+    commitParams(res.params, "Nét căng 1 chạm (Ultra Crisp HD)");
+    notify(res.summary);
+  }, [activePhotoId, params, commitParams, notify]);
+
+  const handleSelectPreset = useCallback(
+    (preset: PhotoPreset) => {
+      setActivePresetId(preset.id);
+      setActivePresetRaw(preset.params);
+      setHoverPreset(null);
+      const scaled = scaleDevelopParams(preset.params, presetAmount);
+      commitParams({ ...scaled, crop: params.crop }, `Preset: ${preset.name}`);
+      notify(`Đã áp Preset "${preset.name}" (${Math.round(presetAmount)}%).`);
+    },
+    [presetAmount, params.crop, commitParams, notify],
+  );
+
+  const handlePresetAmountChange = useCallback(
+    (val: number) => {
+      setPresetAmount(val);
+      if (activePresetRaw) {
+        const scaled = scaleDevelopParams(activePresetRaw, val);
+        commitParams({ ...scaled, crop: params.crop });
+      }
+    },
+    [activePresetRaw, params.crop, commitParams],
+  );
+
+  const handleRunPlugin = useCallback(
+    async (pluginId: string, intensity: number) => {
+      if (!activePhotoId) return;
+      const res = await api.runPlugin(activePhotoId, pluginId, params, intensity);
+      commitParams(res.params, `Plugin: ${res.plugin_name}`);
+      setMode("develop");
+      notify(res.summary);
+    },
+    [activePhotoId, params, commitParams, notify],
+  );
+
+  const handleRunColorMatch = useCallback(
+    async (strength: number) => {
+      if (!activePhotoId) return;
+      const picks = await api.pickPhotoFiles();
+      if (!picks.length) return;
+      notify("Đang chuyển bảng màu CIE-LAB bằng Rust Rayon...");
+      const created = await api.runColorMatchExport(activePhotoId, picks[0], strength);
+      const fresh = await api.listCatalogPhotos();
+      setPhotos(fresh);
+      loadThumbnails([created]);
+      openPhoto(created);
+      setMode("develop");
+      notify(`Đã tạo bản Color Match: ${created.filename}`);
+    },
+    [activePhotoId, loadThumbnails, openPhoto, notify],
+  );
+
+  const handleScanLocalAdobe = useCallback(async () => {
+    setScanningAdobe(true);
+    try {
+      const scan = await api.scanAndImportLocalAdobe(true);
+      setLocalLuts(scan.luts);
+      const refreshed = await api.listAllPresets();
+      setPresets(refreshed);
+      notify(
+        `Đã quét Mac Adobe: nhập ${scan.presets.length} Lightroom Presets & ${scan.luts.length} Photoshop 3D LUTs!`,
+      );
+    } finally {
+      setScanningAdobe(false);
+    }
+  }, [notify]);
+
+  const handleImportXmp = useCallback(async () => {
+    const files = await api.pickPresetFiles();
+    if (!files.length) return;
+    const added = await api.importPresetFiles(files);
+    const refreshed = await api.listAllPresets();
+    setPresets(refreshed);
+    notify(`Đã nhập ${added.length} Lightroom Preset (.xmp / .lrtemplate).`);
+  }, [notify]);
+
+  const handleRunAiPrompt = useCallback(
+    async (promptText: string, llmCfg: LlmConfig): Promise<AiEditSuggestion | null> => {
+      const res = await api.aiDirectPhoto(activePhotoId, promptText, params, llmCfg);
+      commitParams(res.params, `AI: ${promptText.slice(0, 28)}`);
+      notify(res.explanation);
+      return res;
+    },
+    [activePhotoId, params, commitParams, notify],
+  );
+
+  // Listen to Tauri Events: Live MCP Bridge + Tray Popover Quick Actions + Appearance Sync + Native Drag&Drop
+  useEffect(() => {
+    const unsubs: Array<Promise<() => void>> = [];
+
+    unsubs.push(
+      listen<{ theme: "dark" | "light"; glassLevel: number }>("studio-appearance-changed", (ev) => {
+        setTheme(ev.payload.theme);
+        setGlassLevel(ev.payload.glassLevel);
+      }),
+    );
+
+    unsubs.push(
+      listen<{ action: string }>("popover-quick-action", (ev) => {
+        if (ev.payload.action === "import") handleImportFiles();
+        else if (ev.payload.action === "auto-enhance") handleAutoEnhance();
+        else if (ev.payload.action === "plugins") setMode("plugins");
+      }),
+    );
+
+    unsubs.push(
+      listen<{ action: string; payload?: Record<string, unknown> }>("mcp-studio-command", async (ev) => {
+        const { action, payload } = ev.payload;
+        if (action === "apply_preset" && typeof payload?.preset === "string") {
+          const target = presets.find(
+            (p) =>
+              p.id.toLowerCase() === String(payload.preset).toLowerCase() ||
+              p.name.toLowerCase().includes(String(payload.preset).toLowerCase()),
+          );
+          if (target) handleSelectPreset(target);
+        } else if (action === "apply_plugin" && typeof payload?.plugin_id === "string") {
+          handleRunPlugin(String(payload.plugin_id), Number(payload.intensity ?? 100));
+        } else if (action === "ai_prompt" && typeof payload?.prompt === "string") {
+          await handleRunAiPrompt(String(payload.prompt), {
+            endpoint_url: "",
+            api_key: "",
+            model: "auto",
+            enabled: false,
+          });
+        } else if (action === "set_params" && payload?.params && typeof payload.params === "object") {
+          commitParams({ ...params, ...(payload.params as Partial<DevelopParams>) }, "MCP Live Develop");
+        }
+        api.getMcpHubInfo().then(setMcpInfo).catch(() => {});
+      }),
+    );
+
+    const unlistenDrop = getCurrentWebview()
+      .onDragDropEvent(async (event) => {
+        if (event.payload.type === "drop" && event.payload.paths.length > 0) {
+          const added = await api.importPhotos(event.payload.paths);
+          if (added.length > 0) {
+            const fresh = await api.listCatalogPhotos();
+            setPhotos(fresh);
+            loadThumbnails(added);
+            openPhoto(added[0]);
+            notify(`Đã kéo thả ${added.length} ảnh vào T-Photo.`);
+          }
+        }
+      })
+      .catch(() => () => {});
+    unsubs.push(unlistenDrop);
+
+    return () => {
+      unsubs.forEach((p) => p.then((u) => u()));
+    };
+  }, [
+    presets,
+    params,
+    handleImportFiles,
+    handleAutoEnhance,
+    handleSelectPreset,
+    handleRunPlugin,
+    handleRunAiPrompt,
+    commitParams,
+    loadThumbnails,
+    openPhoto,
+    notify,
+  ]);
+
+  // Lightroom-Compatible Global Keyboard Shortcuts
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      const meta = e.metaKey || e.ctrlKey;
+      if (meta && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) handleRedo();
+        else handleUndo();
+      } else if (meta && e.key.toLowerCase() === "o") {
+        e.preventDefault();
+        handleImportFiles();
+      } else if (meta && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        setExportOpen(true);
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "a") {
+        e.preventDefault();
+        handleAutoEnhance();
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "c") {
+        e.preventDefault();
+        setClipboardParams(params);
+        notify("Đã copy thông số Develop.");
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "v" && clipboardParams) {
+        e.preventDefault();
+        commitParams({ ...clipboardParams, crop: params.crop }, "Paste Develop Settings");
+        notify("Đã dán thông số Develop.");
+      } else if (e.key === "\\") {
+        setCompareMode((m) => (m === "before" ? "off" : "before"));
+      } else if (e.key.toLowerCase() === "y") {
+        setCompareMode((m) => (m === "split-v" ? "off" : "split-v"));
+      } else if (e.key.toLowerCase() === "j") {
+        setShowClipping((c) => !c);
+      } else if (e.key.toLowerCase() === "r") {
+        setCropMode((c) => !c);
+      } else if (e.key.toLowerCase() === "w") {
+        setWbPickerActive((w) => !w);
+      } else if (e.key === "Escape") {
+        setWbPickerActive(false);
+        setCropMode(false);
+        setShortcutsOpen(false);
+        setExportOpen(false);
+      } else if (e.key === "F6") {
+        setShowFilmstrip((v) => !v);
+      } else if (e.key === "F7") {
+        setShowLeftDock((v) => !v);
+      } else if (e.key === "F8") {
+        setShowRightDock((v) => !v);
+      } else if (e.key === "?") {
+        setShortcutsOpen((s) => !s);
+      } else if (e.key === "ArrowRight" && activePhotoId && photos.length > 1) {
+        const i = photos.findIndex((p) => p.id === activePhotoId);
+        if (i >= 0) openPhoto(photos[(i + 1) % photos.length]);
+      } else if (e.key === "ArrowLeft" && activePhotoId && photos.length > 1) {
+        const i = photos.findIndex((p) => p.id === activePhotoId);
+        if (i >= 0) openPhoto(photos[(i - 1 + photos.length) % photos.length]);
+      } else if (/^[1-5]$/.test(e.key) && activePhotoId) {
+        const star = Number(e.key);
+        api.updatePhotoMetadata(activePhotoId, star).catch(() => {});
+        setPhotos((prev) => prev.map((p) => (p.id === activePhotoId ? { ...p, rating: star } : p)));
+      } else if ((e.key.toLowerCase() === "p" || e.key.toLowerCase() === "x") && activePhotoId) {
+        const flag = e.key.toLowerCase() === "p" ? "pick" : "reject";
+        api.updatePhotoMetadata(activePhotoId, undefined, flag).catch(() => {});
+        setPhotos((prev) => prev.map((p) => (p.id === activePhotoId ? { ...p, flag } : p)));
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    handleUndo,
+    handleRedo,
+    handleImportFiles,
+    handleAutoEnhance,
+    params,
+    clipboardParams,
+    commitParams,
+    activePhotoId,
+    photos,
+    openPhoto,
+    notify,
+  ]);
+
+  const handleExportSingle = async (opts: ExportOptions) => {
+    if (!activePhoto) return;
+    const stem = activePhoto.filename.replace(/\.[^.]+$/, "");
+    const ext = opts.format === "jpeg" ? "jpg" : opts.format;
+    const outPath = await api.pickSavePath(`${stem}_tphoto.${ext}`, ext);
+    if (!outPath) return;
+    notify("Đang render & xuất ảnh full độ phân giải bằng Rust Rayon...");
+    await api.exportSinglePhoto(activePhoto.id, params, outPath, opts);
+    notify(`Đã xuất ảnh thành công: ${outPath}`);
+  };
+
+  const handleExportBatch = async (opts: ExportOptions, suffix: string) => {
+    const outDir = await api.pickFolder();
+    if (!outDir) return;
+    const ids = selectedIds.length > 0 ? selectedIds : activePhotoId ? [activePhotoId] : [];
+    notify(`Đang xuất song song ${ids.length} ảnh bằng Rust Rayon...`);
+    const res = await api.batchExportPhotos({
+      photo_ids: ids,
+      output_dir: outDir,
+      format: opts.format,
+      quality: opts.quality,
+      max_edge: opts.max_edge,
+      upscale_2x: opts.upscale_2x,
+      suffix,
+    });
+    notify(`Hoàn tất Batch Export: ${res.succeeded} thành công, ${res.failed} lỗi.`);
+  };
+
+  return (
+    <div className="w-full h-full flex flex-col studio-shell overflow-hidden">
+      <TopBar
+        mode={mode}
+        onModeChange={setMode}
+        theme={theme}
+        onToggleTheme={() => {
+          const next = theme === "dark" ? "light" : "dark";
+          setTheme(next);
+          api.syncAppearanceAcrossWindows(next, glassLevel).catch(() => {});
+        }}
+        glassLevel={glassLevel}
+        onGlassChange={(g) => {
+          setGlassLevel(g);
+          api.syncAppearanceAcrossWindows(theme, g).catch(() => {});
+        }}
+        canUndo={historyIndex > 0}
+        canRedo={historyIndex < history.length - 1}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
+        onImport={handleImportFiles}
+        onExport={() => setExportOpen(true)}
+        onShowShortcuts={() => setShortcutsOpen(true)}
+        showLeftDock={showLeftDock}
+        showRightDock={showRightDock}
+        showFilmstrip={showFilmstrip}
+        onToggleLeftDock={() => setShowLeftDock((v) => !v)}
+        onToggleRightDock={() => setShowRightDock((v) => !v)}
+        onToggleFilmstrip={() => setShowFilmstrip((v) => !v)}
+      />
+
+      {/* MODE 1: LIBRARY */}
+      {mode === "library" && (
+        <LibraryView
+          photos={photos}
+          thumbnails={thumbnails}
+          activePhotoId={activePhotoId}
+          selectedIds={selectedIds}
+          onToggleSelect={(id) =>
+            setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+          }
+          onSelectAll={setSelectedIds}
+          onClearSelection={() => setSelectedIds([])}
+          onOpenDevelop={(id) => {
+            const p = photos.find((x) => x.id === id);
+            if (p) {
+              openPhoto(p);
+              setMode("develop");
+            }
+          }}
+          onImportFiles={handleImportFiles}
+          onImportFolder={handleImportFolder}
+          onUpdateMeta={(id, rating, flag, color) => {
+            api.updatePhotoMetadata(id, rating, flag, color).catch(() => {});
+            setPhotos((prev) =>
+              prev.map((p) =>
+                p.id === id
+                  ? {
+                      ...p,
+                      rating: rating ?? p.rating,
+                      flag: (flag as CatalogPhoto["flag"]) ?? p.flag,
+                      color_label: (color as CatalogPhoto["color_label"]) ?? p.color_label,
+                    }
+                  : p,
+              ),
+            );
+          }}
+          onDeletePhoto={async (id) => {
+            await api.removePhotoFromCatalog(id);
+            setPhotos((prev) => prev.filter((p) => p.id !== id));
+            setSelectedIds((prev) => prev.filter((x) => x !== id));
+          }}
+          onSyncSelected={async () => {
+            const count = await api.syncDevelopToPhotos(params, selectedIds, true);
+            const fresh = await api.listCatalogPhotos();
+            setPhotos(fresh);
+            notify(`Đã đồng bộ công thức màu hiện tại lên ${count} ảnh!`);
+          }}
+          onBatchExport={() => setExportOpen(true)}
+        />
+      )}
+
+      {/* MODE 2: DEVELOP STUDIO (LIGHTROOM CLONE + SURPASS) */}
+      {mode === "develop" && (
+        <div className="flex-1 flex flex-col min-h-0 overflow-hidden">
+          <div className="flex-1 flex min-h-0 overflow-hidden">
+            {showLeftDock && (
+              <LeftPresetDock
+                presets={presets}
+                activePresetId={activePresetId}
+                presetAmount={presetAmount}
+                onPresetAmountChange={handlePresetAmountChange}
+                onHoverPreset={setHoverPreset}
+                onSelectPreset={handleSelectPreset}
+                onToggleFavorite={async (id) => {
+                  const fav = await api.togglePresetFavorite(id);
+                  setPresets((prev) => prev.map((p) => (p.id === id ? { ...p, favorite: fav } : p)));
+                }}
+                onImportXmp={handleImportXmp}
+                onScanLocalAdobe={handleScanLocalAdobe}
+                scanningAdobe={scanningAdobe}
+                onSaveUserPreset={async (name, category) => {
+                  await api.saveCustomPreset(name, category, "T-Photo Custom Preset", params);
+                  const fresh = await api.listAllPresets();
+                  setPresets(fresh);
+                  notify(`Đã lưu Preset "${name}".`);
+                }}
+                builtinLuts={builtinLuts}
+                localLuts={localLuts}
+                activeLutId={params.lut_id}
+                onSelectLut={(lut_id) =>
+                  commitParams({ ...params, lut_id, lut_intensity: lut_id ? 80 : 100 }, "Đổi 3D LUT")
+                }
+                snapshots={snapshots}
+                onCreateSnapshot={async (name) => {
+                  if (!activePhotoId) return;
+                  const snap = await api.createSnapshot(activePhotoId, name, params);
+                  setSnapshots((prev) => [snap, ...prev]);
+                  notify(`Đã lưu Snapshot "${name}".`);
+                }}
+                onRestoreSnapshot={(snap) => {
+                  commitParams(snap.develop, `Khôi phục Snapshot: ${snap.name}`);
+                }}
+                history={history}
+                historyIndex={historyIndex}
+                onJumpHistory={(idx) => {
+                  const target = history[idx];
+                  if (!target) return;
+                  setHistoryIndex(idx);
+                  setParams(target.params);
+                  if (activePhotoId) api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
+                }}
+              />
+            )}
+
+            <ViewportCanvas
+              imageDataUrl={activePreviewUrl}
+              params={displayedParams}
+              lutTexture={lutTexture}
+              compareMode={compareMode}
+              onCompareModeChange={setCompareMode}
+              showClipping={showClipping}
+              cropMode={cropMode}
+              onToggleCropMode={() => setCropMode((c) => !c)}
+              wbPickerActive={wbPickerActive}
+              onToggleWbPicker={() => setWbPickerActive((w) => !w)}
+              onWbPickSample={(td, tid) => {
+                commitParams(
+                  {
+                    ...params,
+                    temperature: Math.max(-100, Math.min(100, params.temperature + td)),
+                    tint: Math.max(-100, Math.min(100, params.tint + tid)),
+                  },
+                  "Eyedropper White Balance",
+                );
+                setWbPickerActive(false);
+                notify("Đã cân bằng trắng từ điểm chấm trung tính.");
+              }}
+              backdrop={backdrop}
+              onBackdropChange={setBackdrop}
+              onHistogramUpdate={setHistogram}
+              onCropRectChange={(left, top, right, bottom) =>
+                commitParams({ ...params, crop: { ...params.crop, left, top, right, bottom } }, "Crop tỷ lệ")
+              }
+              hoverPresetName={hoverPreset?.name ?? null}
+            />
+
+            {showRightDock && (
+              <RightInspector
+                params={params}
+                exif={activePhoto?.exif}
+                histogram={histogram}
+                showClipping={showClipping}
+                onToggleClipping={() => setShowClipping((c) => !c)}
+                onChange={(next, lbl) => commitParams(next, lbl)}
+                onAutoEnhance={handleAutoEnhance}
+                onInstantCrisp={handleInstantCrisp}
+                onResetAll={() => {
+                  setActivePresetId(null);
+                  setActivePresetRaw(null);
+                  commitParams(defaultDevelopParams(), "Reset toàn bộ");
+                  notify("Đã đưa ảnh về thông số gốc.");
+                }}
+                onCopySettings={() => {
+                  setClipboardParams(params);
+                  notify("Đã copy toàn bộ thông số Develop.");
+                }}
+                onPasteSettings={() => {
+                  if (!clipboardParams) return;
+                  commitParams({ ...clipboardParams, crop: params.crop }, "Paste Develop");
+                  notify("Đã dán thông số Develop.");
+                }}
+                hasClipboard={clipboardParams !== null}
+                builtinLuts={builtinLuts}
+                localLuts={localLuts}
+                onPickLutFile={async () => {
+                  const p = await api.pickLutFile();
+                  if (p) {
+                    commitParams({ ...params, lut_id: p, lut_intensity: 85 }, "Nhập 3D LUT");
+                    notify("Đã nạp file 3D LUT vào GPU.");
+                  }
+                }}
+                onExportCubeLut={async () => {
+                  const dst = await api.pickSavePath("T-Photo_Grade.cube", "cube");
+                  if (!dst) return;
+                  await api.exportGradeAsCubeLut(dst, activePhoto?.filename ?? "T-Photo LUT", params, 33);
+                  notify(`Đã xuất 33×33×33 .cube LUT: ${dst}`);
+                }}
+                onExportXmp={async () => {
+                  const dst = await api.pickSavePath("T-Photo_Preset.xmp", "xmp");
+                  if (!dst) return;
+                  await api.exportPresetToXmp(dst, "T-Photo Custom Grade", "T-Photo", params);
+                  notify(`Đã xuất Lightroom .xmp Preset: ${dst}`);
+                }}
+              />
+            )}
+          </div>
+
+          {showFilmstrip && (
+            <Filmstrip
+              photos={photos}
+              thumbnails={thumbnails}
+              activePhotoId={activePhotoId}
+              onSelectPhoto={(id) => {
+                const target = photos.find((p) => p.id === id);
+                if (target) openPhoto(target);
+              }}
+            />
+          )}
+        </div>
+      )}
+
+      {/* MODE 3: 18 ONE-CLICK PLUGINS LAB */}
+      {mode === "plugins" && (
+        <PluginsLabView
+          plugins={plugins}
+          hasActivePhoto={activePhoto !== null}
+          activePhotoName={activePhoto?.filename ?? null}
+          currentParams={params}
+          onRunPlugin={handleRunPlugin}
+          onRunColorMatch={handleRunColorMatch}
+          onInstallCustomPlugin={async (name, category, badge, desc) => {
+            const id = `user-${Date.now().toString(36)}`;
+            await api.installCustomPlugin({
+              id,
+              name,
+              category,
+              badge,
+              description: desc,
+              params,
+            });
+            const fresh = await api.listPlugins();
+            setPlugins(fresh);
+            notify(`Đã cài đặt Custom Plugin "${name}".`);
+          }}
+        />
+      )}
+
+      {/* MODE 4: AI DIRECTOR & NATIVE RUST MCP HUB */}
+      {mode === "ai-mcp" && (
+        <AiMcpHubView
+          activePhotoName={activePhoto?.filename ?? null}
+          analysis={analysis}
+          onRefreshAnalysis={() => {
+            if (activePhotoId) {
+              api.analyzeCatalogPhoto(activePhotoId, params).then(setAnalysis).catch(() => {});
+            }
+          }}
+          onRunAiPrompt={handleRunAiPrompt}
+          mcpInfo={mcpInfo}
+          onRefreshMcp={() => api.getMcpHubInfo().then(setMcpInfo).catch(() => {})}
+          onApplyPresetById={(pid) => {
+            const found = presets.find((p) => p.id === pid);
+            if (found) {
+              handleSelectPreset(found);
+              setMode("develop");
+            }
+          }}
+        />
+      )}
+
+      {/* Modals */}
+      <ExportModal
+        open={exportOpen}
+        batchCount={selectedIds.length > 1 ? selectedIds.length : 1}
+        defaultFilename={activePhoto?.filename ?? "photo.jpg"}
+        onClose={() => setExportOpen(false)}
+        onExportSingle={handleExportSingle}
+        onExportBatch={handleExportBatch}
+      />
+      <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+
+      {/* Subtle Floating Toast */}
+      {toast && (
+        <div
+          className="fixed bottom-16 right-5 z-50 px-4 py-2 rounded-xl text-xs font-medium glass-panel"
+          style={{ border: "1px solid var(--accent-soft-hover)", color: "var(--ink-1)" }}
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+};
