@@ -1,5 +1,12 @@
 // language: Rust, file: src-tauri/src/bridge.rs, target: macOS aarch64
-use crate::commands::load_cached_preview;
+use crate::batch_pipeline::{
+    apply_aspect_crop, execute_folder_batch_pipeline, list_brand_logos_sync, parse_aspect_ratio,
+    FolderBatchPipelineRequest,
+};
+use crate::commands::{
+    ai_generate_mask_sync, ai_remove_object_brush_sync, export_single_photo_sync,
+    import_photos_sync, load_cached_preview, restore_photo_original_source_sync,
+};
 use crate::AppState;
 use serde_json::{json, Value};
 use std::io::Read;
@@ -8,9 +15,15 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use tphoto_ai::direct_photo_edit;
-use tphoto_engine::{analyze_image, DevelopParams};
+use tphoto_engine::{
+    analyze_image, compute_auto_enhance, detect_horizon_and_smart_crop, AnnotationItem,
+    AnnotationKind, BrushStroke, CropTransform, DevelopParams, ExportColorSpace, ExportFormat,
+    ExportOptions, LogoOverlayParams,
+};
 use tphoto_plugins::{apply_any_plugin, list_all_plugins};
-use tphoto_presets::{builtin_presets, find_builtin_preset, load_lrtemplate_file, load_xmp_file};
+use tphoto_presets::{
+    builtin_presets, find_builtin_preset, load_lrtemplate_file, load_xmp_file, PhotoPreset,
+};
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:37421";
 pub const MAX_BRIDGE_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -310,10 +323,306 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
         );
     }
 
+    if action == "catalog_sync" {
+        let _ = app.emit(
+            "mcp-studio-ui-action",
+            json!({ "action": "catalog_sync", "payload": payload }),
+        );
+        return (200, json!({ "status": "ok", "action": "catalog_sync" }));
+    }
+
+    if action == "set_mode" {
+        let mode = payload["mode"].as_str().unwrap_or("develop");
+        let _ = app.emit(
+            "mcp-studio-ui-action",
+            json!({ "action": "set_mode", "mode": mode }),
+        );
+        return (
+            200,
+            json!({ "status": "ok", "action": "set_mode", "mode": mode }),
+        );
+    }
+
+    if action == "undo" || action == "redo" {
+        let _ = app.emit("mcp-studio-ui-action", json!({ "action": action }));
+        return (200, json!({ "status": "ok", "action": action }));
+    }
+
+    if action == "open_photo" {
+        let target = {
+            let Ok(db) = state.db.lock() else {
+                return (
+                    500,
+                    json!({ "status": "error", "message": "DB lock failed" }),
+                );
+            };
+            if let Some(pid) = payload["photo_id"].as_str() {
+                db.get_photo(pid).ok().flatten()
+            } else if let Some(fname) = payload["filename"].as_str() {
+                let low = fname.to_ascii_lowercase();
+                db.list_photos().ok().and_then(|v| {
+                    v.into_iter()
+                        .find(|p| p.filename.to_ascii_lowercase().contains(&low))
+                })
+            } else {
+                None
+            }
+        };
+        let Some(found) = target else {
+            return (
+                404,
+                json!({ "status": "error", "message": "Photo not found in catalog" }),
+            );
+        };
+        if let Ok(mut active) = state.active_photo_id.lock() {
+            *active = Some(found.id.clone());
+        }
+        let _ = app.emit(
+            "mcp-studio-ui-action",
+            json!({ "action": "open_photo", "photo_id": found.id }),
+        );
+        return (
+            200,
+            json!({
+                "status": "ok",
+                "action": "open_photo",
+                "photo_id": found.id,
+                "filename": found.filename
+            }),
+        );
+    }
+
+    if action == "import_photos" {
+        let paths: Vec<String> = payload["paths"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if paths.is_empty() {
+            return (
+                400,
+                json!({ "status": "error", "message": "Missing payload.paths array" }),
+            );
+        }
+        match import_photos_sync(state, &paths) {
+            Ok(imported) => {
+                let first_id = imported.first().map(|p| p.id.clone());
+                let _ = app.emit(
+                    "mcp-studio-ui-action",
+                    json!({
+                        "action": "catalog_sync",
+                        "payload": { "catalog_changed": true, "open_photo_id": first_id }
+                    }),
+                );
+                return (
+                    200,
+                    json!({
+                        "status": "ok",
+                        "action": "import_photos",
+                        "imported_count": imported.len(),
+                        "photos": imported.iter().map(|p| json!({"id": p.id, "filename": p.filename, "path": p.path})).collect::<Vec<_>>()
+                    }),
+                );
+            }
+            Err(e) => return (500, json!({ "status": "error", "message": e })),
+        }
+    }
+
+    if action == "run_folder_batch" {
+        let req: FolderBatchPipelineRequest = match serde_json::from_value(payload.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    400,
+                    json!({ "status": "error", "message": format!("Invalid FolderBatchPipelineRequest payload: {e}") }),
+                )
+            }
+        };
+        let app_for_emit = app.clone();
+        match execute_folder_batch_pipeline(&req, move |done, total, orig_name, final_filename| {
+            let _ = app_for_emit.emit(
+                "batch-pipeline-progress",
+                json!({
+                    "done": done,
+                    "total": total,
+                    "current_file": orig_name,
+                    "output_name": final_filename,
+                }),
+            );
+        }) {
+            Ok(res) => {
+                return (
+                    200,
+                    json!({ "status": "ok", "action": "run_folder_batch", "result": res }),
+                )
+            }
+            Err(e) => return (500, json!({ "status": "error", "message": e })),
+        }
+    }
+
     let photo = match resolve_target_photo(state, payload["photo_id"].as_str()) {
         Ok(p) => p,
         Err(msg) => return (404, json!({ "status": "error", "message": msg })),
     };
+
+    if action == "save_preset" {
+        let name = payload["name"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("MCP Preset");
+        let category = payload["category"].as_str().unwrap_or("User Presets");
+        let description = payload["description"].as_str().unwrap_or("");
+        let slug: String = name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let preset = PhotoPreset {
+            id: format!("user:{slug}-{}", &uuid::Uuid::new_v4().to_string()[..6]),
+            name: name.to_string(),
+            category: category.to_string(),
+            description: description.to_string(),
+            tags: vec!["custom".to_string(), "mcp".to_string()],
+            source: "user".to_string(),
+            favorite: true,
+            params: photo.develop.clone(),
+        };
+        if let Ok(db) = state.db.lock() {
+            if let Err(e) = db.save_user_preset(&preset) {
+                return (500, json!({ "status": "error", "message": e }));
+            }
+        }
+        let _ = app.emit(
+            "mcp-studio-ui-action",
+            json!({ "action": "catalog_sync", "payload": { "presets_changed": true } }),
+        );
+        return (
+            200,
+            json!({ "status": "ok", "action": "save_preset", "preset_id": preset.id, "name": preset.name }),
+        );
+    }
+
+    if action == "export_active" {
+        let Some(output_path) = payload["output_path"].as_str() else {
+            return (
+                400,
+                json!({ "status": "error", "message": "Missing payload.output_path" }),
+            );
+        };
+        let format = match payload["format"]
+            .as_str()
+            .unwrap_or("jpeg")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "png" => ExportFormat::Png,
+            "png16" => ExportFormat::Png16,
+            "webp" => ExportFormat::Webp,
+            "tiff" | "tif" => ExportFormat::Tiff,
+            "tiff16" => ExportFormat::Tiff16,
+            "heic" | "heif" => ExportFormat::Heic,
+            "avif" => ExportFormat::Avif,
+            "hdrjpeg" | "hdr" => ExportFormat::HdrJpeg,
+            _ => ExportFormat::Jpeg,
+        };
+        let color_space = match payload["color_space"]
+            .as_str()
+            .unwrap_or("srgb")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "display_p3" | "p3" => ExportColorSpace::DisplayP3,
+            "adobe_rgb" => ExportColorSpace::AdobeRgb,
+            "pro_photo_rgb" | "prophoto" => ExportColorSpace::ProPhotoRgb,
+            _ => ExportColorSpace::Srgb,
+        };
+        let opts = ExportOptions {
+            format,
+            quality: payload["quality"].as_u64().unwrap_or(94).clamp(1, 100) as u8,
+            max_edge: payload["max_edge"].as_u64().map(|v| v as u32),
+            upscale_2x: payload["upscale_2x"].as_bool().unwrap_or(false),
+            color_space,
+            strip_metadata: payload["strip_metadata"].as_bool().unwrap_or(false),
+            watermark_text: payload["watermark_text"].as_str().map(ToString::to_string),
+            source_path_for_metadata: None,
+        };
+        match export_single_photo_sync(state, &photo.id, &photo.develop, output_path, opts) {
+            Ok(out) => {
+                return (
+                    200,
+                    json!({ "status": "ok", "action": "export_active", "photo_id": photo.id, "output_path": out }),
+                )
+            }
+            Err(e) => return (500, json!({ "status": "error", "message": e })),
+        }
+    }
+
+    if action == "ai_remove_object_in_place" {
+        let mut strokes: Vec<BrushStroke> = payload
+            .get("strokes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        if strokes.is_empty() {
+            if let Some(boxes) = payload["boxes"].as_array() {
+                for b in boxes {
+                    if let Some(arr) = b.as_array() {
+                        if arr.len() >= 4 {
+                            let x = arr[0].as_f64().unwrap_or(0.5) as f32;
+                            let y = arr[1].as_f64().unwrap_or(0.5) as f32;
+                            let bw = arr[2].as_f64().unwrap_or(0.08) as f32;
+                            let bh = arr[3].as_f64().unwrap_or(0.08) as f32;
+                            let rad = (bw.min(bh) * 0.5).clamp(0.01, 0.2);
+                            strokes.push(BrushStroke {
+                                points: vec![
+                                    [x + bw * 0.25, y + bh * 0.5],
+                                    [x + bw * 0.75, y + bh * 0.5],
+                                ],
+                                radius: rad,
+                                feather: 0.25,
+                                flow: 1.0,
+                                erase: false,
+                                auto_mask: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let in_place = payload["in_place"].as_bool().unwrap_or(true);
+        match ai_remove_object_brush_sync(state, &photo.id, &strokes, in_place) {
+            Ok(updated) => {
+                let _ = app.emit(
+                    "mcp-studio-ui-action",
+                    json!({ "action": "photo_reloaded", "photo": updated }),
+                );
+                return (
+                    200,
+                    json!({ "status": "ok", "action": "ai_remove_object_in_place", "photo_id": updated.id, "path": updated.path }),
+                );
+            }
+            Err(e) => return (400, json!({ "status": "error", "message": e })),
+        }
+    }
+
+    if action == "restore_original" {
+        match restore_photo_original_source_sync(state, &photo.id) {
+            Ok(restored) => {
+                let _ = app.emit(
+                    "mcp-studio-ui-action",
+                    json!({ "action": "photo_reloaded", "photo": restored }),
+                );
+                return (
+                    200,
+                    json!({ "status": "ok", "action": "restore_original", "photo_id": restored.id, "path": restored.path }),
+                );
+            }
+            Err(e) => return (400, json!({ "status": "error", "message": e })),
+        }
+    }
 
     let (next_params, label, summary, upscale_2x): (DevelopParams, String, String, bool) =
         match action {
@@ -350,7 +659,8 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
                 let intensity = payload["intensity"].as_f64().unwrap_or(100.0) as f32;
                 let sample = load_cached_preview(state, &photo.id, &photo.path, 720).ok();
                 let res =
-                    match apply_any_plugin(plugin_id, &photo.develop, sample.as_ref(), intensity) {
+                    match apply_any_plugin(plugin_id, &photo.develop, sample.as_deref(), intensity)
+                    {
                         Ok(r) => r,
                         Err(e) => {
                             return (404, json!({ "status": "error", "message": e.to_string() }))
@@ -434,6 +744,219 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
                     suggestion.params,
                     format!("MCP AI: {}", prompt.chars().take(28).collect::<String>()),
                     suggestion.explanation,
+                    false,
+                )
+            }
+            "auto_enhance" => {
+                let sample = match load_cached_preview(state, &photo.id, &photo.path, 720) {
+                    Ok(im) => im,
+                    Err(e) => return (500, json!({ "status": "error", "message": e })),
+                };
+                let analysis = analyze_image(&sample);
+                let auto = compute_auto_enhance(&analysis);
+                let next = photo.develop.apply_look_preserving_crop(&auto, 100.0);
+                (
+                    next,
+                    "MCP AI Auto Enhance".to_string(),
+                    format!("AI Auto Enhanced {}", photo.filename),
+                    false,
+                )
+            }
+            "auto_straighten_crop" => {
+                let sample = match load_cached_preview(state, &photo.id, &photo.path, 640) {
+                    Ok(im) => im,
+                    Err(e) => return (500, json!({ "status": "error", "message": e })),
+                };
+                let s = detect_horizon_and_smart_crop(&sample);
+                let mut crop = CropTransform {
+                    left: s.crop_left,
+                    top: s.crop_top,
+                    right: s.crop_right,
+                    bottom: s.crop_bottom,
+                    straighten: s.straighten_deg,
+                    ..photo.develop.crop
+                };
+                if let Some(aspect) = parse_aspect_ratio(payload["aspect_ratio"].as_str()) {
+                    let [sx, sy, sw, sh] = s.saliency_rect;
+                    let focal = if sw > 0.02 && sh > 0.02 {
+                        Some((sx + sw * 0.5, sy + sh * 0.5))
+                    } else {
+                        None
+                    };
+                    crop = apply_aspect_crop(photo.width, photo.height, crop, aspect, focal);
+                }
+                let mut next = photo.develop.clone();
+                next.crop = crop;
+                (
+                    next,
+                    "MCP AI Auto Straighten & Crop".to_string(),
+                    format!(
+                        "Straightened ({:.1}°) & auto-cropped {}",
+                        s.straighten_deg, photo.filename
+                    ),
+                    false,
+                )
+            }
+            "ai_generate_mask" => {
+                let kind = payload["kind"].as_str().unwrap_or("subject");
+                let res = match ai_generate_mask_sync(state, &photo.id, kind) {
+                    Ok(r) => r,
+                    Err(e) => return (500, json!({ "status": "error", "message": e })),
+                };
+                let mut mask = res.mask;
+                if let Some(v) = payload["exposure"].as_f64() {
+                    mask.exposure = v as f32;
+                }
+                if let Some(v) = payload["contrast"].as_f64() {
+                    mask.contrast = v as f32;
+                }
+                if let Some(v) = payload["clarity"].as_f64() {
+                    mask.clarity = v as f32;
+                }
+                if let Some(v) = payload["saturation"].as_f64() {
+                    mask.saturation = v as f32;
+                }
+                if let Some(v) = payload["temp"]
+                    .as_f64()
+                    .or_else(|| payload["temperature"].as_f64())
+                {
+                    mask.temp = v as f32;
+                }
+                if let Some(v) = payload["sharpness"].as_f64() {
+                    mask.sharpness = v as f32;
+                }
+                let mask_name = mask.name.clone();
+                let mut next = photo.develop.clone();
+                next.masks.push(mask);
+                (
+                    next,
+                    format!("MCP Mask: {mask_name}"),
+                    format!("Generated {mask_name} on {}", photo.filename),
+                    false,
+                )
+            }
+            "add_markup" => {
+                let Some(arr) = payload["annotations"].as_array() else {
+                    return (
+                        400,
+                        json!({ "status": "error", "message": "Missing payload.annotations array" }),
+                    );
+                };
+                let mut next = photo.develop.clone();
+                if payload["replace_existing"].as_bool().unwrap_or(false) {
+                    next.annotations.clear();
+                }
+                let mut next_badge = next
+                    .annotations
+                    .iter()
+                    .filter(|a| a.kind == AnnotationKind::StepBadge)
+                    .map(|a| a.number)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                let mut added = 0usize;
+                for (idx, item) in arr.iter().enumerate() {
+                    let kind = match item["kind"]
+                        .as_str()
+                        .unwrap_or("arrow")
+                        .to_ascii_lowercase()
+                        .as_str()
+                    {
+                        "arrow" => AnnotationKind::Arrow,
+                        "step_badge" | "badge" | "number" => AnnotationKind::StepBadge,
+                        "blur_box" | "blur" => AnnotationKind::BlurBox,
+                        "mosaic_box" | "mosaic" => AnnotationKind::MosaicBox,
+                        "rect" | "rectangle" | "box" => AnnotationKind::Rect,
+                        "ellipse" | "circle" => AnnotationKind::Ellipse,
+                        "line" => AnnotationKind::Line,
+                        "text" | "label" => AnnotationKind::Text,
+                        _ => continue,
+                    };
+                    let x1 = (item["x1"].as_f64().unwrap_or(0.2) as f32).clamp(0.0, 1.0);
+                    let y1 = (item["y1"].as_f64().unwrap_or(0.2) as f32).clamp(0.0, 1.0);
+                    let x2 = (item["x2"].as_f64().unwrap_or(x1 as f64) as f32).clamp(0.0, 1.0);
+                    let y2 = (item["y2"].as_f64().unwrap_or(y1 as f64) as f32).clamp(0.0, 1.0);
+                    let num = if kind == AnnotationKind::StepBadge {
+                        let n = item["number"]
+                            .as_u64()
+                            .map(|v| v as u32)
+                            .unwrap_or(next_badge);
+                        next_badge = next_badge.max(n) + 1;
+                        n
+                    } else {
+                        1
+                    };
+                    next.annotations.push(AnnotationItem {
+                        id: format!("ann-live-{}-{idx}", chrono::Utc::now().timestamp_millis()),
+                        kind,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        color: item["color"].as_str().unwrap_or("#F43F5E").to_string(),
+                        bg_color: item["bg_color"].as_str().unwrap_or("#0F1116").to_string(),
+                        stroke_width: (item["stroke_width"].as_f64().unwrap_or(4.5) as f32)
+                            .clamp(1.0, 30.0),
+                        opacity: (item["opacity"].as_f64().unwrap_or(100.0) as f32)
+                            .clamp(0.0, 100.0),
+                        strength: (item["strength"].as_f64().unwrap_or(55.0) as f32)
+                            .clamp(5.0, 100.0),
+                        number: num,
+                        text: item["text"].as_str().unwrap_or("").to_string(),
+                        font_size: (item["font_size"].as_f64().unwrap_or(32.0) as f32)
+                            .clamp(8.0, 120.0),
+                        fill_opacity: (item["fill_opacity"].as_f64().unwrap_or(0.0) as f32)
+                            .clamp(0.0, 100.0),
+                        corner_radius: (item["corner_radius"].as_f64().unwrap_or(8.0) as f32)
+                            .clamp(0.0, 50.0),
+                        double_arrow: item["double_arrow"].as_bool().unwrap_or(false),
+                        visible: true,
+                    });
+                    added += 1;
+                }
+                (
+                    next,
+                    format!("MCP Markup (+{added})"),
+                    format!("Added {added} markup annotation(s) on {}", photo.filename),
+                    false,
+                )
+            }
+            "clear_markup" => {
+                let mut next = photo.develop.clone();
+                next.annotations.clear();
+                (
+                    next,
+                    "MCP Clear Markup".to_string(),
+                    format!("Cleared markup annotations on {}", photo.filename),
+                    false,
+                )
+            }
+            "set_logo" => {
+                let mut next = photo.develop.clone();
+                if payload["enabled"].as_bool() == Some(false) {
+                    next.logo_overlay.enabled = false;
+                } else {
+                    let mut logo: LogoOverlayParams = serde_json::from_value(payload.clone())
+                        .unwrap_or_else(|_| next.logo_overlay.clone());
+                    if !logo.logo_path.is_empty() && !Path::new(&logo.logo_path).exists() {
+                        let low = logo.logo_path.to_ascii_lowercase();
+                        if let Some(found) = list_brand_logos_sync(&state.data_dir)
+                            .into_iter()
+                            .find(|l| {
+                                l.id.to_ascii_lowercase() == low
+                                    || l.name.to_ascii_lowercase().contains(&low)
+                            })
+                        {
+                            logo.logo_path = found.path;
+                        }
+                    }
+                    logo.enabled = !logo.logo_path.is_empty();
+                    next.logo_overlay = logo;
+                }
+                (
+                    next,
+                    "MCP Brand Logo".to_string(),
+                    format!("Updated Brand Logo overlay on {}", photo.filename),
                     false,
                 )
             }

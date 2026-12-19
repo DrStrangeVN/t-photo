@@ -173,6 +173,47 @@ export const AiMcpHubView: React.FC<Props> = ({
     }
   };
 
+  const handleMuseEnableFullAccess = async () => {
+    setMuseBusy(true);
+    setMuseErr(null);
+    try {
+      const st = await api.updateMuseRemoteMcpConfig({ enabled: true, permission: "full" });
+      setMuseStatus(st);
+      const tokRes = await api.revealMuseRemoteMcpToken();
+      setMuseRevealedToken(tokRes.token);
+    } catch (err) {
+      setMuseErr(String(err));
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const handleCopyMuseFullConfig = async () => {
+    if (!museStatus) return;
+    try {
+      const tok = museRevealedToken ?? (await api.revealMuseRemoteMcpToken()).token;
+      setMuseRevealedToken(tok);
+      const cfg = JSON.stringify(
+        {
+          mcpServers: {
+            "t-photo-muse": {
+              url: museStatus.muse_mcp_url,
+              remoteUrl: museStatus.remote_url,
+              headers: {
+                Authorization: `Bearer ${tok}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      );
+      copyMuseText("muse-json", cfg);
+    } catch (err) {
+      setMuseErr(String(err));
+    }
+  };
+
   const copyMuseText = (key: string, text: string) => {
     navigator.clipboard.writeText(text).catch(() => {});
     setMuseCopiedKey(key);
@@ -847,6 +888,32 @@ export const AiMcpHubView: React.FC<Props> = ({
 
             {museStatus && (
               <div className="space-y-3">
+                {/* 1-Click Enable Full Access + Copy Muse Full Config */}
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={museBusy || (museStatus.enabled && museStatus.permission === "full")}
+                    onClick={handleMuseEnableFullAccess}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-55"
+                    style={{ background: "var(--accent)", color: "#FFFFFF" }}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    {museStatus.enabled && museStatus.permission === "full"
+                      ? `Muse Full Access Đang Bật (${museStatus.allowed_tool_count}/${museStatus.total_tool_count})`
+                      : `1-Click Bật Muse Full Access (${museStatus.total_tool_count}/${museStatus.total_tool_count} tools)`}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={museBusy}
+                    onClick={handleCopyMuseFullConfig}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                  >
+                    {museCopiedKey === "muse-json" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {museCopiedKey === "muse-json" ? "Đã copy Muse Config!" : "Copy Muse JSON Config"}
+                  </button>
+                </div>
+
                 {/* 3-tier Permission Selector */}
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between text-[11px]">
@@ -948,6 +1015,9 @@ export const AiMcpHubView: React.FC<Props> = ({
                   </div>
                   <div className="text-[10px] font-mono-num" style={{ color: "var(--ink-3)" }}>
                     Remote URL: {museStatus.remote_url}
+                  </div>
+                  <div className="text-[10px] font-mono-num pt-1" style={{ color: "var(--ink-3)" }}>
+                    Headless (khi đóng app): <code>t-photo-mcp --serve-muse --enable-full</code>
                   </div>
                 </div>
               </div>

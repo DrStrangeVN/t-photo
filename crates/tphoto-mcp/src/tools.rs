@@ -79,16 +79,85 @@ fn load_persisted_llm_config() -> Option<tphoto_ai::LlmConfig> {
     None
 }
 
+/// Fire-and-forget live studio sync notification (1.2s timeout, never blocks offline MCP calls).
+pub(crate) fn notify_live_bridge_async(action: &str, payload: Value) {
+    let Some(tok) = read_bridge_token() else {
+        return;
+    };
+    let action_owned = action.to_string();
+    std::thread::spawn(move || {
+        let body = json!({ "action": action_owned, "payload": payload });
+        let _ = ureq::post("http://127.0.0.1:37421/api/mcp/command")
+            .timeout(std::time::Duration::from_millis(1200))
+            .set("Authorization", &format!("Bearer {tok}"))
+            .send_json(body);
+    });
+}
+
+pub(crate) fn load_sqlite_user_presets() -> Vec<tphoto_presets::PhotoPreset> {
+    for dir in resolve_tphoto_data_dirs() {
+        let db_path = dir.join("catalog.sqlite3");
+        if !db_path.exists() {
+            continue;
+        }
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT id, name, category, description, tags_json, source, favorite, params_json
+                 FROM user_presets ORDER BY category ASC, name ASC",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, String>(7)?,
+                    ))
+                }) {
+                    let mut parsed = Vec::new();
+                    for (id, name, category, description, tags_json, source, fav, params_json) in
+                        rows.flatten()
+                    {
+                        if let Ok(params) = serde_json::from_str::<DevelopParams>(&params_json) {
+                            let tags: Vec<String> =
+                                serde_json::from_str(&tags_json).unwrap_or_default();
+                            parsed.push(tphoto_presets::PhotoPreset {
+                                id,
+                                name,
+                                category,
+                                description,
+                                tags,
+                                source,
+                                favorite: fav != 0,
+                                params,
+                            });
+                        }
+                    }
+                    return parsed;
+                }
+            }
+        }
+    }
+    Vec::new()
+}
+
 pub fn tool_definitions() -> Value {
     let mut base = match json!([
         {
             "name": "list_presets",
-            "description": "List T-Photo's 152 handcrafted pro presets across 19 categories (Instant Crisp, Fujifilm, Kodak, Vietnam Signature, Portrait, Cinematic, Landscape, Street, Food/Product, Wedding, B&W, Editorial, Medium Format, Golden Hour, Matte Analog, Night Neon, Aerial Drone, Sports Action, Documentary). Optional filter by category or keyword.",
+            "description": "List all T-Photo built-in handcrafted presets (152 across 19 categories) PLUS saved User presets and imported Adobe Lightroom/Camera Raw Mac presets from the local catalog. Optional filter by category, source ('builtin'|'user'|'adobe'), or keyword.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "category": { "type": "string", "description": "Optional category substring filter" },
-                    "query": { "type": "string", "description": "Optional name/tag search filter" }
+                    "query": { "type": "string", "description": "Optional name/tag search filter" },
+                    "source": { "type": "string", "description": "Optional filter: 'builtin', 'user', or 'adobe'" }
                 }
             }
         },
@@ -139,7 +208,7 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "develop_image",
-            "description": "Render an image using explicit Lightroom-compatible DevelopParams JSON (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Texture, Clarity, Dehaze, Vibrance, Saturation, ToneCurve, 8-ch HSL, 3-way ColorGrading, Calibration, Detail including SharpenRadius/Detail/Masking, Effects including ChromaticFix/VignetteRoundness/GrainRoughness/Halation/Orton, HealSpots, LocalMasks, Crop, and 3D LUTs including .cube/.3dl/.look).",
+            "description": "Render an image using explicit Lightroom-compatible DevelopParams JSON (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Temp, Tint, Texture, Clarity, Dehaze, Vibrance, Saturation, ToneCurve, 8-ch HSL, 3-way ColorGrading, PointColor, Calibration, Detail, Effects, FilmLab, EffectStack, HealSpots 64-spot, LocalMasks, Crop, 3D LUTs .cube/.3dl/.look, Visual Markup Annotations, and Brand PNG LogoOverlay).",
             "inputSchema": {
                 "type": "object",
                 "required": ["input_path", "output_path", "params"],
@@ -252,12 +321,38 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "studio_live_command",
-            "description": "Send a live command directly to a running T-Photo macOS desktop window via its local MCP bridge (127.0.0.1:37421): apply_preset, apply_plugin, set_params (supports partial nested merge), ai_prompt, reset, or get_state.",
+            "description": "Send a live command directly to a running T-Photo macOS desktop window via its local MCP bridge (127.0.0.1:37421). Supports full real-time studio control across 22 actions: get_state, apply_preset, apply_plugin, set_params (partial nested merge), ai_prompt, reset, open_photo, set_mode (library|develop|plugins|ai-mcp|batch_studio|export), import_photos, auto_enhance, auto_straighten_crop, ai_generate_mask, ai_remove_object_in_place, restore_original, add_markup, clear_markup, set_logo, save_preset, export_active, run_folder_batch, undo, redo.",
             "inputSchema": {
                 "type": "object",
                 "required": ["action"],
                 "properties": {
-                    "action": { "type": "string", "enum": ["get_state", "apply_preset", "apply_plugin", "set_params", "ai_prompt", "reset"] },
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "get_state",
+                            "apply_preset",
+                            "apply_plugin",
+                            "set_params",
+                            "ai_prompt",
+                            "reset",
+                            "open_photo",
+                            "set_mode",
+                            "import_photos",
+                            "auto_enhance",
+                            "auto_straighten_crop",
+                            "ai_generate_mask",
+                            "ai_remove_object_in_place",
+                            "restore_original",
+                            "add_markup",
+                            "clear_markup",
+                            "set_logo",
+                            "save_preset",
+                            "export_active",
+                            "run_folder_batch",
+                            "undo",
+                            "redo"
+                        ]
+                    },
                     "payload": { "type": "object" }
                 }
             }
@@ -267,6 +362,7 @@ pub fn tool_definitions() -> Value {
         _ => Vec::new(),
     };
     base.extend(crate::tools_v2::tool_definitions_v2());
+    base.extend(crate::tools_v3::tool_definitions_v3());
     Value::Array(base)
 }
 
@@ -318,9 +414,17 @@ pub(crate) fn resolve_preset_params(preset_ref: &str) -> Result<(String, Develop
         .map_err(|e| e.to_string())?;
         return Ok((loaded.name, loaded.params));
     }
-    find_builtin_preset(preset_ref)
-        .map(|pr| (pr.name, pr.params))
-        .ok_or_else(|| format!("Preset not found: {preset_ref}"))
+    if let Some(pr) = find_builtin_preset(preset_ref) {
+        return Ok((pr.name, pr.params));
+    }
+    let low = preset_ref.trim().to_ascii_lowercase();
+    if let Some(found) = load_sqlite_user_presets()
+        .into_iter()
+        .find(|pr| pr.id.to_ascii_lowercase() == low || pr.name.to_ascii_lowercase().contains(&low))
+    {
+        return Ok((found.name, found.params));
+    }
+    Err(format!("Preset not found: {preset_ref}"))
 }
 
 pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
@@ -328,12 +432,19 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "list_presets" => {
             let cat_filter = args["category"].as_str().map(|s| s.to_ascii_lowercase());
             let query = args["query"].as_str().map(|s| s.to_ascii_lowercase());
-            let items: Vec<Value> = builtin_presets()
+            let source_filter = args["source"].as_str().map(|s| s.to_ascii_lowercase());
+            let mut all = builtin_presets();
+            all.extend(load_sqlite_user_presets());
+            let items: Vec<Value> = all
                 .into_iter()
                 .filter(|p| {
                     let cat_ok = cat_filter
                         .as_ref()
                         .map(|c| p.category.to_ascii_lowercase().contains(c))
+                        .unwrap_or(true);
+                    let src_ok = source_filter
+                        .as_ref()
+                        .map(|sf| p.source.to_ascii_lowercase().contains(sf))
                         .unwrap_or(true);
                     let q_ok = query
                         .as_ref()
@@ -344,13 +455,14 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                                 || p.tags.iter().any(|t| t.to_ascii_lowercase().contains(q))
                         })
                         .unwrap_or(true);
-                    cat_ok && q_ok
+                    cat_ok && src_ok && q_ok
                 })
                 .map(|p| {
                     json!({
                         "id": p.id,
                         "name": p.name,
                         "category": p.category,
+                        "source": p.source,
                         "description": p.description,
                         "tags": p.tags,
                     })
@@ -715,7 +827,7 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
             let body = json!({ "action": action, "payload": payload });
             let mut req = ureq::post("http://127.0.0.1:37421/api/mcp/command")
-                .timeout(std::time::Duration::from_secs(10));
+                .timeout(std::time::Duration::from_secs(120));
             if let Some(tok) = read_bridge_token() {
                 req = req.set("Authorization", &format!("Bearer {tok}"));
             }
@@ -728,6 +840,9 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
         _ => {
             if let Some(res) = crate::tools_v2::call_tool_v2(name, args) {
+                return res;
+            }
+            if let Some(res) = crate::tools_v3::call_tool_v3(name, args) {
                 return res;
             }
             Err(format!("Unknown MCP tool: {name}"))

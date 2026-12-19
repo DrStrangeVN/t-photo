@@ -1,6 +1,6 @@
-# T-Photo v3.5 — Native Rust Apple Silicon Pro Photo Studio
+# T-Photo v3.6 — Native Rust Apple Silicon Pro Photo Studio
 
-> **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `CoreText` + `Apple Vision ANE`) with Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, Lightroom-Class Folder Batch Studio (Auto Straighten/Crop + Sample/Preset + Brand PNG Logo + Token Batch Rename), 3-Level Pyramid PatchMatch AI Object Removal & 64-Spot Smart Heal/Clone, Non-Destructive Visual Markup Studio (Arrows, Numbered Steps, Gaussian Blur, Mosaic, Shapes & Vietnamese UTF-8 CoreText), DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), and a native 30-tool Rust MCP 2.0 Server.**
+> **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `CoreText` + `Apple Vision ANE`) with Zero-Jank Async Architecture (`spawn_blocking` off-main-thread execution, zero-copy `Arc<RgbImage>` 256 MiB LRU cache, zero-base64 `asset://` previews, code-split frontend), Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, Lightroom-Class Folder Batch Studio, 3-Level Pyramid PatchMatch AI Object Removal & 64-Spot Smart Heal/Clone, Non-Destructive Visual Markup Studio & Brand PNG Logo Overlay, DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), and a full 40-tool Rust MCP 3.0 + Concurrent Muse Remote MCP Server.**
 
 ---
 
@@ -47,11 +47,13 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 - **Hardware MIDI Controller (`src/engine/midiController.ts`)**: Native **WebMIDI** support for Loupedeck / MIDI2LR / Behringer X-Touch controllers with CC 1–9 Develop knob bindings, live **MIDI Learn**, and Note C3–F3 Undo/Redo/Pick/Reject triggers.
 - **152 Built-in Presets + 24 Built-in Plugins + Open `.tplugin` SDK v1.0 (`crates/tphoto-plugins/src/sdk.rs`)**: Zero proprietary third-party files committed to git; 1-click import/export of `.xmp`, `.lrtemplate`, `.cube`, `.3dl`, `.look`, and open `.tplugin` JSON plugin bundles with custom sliders, Film Lab params, and Effect Stack layers.
 
-### 7. Native 30-Tool Rust MCP 2.0 Server (`t-photo-mcp`) & Hardened Live Bridge
-- **Bearer-Authenticated Live Bridge (`127.0.0.1:37421`)**: Enforces per-install `bridge.token` Bearer authentication (`401` on missing/invalid token), strict `Host`/`Origin` validation, and a `4 MB` payload cap.
-- **30 MCP 2.0 Tools** (JSON-RPC 2.0 over stdio, including native MCP `image` content blocks so AI agents visually inspect edits):
-  - **Core Develop & Presets (14):** `list_presets`, `list_plugins`, `analyze_image`, `apply_preset`, `apply_plugin`, `develop_image`, `ai_auto_enhance`, `ai_edit_by_prompt`, `import_xmp_preset`, `export_xmp_preset`, `export_cube_lut`, `batch_process`, `color_match`, `studio_live_command`
+### 7. Native 40-Tool Rust MCP 3.0 Server (`t-photo-mcp`), Concurrent Muse Remote MCP & 22-Action Live Bridge
+- **Bearer-Authenticated Live Bridge (`127.0.0.1:37421`)**: Enforces per-install `bridge.token` Bearer authentication (`401` on missing/invalid token), strict `Host`/`Origin` validation, `4 MB` payload cap, and **22 real-time Studio actions** (`get_state`, `apply_preset`, `apply_plugin`, `set_params`, `ai_prompt`, `reset`, `open_photo`, `set_mode`, `import_photos`, `auto_enhance`, `auto_straighten_crop`, `ai_generate_mask`, `ai_remove_object_in_place`, `restore_original`, `add_markup`, `clear_markup`, `set_logo`, `save_preset`, `export_active`, `run_folder_batch`, `undo`, `redo`).
+- **Concurrent Muse Remote MCP (`127.0.0.1:54834/muse/mcp`)**: Bounded multi-threaded Streamable HTTP (`2025-03-26`) server with 256-bit `0600` Bearer auth, Host/Origin allowlist, 3-tier permissions (`read_only` / `safe_control` / `full`), **1-Click Enable Full Access + Copy Muse JSON Config** in AI & MCP Hub, and headless CLI mode (`t-photo-mcp --serve-muse --enable-full`) when the desktop GUI is closed.
+- **40 MCP 3.0 Tools + 4 Live Resources** (`tphoto://presets/catalog`, `tphoto://plugins/catalog`, `tphoto://logos/catalog`, `tphoto://studio/state`):
+  - **Core Develop & Presets (14):** `list_presets` (built-in + SQLite user & Adobe presets), `list_plugins`, `analyze_image`, `apply_preset`, `apply_plugin`, `develop_image`, `ai_auto_enhance`, `ai_edit_by_prompt`, `import_xmp_preset`, `export_xmp_preset`, `export_cube_lut`, `batch_process`, `color_match`, `studio_live_command`
   - **MCP 2.0 Vision, Catalog, AI & T-Style (16):** `render_preview_image`, `compare_before_after_metrics`, `catalog_query`, `catalog_update_metadata`, `catalog_semantic_search`, `catalog_import_lrcat`, `ai_cull_folder`, `ai_create_mask`, `ai_remove_object`, `ai_match_look_nondestructive`, `train_personal_style`, `apply_personal_style`, `batch_smart_export`, `list_luts`, `apply_lut`, `ai_auto_horizon_crop`
+  - **MCP 3.0 Batch Studio, Brand Logo, Markup & Catalog Ops (10):** `batch_folder_pipeline`, `list_brand_logos`, `import_brand_logo`, `apply_logo_overlay`, `add_markup_annotations`, `clear_markup_annotations`, `save_custom_preset`, `catalog_import_photos`, `catalog_manage_collections`, `list_style_profiles`
 
 ```json
 {
@@ -69,7 +71,7 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 ## Build, Verification & Apple Silicon (`arm64`) Installation
 
 ```bash
-# 1. Verify formatting, strict Clippy lints, frontend build & all 55 workspace tests (incl. 21 Chrome WebGL2 parity cases)
+# 1. Verify formatting, strict Clippy lints, frontend build & all 60 workspace tests (incl. 21 Chrome WebGL2 parity cases)
 pnpm install
 pnpm run build
 cargo fmt --all -- --check

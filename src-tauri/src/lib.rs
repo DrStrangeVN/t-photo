@@ -17,55 +17,108 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, PhysicalPosition, WindowEvent};
 use tphoto_ai::LocalAiModelManager;
 
-/// Bounded LRU cache for decoded preview images (prevents thundering clear & RAM spikes).
+/// Zero-copy `Arc<RgbImage>` bounded LRU cache with both entry-count and RAM byte-budget limits.
 pub struct LruPreviewCache {
     capacity: usize,
+    max_bytes: usize,
+    current_bytes: usize,
     tick: u64,
-    entries: HashMap<String, (u64, RgbImage)>,
+    entries: HashMap<String, (u64, usize, Arc<RgbImage>)>,
 }
 
 impl LruPreviewCache {
+    /// Default 256 MiB RAM budget so large 40MP catalogs never bloat Unified Memory.
+    pub const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
     pub fn new(capacity: usize) -> Self {
+        Self::with_limits(capacity, Self::DEFAULT_MAX_BYTES)
+    }
+
+    pub fn with_limits(capacity: usize, max_bytes: usize) -> Self {
         Self {
             capacity: capacity.max(4),
+            max_bytes: max_bytes.max(4 * 1024 * 1024),
+            current_bytes: 0,
             tick: 0,
             entries: HashMap::new(),
         }
     }
 
-    pub fn get(&mut self, key: &str) -> Option<RgbImage> {
+    pub fn get(&mut self, key: &str) -> Option<Arc<RgbImage>> {
         self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
         if let Some(slot) = self.entries.get_mut(key) {
             slot.0 = t;
-            Some(slot.1.clone())
+            Some(Arc::clone(&slot.2))
         } else {
             None
         }
     }
 
-    pub fn insert(&mut self, key: String, img: RgbImage) {
+    pub fn insert(&mut self, key: String, img: RgbImage) -> Arc<RgbImage> {
+        let arc = Arc::new(img);
+        self.insert_arc(key, Arc::clone(&arc));
+        arc
+    }
+
+    pub fn insert_arc(&mut self, key: String, img: Arc<RgbImage>) {
         self.tick = self.tick.wrapping_add(1);
         let t = self.tick;
-        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+        let bytes = img.as_raw().len();
+        if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.capacity || self.current_bytes + bytes > self.max_bytes)
+        {
             if let Some(oldest_key) = self
                 .entries
                 .iter()
-                .min_by_key(|(_, (stamp, _))| *stamp)
+                .min_by_key(|(_, (stamp, _, _))| *stamp)
                 .map(|(k, _)| k.clone())
             {
-                self.entries.remove(&oldest_key);
+                if let Some((_, evicted_bytes, _)) = self.entries.remove(&oldest_key) {
+                    self.current_bytes = self.current_bytes.saturating_sub(evicted_bytes);
+                }
+            } else {
+                break;
             }
         }
-        self.entries.insert(key, (t, img));
+        self.current_bytes = self.current_bytes.saturating_add(bytes);
+        self.entries.insert(key, (t, bytes, img));
     }
 
     pub fn remove(&mut self, key: &str) {
-        self.entries.remove(key);
+        if let Some((_, old_bytes, _)) = self.entries.remove(key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        }
     }
 
     pub fn remove_matching(&mut self, needle: &str) {
-        self.entries.retain(|k, _| !k.contains(needle));
+        let mut remaining_bytes = 0usize;
+        self.entries.retain(|k, (_, bytes, _)| {
+            let keep = !k.contains(needle);
+            if keep {
+                remaining_bytes = remaining_bytes.saturating_add(*bytes);
+            }
+            keep
+        });
+        self.current_bytes = remaining_bytes;
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    #[cfg(test)]
+    pub fn current_bytes(&self) -> usize {
+        self.current_bytes
     }
 }
 
@@ -322,6 +375,7 @@ pub fn run() {
             commands::set_active_photo,
             commands::import_photos,
             commands::get_photo_preview,
+            commands::get_photo_preview_path,
             commands::render_processed_preview,
             commands::save_photo_develop,
             commands::update_photo_metadata,
@@ -408,5 +462,34 @@ pub fn run() {
 
     if let Err(err) = app_result {
         eprintln!("Error while running T-Photo: {err}");
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::LruPreviewCache;
+    use image::RgbImage;
+    use std::sync::Arc;
+
+    #[test]
+    fn lru_preview_cache_enforces_byte_budget_and_zero_copy_arc_hits() {
+        // 4 MiB floor budget, each 1024x512 RGB8 image is ~1.5 MiB -> fits at most 2 images
+        let mut cache = LruPreviewCache::with_limits(16, 4 * 1024 * 1024);
+        let a = cache.insert("a".to_string(), RgbImage::new(1024, 512));
+        let b = cache.insert("b".to_string(), RgbImage::new(1024, 512));
+        let hit_a = cache.get("a").expect("a present");
+        assert!(Arc::ptr_eq(&a, &hit_a));
+        assert_eq!(cache.len(), 2);
+
+        // Touching "a" made "b" oldest -> inserting "c" must evict "b" under the 4 MiB byte cap
+        let _c = cache.insert("c".to_string(), RgbImage::new(1024, 512));
+        assert!(cache.get("b").is_none());
+        assert!(cache.get("a").is_some());
+        assert!(cache.get("c").is_some());
+        assert!(cache.current_bytes() <= 4 * 1024 * 1024);
+        assert_eq!(Arc::strong_count(&b), 1);
+
+        cache.remove_matching("a");
+        assert_eq!(cache.len(), 1);
     }
 }

@@ -4,6 +4,7 @@
 pub mod remote_mcp;
 pub mod tools;
 pub mod tools_v2;
+pub mod tools_v3;
 
 #[cfg(test)]
 mod tests;
@@ -83,12 +84,22 @@ pub fn handle_mcp_request_with_permission(
                     "resources": [
                         {
                             "uri": "tphoto://presets/catalog",
-                            "name": "T-Photo 96 Pro Presets Catalog",
+                            "name": "T-Photo 152+ Built-in, User & Adobe Presets Catalog",
                             "mimeType": "application/json"
                         },
                         {
                             "uri": "tphoto://plugins/catalog",
-                            "name": "T-Photo 18 One-Click Plugins Catalog",
+                            "name": "T-Photo 24 One-Click Pro Plugins Catalog",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uri": "tphoto://logos/catalog",
+                            "name": "T-Photo Brand PNG Logo Library",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uri": "tphoto://studio/state",
+                            "name": "T-Photo Live Studio & Catalog Summary",
                             "mimeType": "application/json"
                         }
                     ]
@@ -99,12 +110,24 @@ pub fn handle_mcp_request_with_permission(
             let uri = req["params"]["uri"].as_str().unwrap_or("");
             let content = match uri {
                 "tphoto://presets/catalog" => {
-                    serde_json::to_string_pretty(&tphoto_presets::builtin_presets())
-                        .unwrap_or_else(|_| "[]".to_string())
+                    let mut all = tphoto_presets::builtin_presets();
+                    all.extend(tools::load_sqlite_user_presets());
+                    serde_json::to_string_pretty(&all).unwrap_or_else(|_| "[]".to_string())
                 }
                 "tphoto://plugins/catalog" => {
                     serde_json::to_string_pretty(&tphoto_plugins::list_all_plugins())
                         .unwrap_or_else(|_| "[]".to_string())
+                }
+                "tphoto://logos/catalog" => {
+                    serde_json::to_string_pretty(&tools_v3::list_saved_logos_json())
+                        .unwrap_or_else(|_| "[]".to_string())
+                }
+                "tphoto://studio/state" => {
+                    let val =
+                        tools::call_tool("studio_live_command", &json!({ "action": "get_state" }))
+                            .or_else(|_| tools::call_tool("catalog_query", &json!({ "limit": 50 })))
+                            .unwrap_or_else(|e| json!({ "status": "offline", "error": e }));
+                    serde_json::to_string_pretty(&val).unwrap_or_else(|_| "{}".to_string())
                 }
                 _ => {
                     return Some((

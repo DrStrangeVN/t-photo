@@ -293,57 +293,62 @@ fn collect_folder_photos(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Scan a local folder of photos for the Lightroom Folder Batch Pipeline.
+/// Scan a local folder of photos for the Lightroom Folder Batch Pipeline (non-blocking worker thread).
 #[tauri::command]
-pub fn scan_batch_folder(
+pub async fn scan_batch_folder(
     folder_path: String,
     recursive: Option<bool>,
 ) -> Result<BatchFolderScanResult, String> {
-    let dir = Path::new(&folder_path);
-    if !dir.exists() || !dir.is_dir() {
-        return Err(format!("Thư mục không tồn tại: {folder_path}"));
-    }
-    let mut found = Vec::new();
-    collect_folder_photos(dir, recursive.unwrap_or(false), &mut found);
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = Path::new(&folder_path);
+        if !dir.exists() || !dir.is_dir() {
+            return Err(format!("Thư mục không tồn tại: {folder_path}"));
+        }
+        let mut found = Vec::new();
+        collect_folder_photos(dir, recursive.unwrap_or(false), &mut found);
 
-    let files: Vec<BatchFolderScanItem> = found
-        .into_iter()
-        .map(|p| {
-            let filename = p
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("photo")
-                .to_string();
-            let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-            BatchFolderScanItem {
-                path: p.display().to_string(),
-                filename,
-                size_bytes,
-            }
+        let files: Vec<BatchFolderScanItem> = found
+            .into_iter()
+            .map(|p| {
+                let filename = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("photo")
+                    .to_string();
+                let size_bytes = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                BatchFolderScanItem {
+                    path: p.display().to_string(),
+                    filename,
+                    size_bytes,
+                }
+            })
+            .collect();
+
+        let folder_name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Batch")
+            .to_string();
+
+        Ok(BatchFolderScanResult {
+            folder_path,
+            folder_name,
+            total_count: files.len(),
+            files,
         })
-        .collect();
-
-    let folder_name = dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("Batch")
-        .to_string();
-
-    Ok(BatchFolderScanResult {
-        folder_path,
-        folder_name,
-        total_count: files.len(),
-        files,
     })
+    .await
+    .map_err(|e| format!("Batch scan task failed: {e}"))?
 }
 
-/// Execute the full Lightroom-style Folder Batch Pipeline in parallel (Rayon):
-/// Auto Straighten -> Auto Aspect Crop -> Sample Edit / Preset -> Optional AI Auto Enhance -> Brand Logo -> Batch Rename -> 32-bit ICC Export.
-#[tauri::command]
-pub fn run_folder_batch_pipeline(
-    app: AppHandle,
-    req: FolderBatchPipelineRequest,
-) -> Result<FolderBatchPipelineResult, String> {
+/// Core parallel Rayon Folder Batch Pipeline shared by both the Tauri Studio UI and the Live MCP Bridge.
+pub fn execute_folder_batch_pipeline<F>(
+    req: &FolderBatchPipelineRequest,
+    on_progress: F,
+) -> Result<FolderBatchPipelineResult, String>
+where
+    F: Fn(usize, usize, &str, &str) + Sync,
+{
     if req.source_paths.is_empty() {
         return Err("Chưa có ảnh nào để xử lý hàng loạt.".to_string());
     }
@@ -489,15 +494,7 @@ pub fn run_folder_batch_pipeline(
                 .map_err(|e| format!("{orig_name}: {e}"))?;
 
             let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            let _ = app.emit(
-                "batch-pipeline-progress",
-                json!({
-                    "done": done,
-                    "total": total,
-                    "current_file": orig_name,
-                    "output_name": final_filename,
-                }),
-            );
+            on_progress(done, total, &orig_name, &final_filename);
 
             Ok(out_path.display().to_string())
         })
@@ -516,29 +513,46 @@ pub fn run_folder_batch_pipeline(
         total,
         succeeded: outputs.len(),
         failed: errors.len(),
-        output_dir: req.output_dir,
+        output_dir: req.output_dir.clone(),
         outputs,
         errors,
     })
 }
 
-fn logos_dir(state: &AppState) -> PathBuf {
-    let dir = state.data_dir.join("logos");
+/// Execute the full Lightroom-style Folder Batch Pipeline in parallel (Rayon) off the UI thread.
+#[tauri::command]
+pub async fn run_folder_batch_pipeline(
+    app: AppHandle,
+    req: FolderBatchPipelineRequest,
+) -> Result<FolderBatchPipelineResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        execute_folder_batch_pipeline(&req, |done, total, orig_name, final_filename| {
+            let _ = app.emit(
+                "batch-pipeline-progress",
+                json!({
+                    "done": done,
+                    "total": total,
+                    "current_file": orig_name,
+                    "output_name": final_filename,
+                }),
+            );
+        })
+    })
+    .await
+    .map_err(|e| format!("Batch pipeline task failed: {e}"))?
+}
+
+fn logos_dir_path(data_dir: &Path) -> PathBuf {
+    let dir = data_dir.join("logos");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-/// Import a user PNG/WebP/JPG logo into the persistent Brand Logo library (`<data_dir>/logos/`).
-#[tauri::command]
-pub fn import_brand_logo(
-    source_path: String,
-    state: State<'_, Arc<AppState>>,
-) -> Result<BrandLogoItem, String> {
-    let src = Path::new(&source_path);
+pub fn import_brand_logo_sync(data_dir: &Path, source_path: &str) -> Result<BrandLogoItem, String> {
+    let src = Path::new(source_path);
     if !src.exists() || !src.is_file() {
         return Err(format!("Không tìm thấy tệp logo: {source_path}"));
     }
-    // Validate decodable image
     let decoded = image::open(src).map_err(|e| format!("Tệp logo không hợp lệ: {e}"))?;
     let width = decoded.width();
     let height = decoded.height();
@@ -556,7 +570,7 @@ pub fn import_brand_logo(
         safe_stem,
         chrono::Utc::now().timestamp_millis()
     );
-    let dst = logos_dir(&state).join(format!("{id}.{ext}"));
+    let dst = logos_dir_path(data_dir).join(format!("{id}.{ext}"));
     if ext == "png" || ext == "webp" || ext == "jpg" || ext == "jpeg" {
         fs::copy(src, &dst).map_err(|e| e.to_string())?;
     } else {
@@ -572,13 +586,11 @@ pub fn import_brand_logo(
     })
 }
 
-/// List all saved Brand Logos in `<data_dir>/logos/`.
-#[tauri::command]
-pub fn list_brand_logos(state: State<'_, Arc<AppState>>) -> Result<Vec<BrandLogoItem>, String> {
-    let dir = logos_dir(&state);
+pub fn list_brand_logos_sync(data_dir: &Path) -> Vec<BrandLogoItem> {
+    let dir = logos_dir_path(data_dir);
     let mut items = Vec::new();
     let Ok(entries) = fs::read_dir(&dir) else {
-        return Ok(items);
+        return items;
     };
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
@@ -613,13 +625,36 @@ pub fn list_brand_logos(state: State<'_, Arc<AppState>>) -> Result<Vec<BrandLogo
             height,
         });
     }
-    Ok(items)
+    items
+}
+
+/// Import a user PNG/WebP/JPG logo into the persistent Brand Logo library (`<data_dir>/logos/`).
+#[tauri::command]
+pub async fn import_brand_logo(
+    source_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BrandLogoItem, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || import_brand_logo_sync(&data_dir, &source_path))
+        .await
+        .map_err(|e| format!("Import logo failed: {e}"))?
+}
+
+/// List all saved Brand Logos in `<data_dir>/logos/`.
+#[tauri::command]
+pub async fn list_brand_logos(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<BrandLogoItem>, String> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(list_brand_logos_sync(&data_dir)))
+        .await
+        .map_err(|e| format!("List logos failed: {e}"))?
 }
 
 /// Delete a saved Brand Logo from `<data_dir>/logos/`.
 #[tauri::command]
 pub fn delete_brand_logo(logo_path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let dir = logos_dir(&state);
+    let dir = logos_dir_path(&state.data_dir);
     let target = Path::new(&logo_path);
     if target.starts_with(&dir) && target.exists() {
         fs::remove_file(target).map_err(|e| e.to_string())?;

@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::time::Instant;
 use tphoto_engine::analysis::{analyze_image, ImageAnalysis};
 use tphoto_engine::io::encode_jpeg_data_url;
-use tphoto_engine::params::{ColorWheel, CurvePoint, DevelopParams, HslChannels};
+use tphoto_engine::params::{
+    ColorWheel, CurvePoint, DevelopParams, EffectLayer, HslChannels, LogoOverlayParams,
+    PointColorSwatch,
+};
 use tphoto_engine::pipeline::{process_image, resize_fit};
 
 /// Optional external OpenAI-compatible LLM endpoint (supports local `agy-forge` 127.0.0.1:24180/v1, Ollama, OpenAI).
@@ -193,6 +196,34 @@ struct PartialEffects {
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
+struct PartialFilmLab {
+    enabled: Option<bool>,
+    cmy_cyan: Option<f32>,
+    cmy_magenta: Option<f32>,
+    cmy_yellow: Option<f32>,
+    print_density: Option<f32>,
+    film_compression: Option<f32>,
+    optical_bloom: Option<f32>,
+    rgb_silver_grain: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct PartialCrop {
+    left: Option<f32>,
+    top: Option<f32>,
+    right: Option<f32>,
+    bottom: Option<f32>,
+    straighten: Option<f32>,
+    rotate_90: Option<i32>,
+    flip_horizontal: Option<bool>,
+    flip_vertical: Option<bool>,
+    perspective_v: Option<f32>,
+    perspective_h: Option<f32>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
 struct LlmDevelopDelta {
     temperature: Option<f32>,
     tint: Option<f32>,
@@ -226,12 +257,18 @@ struct LlmDevelopDelta {
     grain_size: Option<f32>,
     grain_roughness: Option<f32>,
     black_and_white: Option<bool>,
+    linear_color_science: Option<bool>,
     detail: Option<PartialDetail>,
     effects: Option<PartialEffects>,
     hsl: Option<PartialHsl>,
     color_grading: Option<PartialColorGrading>,
     calibration: Option<PartialCalibration>,
     tone_curve: Option<PartialToneCurve>,
+    film_lab: Option<PartialFilmLab>,
+    effect_stack: Option<Vec<EffectLayer>>,
+    point_colors: Option<Vec<PointColorSwatch>>,
+    crop: Option<PartialCrop>,
+    logo_overlay: Option<LogoOverlayParams>,
     lut_id: Option<String>,
     lut_intensity: Option<f32>,
     recommended_preset_ids: Option<Vec<String>>,
@@ -597,7 +634,7 @@ fn call_openai_compatible_multimodal(
             "Respond ONLY with a compact JSON object (no markdown fences) containing Lightroom Develop fields to set:\n",
             "Basic: temperature (-100..100), tint (-100..100), exposure (-3..3), contrast (-100..100), highlights (-100..100), shadows (-100..100), whites (-100..100), blacks (-100..100), texture (-100..100), clarity (-100..100), dehaze (-100..100), vibrance (-100..100), saturation (-100..100), black_and_white (bool).\n",
             "Detail/Effects: sharpen_amount (0..120), sharpen_radius (0.5..3.0), sharpen_detail (0..100), sharpen_masking (0..100), noise_luminance (0..80), noise_color (0..80), skin_smooth (0..80), halation (0..80), orton_glow (0..60), fade (0..50), chromatic_fix (0..100), vignette_amount (-60..40), vignette_roundness (-100..100), grain_amount (0..50), grain_roughness (0..100).\n",
-            "Optional nested objects: hsl:{{hue,saturation,luminance:{{red,orange,yellow,green,aqua,blue,purple,magenta}}}}, color_grading:{{shadows,midtones,highlights,global:{{hue(0..360),saturation(0..100),luminance(-100..100)}}}}, calibration:{{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}}, tone_curve:{{highlights,lights,darks,shadows}}, lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional 1-3 ids ONLY from: {}), explanation (concise Vietnamese/English summary)."
+            "Optional nested objects: linear_color_science (bool), hsl:{{hue,saturation,luminance:{{red,orange,yellow,green,aqua,blue,purple,magenta}}}}, color_grading:{{shadows,midtones,highlights,global:{{hue(0..360),saturation(0..100),luminance(-100..100)}}}}, calibration:{{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}}, tone_curve:{{highlights,lights,darks,shadows}}, film_lab:{{enabled,cmy_cyan,cmy_magenta,cmy_yellow,print_density,film_compression,optical_bloom,rgb_silver_grain}}, crop:{{left,top,right,bottom,straighten,perspective_v,perspective_h}}, point_colors:[...], effect_stack:[...], lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional 1-3 ids ONLY from: {}), explanation (concise Vietnamese/English summary)."
         ),
         preset_list
     );
@@ -799,6 +836,76 @@ fn call_openai_compatible_multimodal(
     }
     if let Some(bw) = delta.black_and_white {
         next.black_and_white = bw;
+    }
+    if let Some(lin) = delta.linear_color_science {
+        next.linear_color_science = lin;
+    }
+    if let Some(fl) = delta.film_lab {
+        if let Some(v) = fl.enabled {
+            next.film_lab.enabled = v;
+        }
+        if let Some(v) = fl.cmy_cyan {
+            next.film_lab.cmy_cyan = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = fl.cmy_magenta {
+            next.film_lab.cmy_magenta = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = fl.cmy_yellow {
+            next.film_lab.cmy_yellow = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = fl.print_density {
+            next.film_lab.print_density = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = fl.film_compression {
+            next.film_lab.film_compression = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = fl.optical_bloom {
+            next.film_lab.optical_bloom = v.clamp(0.0, 100.0);
+        }
+        if let Some(v) = fl.rgb_silver_grain {
+            next.film_lab.rgb_silver_grain = v.clamp(0.0, 100.0);
+        }
+    }
+    if let Some(layers) = delta.effect_stack {
+        next.effect_stack = layers;
+    }
+    if let Some(swatches) = delta.point_colors {
+        next.point_colors = swatches;
+    }
+    if let Some(cr) = delta.crop {
+        if let Some(v) = cr.left {
+            next.crop.left = v.clamp(0.0, 0.95);
+        }
+        if let Some(v) = cr.top {
+            next.crop.top = v.clamp(0.0, 0.95);
+        }
+        if let Some(v) = cr.right {
+            next.crop.right = v.clamp(next.crop.left + 0.05, 1.0);
+        }
+        if let Some(v) = cr.bottom {
+            next.crop.bottom = v.clamp(next.crop.top + 0.05, 1.0);
+        }
+        if let Some(v) = cr.straighten {
+            next.crop.straighten = v.clamp(-45.0, 45.0);
+        }
+        if let Some(v) = cr.rotate_90 {
+            next.crop.rotate_90 = v.rem_euclid(4);
+        }
+        if let Some(v) = cr.flip_horizontal {
+            next.crop.flip_horizontal = v;
+        }
+        if let Some(v) = cr.flip_vertical {
+            next.crop.flip_vertical = v;
+        }
+        if let Some(v) = cr.perspective_v {
+            next.crop.perspective_v = v.clamp(-100.0, 100.0);
+        }
+        if let Some(v) = cr.perspective_h {
+            next.crop.perspective_h = v.clamp(-100.0, 100.0);
+        }
+    }
+    if let Some(logo) = delta.logo_overlay {
+        next.logo_overlay = logo;
     }
 
     if let Some(hsl) = delta.hsl {

@@ -40,6 +40,20 @@ fn resolve_catalog_db_path() -> Result<PathBuf, String> {
     Ok(first.join("catalog.sqlite3"))
 }
 
+pub(crate) fn open_catalog_rw_pub() -> Result<Connection, String> {
+    open_catalog_rw()
+}
+
+pub(crate) fn resolve_disk_path_pub(stored_path: &str) -> &str {
+    resolve_disk_path(stored_path)
+}
+
+pub(crate) fn resolve_source_path_and_develop_pub(
+    args: &Value,
+) -> Result<(PathBuf, Option<DevelopParams>), String> {
+    resolve_source_path_and_develop(args)
+}
+
 fn open_catalog_rw() -> Result<Connection, String> {
     let db_path = resolve_catalog_db_path()?;
     let conn = Connection::open(&db_path).map_err(|e| format!("Open catalog DB failed: {e}"))?;
@@ -582,6 +596,10 @@ fn handle_catalog_update(args: &Value) -> Result<Value, String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    crate::tools::notify_live_bridge_async(
+        "catalog_sync",
+        json!({ "photo_id": photo_id, "catalog_changed": true }),
+    );
     Ok(json!({ "status": "ok", "photo_id": photo_id }))
 }
 

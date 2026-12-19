@@ -79,6 +79,8 @@ export const MarkupOverlayLayer: React.FC<OverlayProps> = ({
   hideOverlays = false,
 }) => {
   const redactCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scratchCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const blurCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const visibleItems = hideOverlays ? [] : annotations.filter((a) => a.visible);
   const redactionItems = visibleItems.filter(
     (a) => a.kind === "blur_box" || a.kind === "mosaic_box",
@@ -133,25 +135,49 @@ export const MarkupOverlayLayer: React.FC<OverlayProps> = ({
       ctx.clip();
 
       if (item.kind === "blur_box") {
+        // ROI-only padded Gaussian blur (never blurs the full WebGL canvas outside this redaction box!)
         const blurPx = Math.max(4, Math.round((item.strength / 100) * shortEdge * 0.055));
-        ctx.filter = `blur(${blurPx}px)`;
-        // Draw slightly oversized source to avoid dark vignette bleed on clipped edges
-        ctx.drawImage(glCanvas, 0, 0, cw, ch);
-        ctx.filter = "none";
+        const pad = Math.min(48, blurPx * 2);
+        const rx0 = Math.max(0, Math.floor(bx - pad));
+        const ry0 = Math.max(0, Math.floor(by - pad));
+        const rx1 = Math.min(cw, Math.ceil(bx + bw + pad));
+        const ry1 = Math.min(ch, Math.ceil(by + bh + pad));
+        const rw = Math.max(1, rx1 - rx0);
+        const rh = Math.max(1, ry1 - ry0);
+        const bcan = blurCanvasRef.current ?? (blurCanvasRef.current = document.createElement("canvas"));
+        if (bcan.width !== rw || bcan.height !== rh) {
+          bcan.width = rw;
+          bcan.height = rh;
+        }
+        const bctx = bcan.getContext("2d");
+        if (bctx) {
+          bctx.clearRect(0, 0, rw, rh);
+          bctx.filter = `blur(${blurPx}px)`;
+          const sx = (rx0 / cw) * glCanvas.width;
+          const sy = (ry0 / ch) * glCanvas.height;
+          const srcW = (rw / cw) * glCanvas.width;
+          const srcH = (rh / ch) * glCanvas.height;
+          bctx.drawImage(glCanvas, sx, sy, srcW, srcH, 0, 0, rw, rh);
+          bctx.filter = "none";
+          ctx.drawImage(bcan, rx0, ry0, rw, rh);
+        }
       } else {
-        // Real Mosaic Pixelation via crisp nearest-neighbor downsample -> upsample
+        // Real Mosaic Pixelation via reused offscreen canvas (zero per-frame DOM canvas allocation!)
         const block = Math.max(4, Math.round((item.strength / 100) * shortEdge * 0.045));
         const sw = Math.max(1, Math.round(bw / block));
         const sh = Math.max(1, Math.round(bh / block));
-        const tmp = document.createElement("canvas");
-        tmp.width = sw;
-        tmp.height = sh;
+        const tmp = scratchCanvasRef.current ?? (scratchCanvasRef.current = document.createElement("canvas"));
+        if (tmp.width !== sw || tmp.height !== sh) {
+          tmp.width = sw;
+          tmp.height = sh;
+        }
         const tctx = tmp.getContext("2d");
         if (tctx) {
           const sx = (bx / cw) * glCanvas.width;
           const sy = (by / ch) * glCanvas.height;
           const srcW = (bw / cw) * glCanvas.width;
           const srcH = (bh / ch) * glCanvas.height;
+          tctx.clearRect(0, 0, sw, sh);
           tctx.imageSmoothingEnabled = true;
           tctx.drawImage(glCanvas, sx, sy, srcW, srcH, 0, 0, sw, sh);
           ctx.imageSmoothingEnabled = false;

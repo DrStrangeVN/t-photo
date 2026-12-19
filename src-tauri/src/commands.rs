@@ -51,6 +51,15 @@ pub struct PreviewPayload {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewPathPayload {
+    pub photo_id: String,
+    pub file_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub modified_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LutTexturePayload {
     pub id: String,
     pub title: String,
@@ -138,20 +147,25 @@ fn write_cache_jpeg(img: &image::RgbImage, path: &Path, quality: u8) {
     }
 }
 
-/// Shared 2-level LRU RAM + persistent Disk Pyramid cache (320px thumb + 2048px preview).
+/// Shared 2-level zero-copy `Arc<RgbImage>` LRU RAM + persistent Disk Pyramid cache (320px thumb + 2048px preview).
 pub fn load_cached_preview(
     state: &AppState,
     photo_id: &str,
     path: &str,
     max_edge: u32,
-) -> Result<image::RgbImage, String> {
+) -> Result<Arc<image::RgbImage>, String> {
     let disk_src = Path::new(resolve_disk_path(path));
     // Fast path for grid thumbnails (<= 360px): serve straight from 320px disk thumb without decoding full RAW!
     if max_edge <= 360 {
         let thumb_path = disk_cache_file(state, "thumbs", photo_id);
         if cache_is_fresh(&thumb_path, disk_src) {
             if let Ok(dyn_img) = image::open(&thumb_path) {
-                return Ok(resize_fit(&dyn_img.to_rgb8(), max_edge));
+                let rgb = dyn_img.to_rgb8();
+                return Ok(Arc::new(if rgb.width().max(rgb.height()) <= max_edge {
+                    rgb
+                } else {
+                    resize_fit(&rgb, max_edge)
+                }));
             }
         }
     }
@@ -161,7 +175,7 @@ pub fn load_cached_preview(
         .lock()
         .ok()
         .and_then(|mut c| c.get(photo_id));
-    let base = if let Some(img) = cached {
+    let base: Arc<image::RgbImage> = if let Some(img) = cached {
         img
     } else {
         let prev_path = disk_cache_file(state, "previews", photo_id);
@@ -182,15 +196,20 @@ pub fn load_cached_preview(
             write_cache_jpeg(&thumb, &disk_cache_file(state, "thumbs", photo_id), 82);
             w
         };
+        let arc = Arc::new(working);
         if let Ok(mut cache) = state.preview_cache.lock() {
-            cache.insert(photo_id.to_string(), working.clone());
+            cache.insert_arc(photo_id.to_string(), Arc::clone(&arc));
         }
-        working
+        arc
     };
-    Ok(resize_fit(&base, max_edge))
+    if base.width().max(base.height()) <= max_edge {
+        Ok(base)
+    } else {
+        Ok(Arc::new(resize_fit(&base, max_edge)))
+    }
 }
 
-fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, String> {
+pub(crate) fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, String> {
     if !path.exists() || !path.is_file() {
         return Err(format!("File not found: {}", path.display()));
     }
@@ -291,10 +310,9 @@ fn collect_photos_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-#[tauri::command]
-pub fn import_photos(
-    paths: Vec<String>,
-    state: State<'_, Arc<AppState>>,
+pub(crate) fn import_photos_sync(
+    state: &AppState,
+    paths: &[String],
 ) -> Result<Vec<CatalogPhoto>, String> {
     let mut expanded: Vec<PathBuf> = Vec::new();
     for raw in paths {
@@ -308,7 +326,7 @@ pub fn import_photos(
 
     let mut imported = Vec::new();
     for path in expanded {
-        if let Ok(photo) = import_single_path(&state, &path) {
+        if let Ok(photo) = import_single_path(state, &path) {
             imported.push(photo);
         }
     }
@@ -316,72 +334,149 @@ pub fn import_photos(
 }
 
 #[tauri::command]
-pub fn get_photo_preview(
+pub async fn import_photos(
+    paths: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<CatalogPhoto>, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || import_photos_sync(&app_state, &paths))
+        .await
+        .map_err(|e| format!("Import task failed: {e}"))?
+}
+
+/// Ensure 2048px disk preview exists and return its local path + mtime for zero-base64 `asset://` streaming.
+#[tauri::command]
+pub async fn get_photo_preview_path(
+    photo_id: String,
+    max_edge: Option<u32>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PreviewPathPayload, String> {
+    let app_state = state.inner().clone();
+    let target_edge = max_edge.unwrap_or(2048).clamp(480, 2600);
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let disk_src = Path::new(resolve_disk_path(&photo.path));
+        let prev_path = disk_cache_file(&app_state, "previews", &photo_id);
+        let (width, height) = if cache_is_fresh(&prev_path, disk_src) {
+            probe_image_dimensions(&prev_path).unwrap_or((photo.width, photo.height))
+        } else {
+            let img = load_cached_preview(&app_state, &photo_id, &photo.path, target_edge)?;
+            if !prev_path.exists() {
+                write_cache_jpeg(&img, &prev_path, 92);
+            }
+            (img.width(), img.height())
+        };
+        let modified_ms = fs::metadata(&prev_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Ok(PreviewPathPayload {
+            photo_id,
+            file_path: prev_path.display().to_string(),
+            width,
+            height,
+            modified_ms,
+        })
+    })
+    .await
+    .map_err(|e| format!("Preview path task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn get_photo_preview(
     photo_id: String,
     max_edge: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PreviewPayload, String> {
-    let target_edge = max_edge.unwrap_or(1600).clamp(160, 2600);
-    let photo_path = {
-        let cached = state
-            .preview_cache
-            .lock()
-            .ok()
-            .and_then(|mut c| c.get(&photo_id));
-        if let Some(img) = cached {
-            let resized = resize_fit(&img, target_edge);
-            let quality = if target_edge <= 480 { 82 } else { 91 };
-            let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
-            return Ok(PreviewPayload {
-                photo_id,
-                data_url,
-                width: resized.width(),
-                height: resized.height(),
-            });
-        }
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-            .path
-    };
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let target_edge = max_edge.unwrap_or(1600).clamp(160, 2600);
+        let photo_path = {
+            let cached = app_state
+                .preview_cache
+                .lock()
+                .ok()
+                .and_then(|mut c| c.get(&photo_id));
+            if let Some(img) = cached {
+                let quality = if target_edge <= 480 { 82 } else { 91 };
+                let (w, h, data_url) = if img.width().max(img.height()) <= target_edge {
+                    (
+                        img.width(),
+                        img.height(),
+                        encode_jpeg_data_url(&img, quality).map_err(|e| e.to_string())?,
+                    )
+                } else {
+                    let resized = resize_fit(&img, target_edge);
+                    (
+                        resized.width(),
+                        resized.height(),
+                        encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?,
+                    )
+                };
+                return Ok(PreviewPayload {
+                    photo_id,
+                    data_url,
+                    width: w,
+                    height: h,
+                });
+            }
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+                .path
+        };
 
-    let resized = load_cached_preview(&state, &photo_id, &photo_path, target_edge)?;
-    let quality = if target_edge <= 480 { 82 } else { 91 };
-    let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
-    Ok(PreviewPayload {
-        photo_id,
-        data_url,
-        width: resized.width(),
-        height: resized.height(),
+        let resized = load_cached_preview(&app_state, &photo_id, &photo_path, target_edge)?;
+        let quality = if target_edge <= 480 { 82 } else { 91 };
+        let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
+        Ok(PreviewPayload {
+            photo_id,
+            data_url,
+            width: resized.width(),
+            height: resized.height(),
+        })
     })
+    .await
+    .map_err(|e| format!("Preview task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn render_processed_preview(
+pub async fn render_processed_preview(
     photo_id: String,
     params: DevelopParams,
     max_edge: Option<u32>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PreviewPayload, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let working = load_cached_preview(
-        &state,
-        &photo_id,
-        &photo.path,
-        max_edge.unwrap_or(1400).clamp(240, 2400),
-    )?;
-    let rendered = process_image(&working, &params).map_err(|e| e.to_string())?;
-    let data_url = encode_jpeg_data_url(&rendered, 92).map_err(|e| e.to_string())?;
-    Ok(PreviewPayload {
-        photo_id,
-        data_url,
-        width: rendered.width(),
-        height: rendered.height(),
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let working = load_cached_preview(
+            &app_state,
+            &photo_id,
+            &photo.path,
+            max_edge.unwrap_or(1400).clamp(240, 2400),
+        )?;
+        let rendered = process_image(&working, &params).map_err(|e| e.to_string())?;
+        let data_url = encode_jpeg_data_url(&rendered, 92).map_err(|e| e.to_string())?;
+        Ok(PreviewPayload {
+            photo_id,
+            data_url,
+            width: rendered.width(),
+            height: rendered.height(),
+        })
     })
+    .await
+    .map_err(|e| format!("Render preview task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -444,40 +539,50 @@ pub fn sync_develop_to_photos(
 }
 
 #[tauri::command]
-pub fn analyze_catalog_photo(
+pub async fn analyze_catalog_photo(
     photo_id: String,
     params: Option<DevelopParams>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<ImageAnalysis, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let sample = load_cached_preview(&state, &photo_id, &photo.path, 720)?;
-    let target = if let Some(p) = params {
-        process_image(&sample, &p).map_err(|e| e.to_string())?
-    } else {
-        sample
-    };
-    Ok(analyze_image(&target))
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let sample = load_cached_preview(&app_state, &photo_id, &photo.path, 720)?;
+        if let Some(p) = params {
+            let target = process_image(&sample, &p).map_err(|e| e.to_string())?;
+            Ok(analyze_image(&target))
+        } else {
+            Ok(analyze_image(&sample))
+        }
+    })
+    .await
+    .map_err(|e| format!("Analyze task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn compute_photo_auto_enhance(
+pub async fn compute_photo_auto_enhance(
     photo_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DevelopParams, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let sample = load_cached_preview(&state, &photo_id, &photo.path, 720)?;
-    let analysis = analyze_image(&sample);
-    let mut auto = compute_auto_enhance(&analysis);
-    auto.crop = photo.develop.crop;
-    Ok(auto)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let sample = load_cached_preview(&app_state, &photo_id, &photo.path, 720)?;
+        let analysis = analyze_image(&sample);
+        let mut auto = compute_auto_enhance(&analysis);
+        auto.crop = photo.develop.crop;
+        Ok(auto)
+    })
+    .await
+    .map_err(|e| format!("Auto enhance task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -654,46 +759,54 @@ pub fn list_builtin_luts() -> Vec<BuiltinLutInfo> {
 }
 
 #[tauri::command]
-pub fn load_lut_texture(lut_id: String) -> Result<LutTexturePayload, String> {
-    let lut = resolve_lut(&lut_id).map_err(|e| e.to_string())?;
-    let mut rgb_u8 = Vec::with_capacity(lut.data.len() * 3);
-    let mut rgb_f32 = Vec::with_capacity(lut.data.len() * 3);
-    for px in &lut.data {
-        let r = px[0].clamp(0.0, 1.0);
-        let g = px[1].clamp(0.0, 1.0);
-        let b = px[2].clamp(0.0, 1.0);
-        rgb_u8.push((r * 255.0).round() as u8);
-        rgb_u8.push((g * 255.0).round() as u8);
-        rgb_u8.push((b * 255.0).round() as u8);
-        rgb_f32.push(r);
-        rgb_f32.push(g);
-        rgb_f32.push(b);
-    }
-    Ok(LutTexturePayload {
-        id: lut_id,
-        title: lut.title,
-        size: lut.size,
-        rgb_u8,
-        rgb_f32,
+pub async fn load_lut_texture(lut_id: String) -> Result<LutTexturePayload, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let lut = resolve_lut(&lut_id).map_err(|e| e.to_string())?;
+        let mut rgb_u8 = Vec::with_capacity(lut.data.len() * 3);
+        let mut rgb_f32 = Vec::with_capacity(lut.data.len() * 3);
+        for px in &lut.data {
+            let r = px[0].clamp(0.0, 1.0);
+            let g = px[1].clamp(0.0, 1.0);
+            let b = px[2].clamp(0.0, 1.0);
+            rgb_u8.push((r * 255.0).round() as u8);
+            rgb_u8.push((g * 255.0).round() as u8);
+            rgb_u8.push((b * 255.0).round() as u8);
+            rgb_f32.push(r);
+            rgb_f32.push(g);
+            rgb_f32.push(b);
+        }
+        Ok(LutTexturePayload {
+            id: lut_id,
+            title: lut.title,
+            size: lut.size,
+            rgb_u8,
+            rgb_f32,
+        })
     })
+    .await
+    .map_err(|e| format!("Load LUT task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn export_grade_as_cube_lut(
+pub async fn export_grade_as_cube_lut(
     output_path: String,
     title: String,
     params: DevelopParams,
     size: Option<usize>,
 ) -> Result<String, String> {
-    let lut = Lut3D::bake_from_params(&params, title, size.unwrap_or(33));
-    let text = lut.to_cube_string();
-    if let Some(parent) = Path::new(&output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let lut = Lut3D::bake_from_params(&params, title, size.unwrap_or(33));
+        let text = lut.to_cube_string();
+        if let Some(parent) = Path::new(&output_path).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
         }
-    }
-    fs::write(&output_path, text).map_err(|e| e.to_string())?;
-    Ok(output_path)
+        fs::write(&output_path, text).map_err(|e| e.to_string())?;
+        Ok(output_path)
+    })
+    .await
+    .map_err(|e| format!("Export LUT task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -702,52 +815,62 @@ pub fn list_plugins() -> Vec<PluginInfo> {
 }
 
 #[tauri::command]
-pub fn run_plugin(
+pub async fn run_plugin(
     photo_id: String,
     plugin_id: String,
     base_params: DevelopParams,
     intensity: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PluginApplyResult, String> {
-    let photo_path = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?.map(|p| p.path)
-    };
-    let img_opt = photo_path
-        .as_deref()
-        .and_then(|p| load_cached_preview(&state, &photo_id, p, 720).ok());
-    apply_any_plugin(&plugin_id, &base_params, img_opt.as_ref(), intensity)
-        .map_err(|e| e.to_string())
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo_path = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?.map(|p| p.path)
+        };
+        let img_opt = photo_path
+            .as_deref()
+            .and_then(|p| load_cached_preview(&app_state, &photo_id, p, 720).ok());
+        apply_any_plugin(&plugin_id, &base_params, img_opt.as_deref(), intensity)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Plugin task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn run_color_match_export(
+pub async fn run_color_match_export(
     photo_id: String,
     reference_path: String,
     strength: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CatalogPhoto, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let target = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-    let reference = load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?;
-    let matched = color_match_lab(&target, &reference, strength).map_err(|e| e.to_string())?;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let target = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
+        let reference = load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?;
+        let matched = color_match_lab(&target, &reference, strength).map_err(|e| e.to_string())?;
 
-    let out_dir = state.data_dir.join("color-matched");
-    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
-    let stem = Path::new(&photo.filename)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("photo");
-    let out_path = out_dir.join(format!(
-        "{stem}_colormatch_{}.jpg",
-        &uuid::Uuid::new_v4().to_string()[..6]
-    ));
-    export_image(&matched, &out_path, &ExportOptions::default()).map_err(|e| e.to_string())?;
-    import_single_path(&state, &out_path)
+        let out_dir = app_state.data_dir.join("color-matched");
+        fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let stem = Path::new(&photo.filename)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("photo");
+        let out_path = out_dir.join(format!(
+            "{stem}_colormatch_{}.jpg",
+            &uuid::Uuid::new_v4().to_string()[..6]
+        ));
+        export_image(&matched, &out_path, &ExportOptions::default()).map_err(|e| e.to_string())?;
+        import_single_path(&app_state, &out_path)
+    })
+    .await
+    .map_err(|e| format!("Color match task failed: {e}"))?
 }
 
 #[tauri::command]
@@ -821,33 +944,48 @@ fn save_merged_derivative(
 }
 
 #[tauri::command]
-pub fn merge_hdr_photos(
+pub async fn merge_hdr_photos(
     photo_ids: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CatalogPhoto, String> {
-    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
-    let merged = merge_hdr_exposure_fusion(&imgs).map_err(|e| e.to_string())?;
-    save_merged_derivative(&merged, &stem, "HDR", &state)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &app_state)?;
+        let merged = merge_hdr_exposure_fusion(&imgs).map_err(|e| e.to_string())?;
+        save_merged_derivative(&merged, &stem, "HDR", &app_state)
+    })
+    .await
+    .map_err(|e| format!("HDR merge task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn stitch_panorama_photos(
+pub async fn stitch_panorama_photos(
     photo_ids: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CatalogPhoto, String> {
-    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
-    let merged = stitch_panorama_horizontal(&imgs).map_err(|e| e.to_string())?;
-    save_merged_derivative(&merged, &stem, "Pano", &state)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &app_state)?;
+        let merged = stitch_panorama_horizontal(&imgs).map_err(|e| e.to_string())?;
+        save_merged_derivative(&merged, &stem, "Pano", &app_state)
+    })
+    .await
+    .map_err(|e| format!("Panorama stitch task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn merge_focus_stack_photos(
+pub async fn merge_focus_stack_photos(
     photo_ids: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CatalogPhoto, String> {
-    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
-    let merged = merge_focus_stack(&imgs).map_err(|e| e.to_string())?;
-    save_merged_derivative(&merged, &stem, "FocusStack", &state)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &app_state)?;
+        let merged = merge_focus_stack(&imgs).map_err(|e| e.to_string())?;
+        save_merged_derivative(&merged, &stem, "FocusStack", &app_state)
+    })
+    .await
+    .map_err(|e| format!("Focus stack task failed: {e}"))?
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -964,168 +1102,188 @@ pub struct LrcatImportResult {
 }
 
 #[tauri::command]
-pub fn ai_direct_photo(
+pub async fn ai_direct_photo(
     photo_id: Option<String>,
     prompt: String,
     base_params: DevelopParams,
     llm_config: Option<LlmConfig>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AiEditSuggestion, String> {
-    let mut source_preview = None;
-    let mut exif_summary: Option<String> = None;
-    if let Some(pid) = photo_id {
-        let photo = {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.get_photo(&pid)?
-        };
-        if let Some(p) = photo {
-            let mut parts: Vec<String> = Vec::new();
-            if let Some(ref cam) = p.exif.camera_model {
-                parts.push(cam.clone());
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut source_preview = None;
+        let mut exif_summary: Option<String> = None;
+        if let Some(pid) = photo_id {
+            let photo = {
+                let db = app_state.db.lock().map_err(|e| e.to_string())?;
+                db.get_photo(&pid)?
+            };
+            if let Some(p) = photo {
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(ref cam) = p.exif.camera_model {
+                    parts.push(cam.clone());
+                }
+                if let Some(ref lens) = p.exif.lens_model {
+                    parts.push(lens.clone());
+                }
+                if let Some(ref fl) = p.exif.focal_length {
+                    parts.push(fl.clone());
+                }
+                if let Some(ref ap) = p.exif.aperture {
+                    parts.push(ap.clone());
+                }
+                if let Some(ref sh) = p.exif.shutter_speed {
+                    parts.push(sh.clone());
+                }
+                if let Some(ref iso) = p.exif.iso {
+                    parts.push(format!("ISO {iso}"));
+                }
+                if !parts.is_empty() {
+                    exif_summary = Some(parts.join(" · "));
+                }
+                source_preview = load_cached_preview(&app_state, &p.id, &p.path, 768).ok();
             }
-            if let Some(ref lens) = p.exif.lens_model {
-                parts.push(lens.clone());
-            }
-            if let Some(ref fl) = p.exif.focal_length {
-                parts.push(fl.clone());
-            }
-            if let Some(ref ap) = p.exif.aperture {
-                parts.push(ap.clone());
-            }
-            if let Some(ref sh) = p.exif.shutter_speed {
-                parts.push(sh.clone());
-            }
-            if let Some(ref iso) = p.exif.iso {
-                parts.push(format!("ISO {iso}"));
-            }
-            if !parts.is_empty() {
-                exif_summary = Some(parts.join(" · "));
-            }
-            source_preview = load_cached_preview(&state, &p.id, &p.path, 768).ok();
         }
-    }
-    let analysis = source_preview.as_ref().map(analyze_image);
+        let analysis = source_preview.as_deref().map(analyze_image);
 
-    Ok(direct_photo_edit_with_vision(
-        &prompt,
-        &base_params,
-        source_preview.as_ref(),
-        analysis.as_ref(),
-        exif_summary.as_deref(),
-        llm_config.as_ref(),
-    ))
+        Ok(direct_photo_edit_with_vision(
+            &prompt,
+            &base_params,
+            source_preview.as_deref(),
+            analysis.as_ref(),
+            exif_summary.as_deref(),
+            llm_config.as_ref(),
+        ))
+    })
+    .await
+    .map_err(|e| format!("AI director task failed: {e}"))?
 }
 
 /// Read-only Adobe Lightroom Classic `.lrcat` catalog importer preserving star ratings, flags, color labels, and Develop parameters.
 #[tauri::command]
-pub fn import_lrcat_catalog(
+pub async fn import_lrcat_catalog(
     lrcat_path: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LrcatImportResult, String> {
-    let summary = parse_lrcat_catalog(Path::new(&lrcat_path))?;
-    let mut imported_photos = Vec::new();
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let summary = parse_lrcat_catalog(Path::new(&lrcat_path))?;
+        let mut imported_photos = Vec::new();
 
-    for entry in summary.entries {
-        if let Ok(mut photo) = import_single_path(&state, Path::new(&entry.path)) {
-            photo.rating = entry.rating;
-            photo.flag = entry.flag.clone();
-            photo.color_label = entry.color_label.clone();
-            photo.develop = entry.develop.clone();
-            photo.edited = entry.edited;
-            {
-                let db = state.db.lock().map_err(|e| e.to_string())?;
-                let _ = db.update_metadata(
-                    &photo.id,
-                    Some(photo.rating),
-                    Some(&photo.flag),
-                    Some(&photo.color_label),
-                );
-                if photo.edited {
-                    let _ = db.update_develop(&photo.id, &photo.develop);
+        for entry in summary.entries {
+            if let Ok(mut photo) = import_single_path(&app_state, Path::new(&entry.path)) {
+                photo.rating = entry.rating;
+                photo.flag = entry.flag.clone();
+                photo.color_label = entry.color_label.clone();
+                photo.develop = entry.develop.clone();
+                photo.edited = entry.edited;
+                {
+                    let db = app_state.db.lock().map_err(|e| e.to_string())?;
+                    let _ = db.update_metadata(
+                        &photo.id,
+                        Some(photo.rating),
+                        Some(&photo.flag),
+                        Some(&photo.color_label),
+                    );
+                    if photo.edited {
+                        let _ = db.update_develop(&photo.id, &photo.develop);
+                    }
                 }
+                imported_photos.push(photo);
             }
-            imported_photos.push(photo);
         }
-    }
 
-    Ok(LrcatImportResult {
-        catalog_path: summary.catalog_path,
-        total_rows: summary.total_rows,
-        imported: imported_photos.len(),
-        missing_files: summary.missing_files,
-        photos: imported_photos,
+        Ok(LrcatImportResult {
+            catalog_path: summary.catalog_path,
+            total_rows: summary.total_rows,
+            imported: imported_photos.len(),
+            missing_files: summary.missing_files,
+            photos: imported_photos,
+        })
     })
+    .await
+    .map_err(|e| format!("Lightroom catalog import failed: {e}"))?
 }
 
 /// Parallel Apple Vision ANE AI Culling (Eye Sharpness, Blink Detection, dHash Burst Duplicate Grouping).
 #[tauri::command]
-pub fn ai_cull_catalog_photos(
+pub async fn ai_cull_catalog_photos(
     photo_ids: Vec<String>,
     apply_flags: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CullBatchReport, String> {
-    let photos = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        if photo_ids.is_empty() {
-            db.list_photos()?
-        } else {
-            let mut out = Vec::new();
-            for pid in &photo_ids {
-                if let Some(p) = db.get_photo(pid)? {
-                    out.push(p);
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photos = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            if photo_ids.is_empty() {
+                db.list_photos()?
+            } else {
+                let mut out = Vec::new();
+                for pid in &photo_ids {
+                    if let Some(p) = db.get_photo(pid)? {
+                        out.push(p);
+                    }
+                }
+                out
+            }
+        };
+
+        let entries: Vec<(Option<String>, PathBuf)> = photos
+            .iter()
+            .map(|p| {
+                (
+                    Some(p.id.clone()),
+                    PathBuf::from(resolve_disk_path(&p.path)),
+                )
+            })
+            .collect();
+
+        let report = cull_photo_paths(&entries);
+        if apply_flags {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            for item in &report.items {
+                if let Some(ref pid) = item.photo_id {
+                    let _ = db.update_metadata(
+                        pid,
+                        Some(item.recommended_rating),
+                        Some(&item.recommended_flag),
+                        None,
+                    );
                 }
             }
-            out
         }
-    };
-
-    let entries: Vec<(Option<String>, PathBuf)> = photos
-        .iter()
-        .map(|p| {
-            (
-                Some(p.id.clone()),
-                PathBuf::from(resolve_disk_path(&p.path)),
-            )
-        })
-        .collect();
-
-    let report = cull_photo_paths(&entries);
-    if apply_flags {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        for item in &report.items {
-            if let Some(ref pid) = item.photo_id {
-                let _ = db.update_metadata(
-                    pid,
-                    Some(item.recommended_rating),
-                    Some(&item.recommended_flag),
-                    None,
-                );
-            }
-        }
-    }
-    Ok(report)
+        Ok(report)
+    })
+    .await
+    .map_err(|e| format!("AI culling task failed: {e}"))?
 }
 
 /// Non-Destructive Look Matcher: analytically solves reversible Lightroom DevelopParams matching a reference photo!
 #[tauri::command]
-pub fn ai_match_look_nondestructive(
+pub async fn ai_match_look_nondestructive(
     photo_id: String,
     reference_path: String,
     strength: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DevelopParams, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let source = load_cached_preview(&state, &photo.id, &photo.path, 640)?;
-    let reference = resize_fit(
-        &load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?,
-        640,
-    );
-    let matched = match_look_nondestructive(&source, &reference, strength);
-    Ok(photo.develop.apply_look_preserving_crop(&matched, 100.0))
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let source = load_cached_preview(&app_state, &photo.id, &photo.path, 640)?;
+        let reference = resize_fit(
+            &load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?,
+            640,
+        );
+        let matched = match_look_nondestructive(&source, &reference, strength);
+        Ok(photo.develop.apply_look_preserving_crop(&matched, 100.0))
+    })
+    .await
+    .map_err(|e| format!("Look match task failed: {e}"))?
 }
 
 /// List all trained T-Style Personal Color Learning profiles stored locally in SQLite.
@@ -1139,120 +1297,135 @@ pub fn list_style_profiles(
 
 /// Train a 100% local T-Style Ridge Regression color profile from edited catalog photos (<5ms, zero cloud).
 #[tauri::command]
-pub fn train_style_profile(
+pub async fn train_style_profile(
     name: String,
     photo_ids: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<StyleProfileSummary, String> {
-    let clean_name = name.trim();
-    if clean_name.is_empty() {
-        return Err("Tên T-Style Profile không được để trống.".to_string());
-    }
-    let photos = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        if photo_ids.is_empty() {
-            db.list_photos()?
-                .into_iter()
-                .filter(|p| p.edited)
-                .collect::<Vec<_>>()
-        } else {
-            let mut out = Vec::new();
-            for pid in &photo_ids {
-                if let Some(p) = db.get_photo(pid)? {
-                    out.push(p);
-                }
-            }
-            out
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let clean_name = name.trim();
+        if clean_name.is_empty() {
+            return Err("Tên T-Style Profile không được để trống.".to_string());
         }
-    };
-    if photos.is_empty() {
-        return Err(
-            "Cần ít nhất 1 ảnh đã chỉnh sửa (hoặc chọn danh sách ảnh) để huấn luyện T-Style."
-                .to_string(),
-        );
-    }
+        let photos = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            if photo_ids.is_empty() {
+                db.list_photos()?
+                    .into_iter()
+                    .filter(|p| p.edited)
+                    .collect::<Vec<_>>()
+            } else {
+                let mut out = Vec::new();
+                for pid in &photo_ids {
+                    if let Some(p) = db.get_photo(pid)? {
+                        out.push(p);
+                    }
+                }
+                out
+            }
+        };
+        if photos.is_empty() {
+            return Err(
+                "Cần ít nhất 1 ảnh đã chỉnh sửa (hoặc chọn danh sách ảnh) để huấn luyện T-Style."
+                    .to_string(),
+            );
+        }
 
-    let pairs: Vec<(ImageAnalysis, DevelopParams)> = photos
-        .iter()
-        .filter_map(|p| {
-            let preview = load_cached_preview(&state, &p.id, &p.path, 512).ok()?;
-            Some((analyze_image(&preview), p.develop.clone()))
-        })
-        .collect();
-    if pairs.is_empty() {
-        return Err("Không đọc được ảnh nguồn để phân tích T-Style.".to_string());
-    }
+        let pairs: Vec<(ImageAnalysis, DevelopParams)> = photos
+            .iter()
+            .filter_map(|p| {
+                let preview = load_cached_preview(&app_state, &p.id, &p.path, 512).ok()?;
+                Some((analyze_image(&preview), p.develop.clone()))
+            })
+            .collect();
+        if pairs.is_empty() {
+            return Err("Không đọc được ảnh nguồn để phân tích T-Style.".to_string());
+        }
 
-    let id = format!("tstyle-{}", Utc::now().timestamp_millis());
-    let profile =
-        train_personal_style(id, clean_name.to_string(), &pairs, Utc::now().to_rfc3339())?;
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    db.save_style_profile(&profile)
+        let id = format!("tstyle-{}", Utc::now().timestamp_millis());
+        let profile =
+            train_personal_style(id, clean_name.to_string(), &pairs, Utc::now().to_rfc3339())?;
+        let db = app_state.db.lock().map_err(|e| e.to_string())?;
+        db.save_style_profile(&profile)
+    })
+    .await
+    .map_err(|e| format!("Train T-Style failed: {e}"))?
 }
 
 /// Apply a trained T-Style profile adaptively to a single photo (preserving crop, heal spots & masks).
 #[tauri::command]
-pub fn apply_style_profile(
+pub async fn apply_style_profile(
     profile_id: String,
     photo_id: String,
     strength: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<DevelopParams, String> {
-    let (profile, photo) = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let prof = db
-            .get_style_profile(&profile_id)?
-            .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
-        let ph = db
-            .get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
-        (prof, ph)
-    };
-    let preview = load_cached_preview(&state, &photo.id, &photo.path, 512)?;
-    let analysis = analyze_image(&preview);
-    let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
-    Ok(next)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (profile, photo) = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            let prof = db
+                .get_style_profile(&profile_id)?
+                .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
+            let ph = db
+                .get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+            (prof, ph)
+        };
+        let preview = load_cached_preview(&app_state, &photo.id, &photo.path, 512)?;
+        let analysis = analyze_image(&preview);
+        let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
+        Ok(next)
+    })
+    .await
+    .map_err(|e| format!("Apply T-Style failed: {e}"))?
 }
 
 /// Batch apply a trained T-Style profile across multiple catalog photos — each photo gets adaptive per-image exposure/WB/tone prediction!
 #[tauri::command]
-pub fn apply_style_profile_batch(
+pub async fn apply_style_profile_batch(
     profile_id: String,
     target_photo_ids: Vec<String>,
     strength: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<usize, String> {
-    let (profile, targets) = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let prof = db
-            .get_style_profile(&profile_id)?
-            .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
-        let list = if target_photo_ids.is_empty() {
-            db.list_photos()?
-        } else {
-            let mut out = Vec::new();
-            for pid in &target_photo_ids {
-                if let Some(p) = db.get_photo(pid)? {
-                    out.push(p);
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (profile, targets) = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            let prof = db
+                .get_style_profile(&profile_id)?
+                .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
+            let list = if target_photo_ids.is_empty() {
+                db.list_photos()?
+            } else {
+                let mut out = Vec::new();
+                for pid in &target_photo_ids {
+                    if let Some(p) = db.get_photo(pid)? {
+                        out.push(p);
+                    }
+                }
+                out
+            };
+            (prof, list)
+        };
+
+        let mut applied = 0usize;
+        for photo in targets {
+            if let Ok(preview) = load_cached_preview(&app_state, &photo.id, &photo.path, 512) {
+                let analysis = analyze_image(&preview);
+                let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
+                let db = app_state.db.lock().map_err(|e| e.to_string())?;
+                if db.update_develop(&photo.id, &next).is_ok() {
+                    applied += 1;
                 }
             }
-            out
-        };
-        (prof, list)
-    };
-
-    let mut applied = 0usize;
-    for photo in targets {
-        if let Ok(preview) = load_cached_preview(&state, &photo.id, &photo.path, 512) {
-            let analysis = analyze_image(&preview);
-            let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            if db.update_develop(&photo.id, &next).is_ok() {
-                applied += 1;
-            }
         }
-    }
-    Ok(applied)
+        Ok(applied)
+    })
+    .await
+    .map_err(|e| format!("Batch T-Style failed: {e}"))?
 }
 
 #[tauri::command]
@@ -1265,13 +1438,20 @@ pub fn delete_style_profile(
 }
 
 #[tauri::command]
-pub fn discover_ai_llm_models(endpoint_url: String, api_key: String) -> LlmDiscoveryResult {
-    discover_llm_models(&endpoint_url, &api_key)
+pub async fn discover_ai_llm_models(
+    endpoint_url: String,
+    api_key: String,
+) -> Result<LlmDiscoveryResult, String> {
+    tauri::async_runtime::spawn_blocking(move || discover_llm_models(&endpoint_url, &api_key))
+        .await
+        .map_err(|e| format!("LLM discovery failed: {e}"))
 }
 
 #[tauri::command]
-pub fn test_ai_llm_bridge(llm_config: LlmConfig) -> LlmTestResult {
-    test_llm_bridge(&llm_config)
+pub async fn test_ai_llm_bridge(llm_config: LlmConfig) -> Result<LlmTestResult, String> {
+    tauri::async_runtime::spawn_blocking(move || test_llm_bridge(&llm_config))
+        .await
+        .map_err(|e| format!("LLM bridge test failed: {e}"))
 }
 
 #[tauri::command]
@@ -1294,17 +1474,16 @@ pub fn list_snapshots(
     db.list_snapshots(&photo_id)
 }
 
-#[tauri::command]
-pub fn export_single_photo(
-    photo_id: String,
-    params: DevelopParams,
-    output_path: String,
+pub(crate) fn export_single_photo_sync(
+    state: &AppState,
+    photo_id: &str,
+    params: &DevelopParams,
+    output_path: &str,
     mut options: ExportOptions,
-    state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let photo = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
+        db.get_photo(photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
     let disk_path = resolve_disk_path(&photo.path).to_string();
@@ -1312,111 +1491,137 @@ pub fn export_single_photo(
         options.source_path_for_metadata = Some(disk_path.clone());
     }
     let full_f32 = load_image_f32(Path::new(&disk_path), 0, false).map_err(|e| e.to_string())?;
-    let processed_f32 = process_image_f32(&full_f32, &params).map_err(|e| e.to_string())?;
-    export_image_f32(&processed_f32, Path::new(&output_path), &options)
+    let processed_f32 = process_image_f32(&full_f32, params).map_err(|e| e.to_string())?;
+    export_image_f32(&processed_f32, Path::new(output_path), &options)
         .map_err(|e| e.to_string())?;
-    Ok(output_path)
+    Ok(output_path.to_string())
 }
 
 #[tauri::command]
-pub fn batch_export_photos(
+pub async fn export_single_photo(
+    photo_id: String,
+    params: DevelopParams,
+    output_path: String,
+    options: ExportOptions,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        export_single_photo_sync(&app_state, &photo_id, &params, &output_path, options)
+    })
+    .await
+    .map_err(|e| format!("Export task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn batch_export_photos(
     req: BatchExportRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<BatchExportResult, String> {
-    let photos: Vec<CatalogPhoto> = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let mut selected = Vec::new();
-        for id in &req.photo_ids {
-            if let Some(p) = db.get_photo(id)? {
-                selected.push(p);
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photos: Vec<CatalogPhoto> = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            let mut selected = Vec::new();
+            for id in &req.photo_ids {
+                if let Some(p) = db.get_photo(id)? {
+                    selected.push(p);
+                }
             }
-        }
-        selected
-    };
+            selected
+        };
 
-    fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
-    let ext = match req.format {
-        ExportFormat::Jpeg | ExportFormat::HdrJpeg => "jpg",
-        ExportFormat::Png | ExportFormat::Png16 => "png",
-        ExportFormat::Webp => "webp",
-        ExportFormat::Tiff | ExportFormat::Tiff16 => "tiff",
-        ExportFormat::Heic => "heic",
-        ExportFormat::Avif => "avif",
-    };
+        fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
+        let ext = match req.format {
+            ExportFormat::Jpeg | ExportFormat::HdrJpeg => "jpg",
+            ExportFormat::Png | ExportFormat::Png16 => "png",
+            ExportFormat::Webp => "webp",
+            ExportFormat::Tiff | ExportFormat::Tiff16 => "tiff",
+            ExportFormat::Heic => "heic",
+            ExportFormat::Avif => "avif",
+        };
 
-    let results: Vec<Result<String, String>> = photos
-        .par_iter()
-        .map(|photo| {
-            let disk_path = resolve_disk_path(&photo.path);
-            let full_f32 =
-                load_image_f32(Path::new(disk_path), 0, false).map_err(|e| e.to_string())?;
-            let processed_f32 =
-                process_image_f32(&full_f32, &photo.develop).map_err(|e| e.to_string())?;
-            let stem = Path::new(&photo.filename)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("photo");
-            let suffix = if req.suffix.is_empty() {
-                "_tphoto"
-            } else {
-                req.suffix.as_str()
-            };
-            let out_path = Path::new(&req.output_dir).join(format!("{stem}{suffix}.{ext}"));
-            let opts = ExportOptions {
-                format: req.format,
-                quality: req.quality,
-                max_edge: req.max_edge,
-                upscale_2x: req.upscale_2x,
-                color_space: req.color_space,
-                strip_metadata: req.strip_metadata,
-                watermark_text: req.watermark_text.clone(),
-                source_path_for_metadata: Some(disk_path.to_string()),
-            };
-            export_image_f32(&processed_f32, &out_path, &opts).map_err(|e| e.to_string())?;
-            Ok(out_path.display().to_string())
+        let results: Vec<Result<String, String>> = photos
+            .par_iter()
+            .map(|photo| {
+                let disk_path = resolve_disk_path(&photo.path);
+                let full_f32 =
+                    load_image_f32(Path::new(disk_path), 0, false).map_err(|e| e.to_string())?;
+                let processed_f32 =
+                    process_image_f32(&full_f32, &photo.develop).map_err(|e| e.to_string())?;
+                let stem = Path::new(&photo.filename)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("photo");
+                let suffix = if req.suffix.is_empty() {
+                    "_tphoto"
+                } else {
+                    req.suffix.as_str()
+                };
+                let out_path = Path::new(&req.output_dir).join(format!("{stem}{suffix}.{ext}"));
+                let opts = ExportOptions {
+                    format: req.format,
+                    quality: req.quality,
+                    max_edge: req.max_edge,
+                    upscale_2x: req.upscale_2x,
+                    color_space: req.color_space,
+                    strip_metadata: req.strip_metadata,
+                    watermark_text: req.watermark_text.clone(),
+                    source_path_for_metadata: Some(disk_path.to_string()),
+                };
+                export_image_f32(&processed_f32, &out_path, &opts).map_err(|e| e.to_string())?;
+                Ok(out_path.display().to_string())
+            })
+            .collect();
+
+        let outputs: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().ok().cloned())
+            .collect();
+        let errors: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().cloned())
+            .collect();
+        Ok(BatchExportResult {
+            succeeded: outputs.len(),
+            failed: errors.len(),
+            outputs,
+            errors,
         })
-        .collect();
-
-    let outputs: Vec<String> = results
-        .iter()
-        .filter_map(|r| r.as_ref().ok().cloned())
-        .collect();
-    let errors: Vec<String> = results
-        .iter()
-        .filter_map(|r| r.as_ref().err().cloned())
-        .collect();
-    Ok(BatchExportResult {
-        succeeded: outputs.len(),
-        failed: errors.len(),
-        outputs,
-        errors,
     })
+    .await
+    .map_err(|e| format!("Batch export task failed: {e}"))?
 }
 
 /// Ensure 320px disk thumbnail exists and return its local path for zero-base64 `asset://` streaming.
 #[tauri::command]
-pub fn get_photo_thumbnail_path(
+pub async fn get_photo_thumbnail_path(
     photo_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let disk_src = Path::new(resolve_disk_path(&photo.path));
-    let thumb_path = disk_cache_file(&state, "thumbs", &photo_id);
-    if !cache_is_fresh(&thumb_path, disk_src) {
-        let thumb_img = load_cached_preview(&state, &photo_id, &photo.path, 320)?;
-        write_cache_jpeg(&thumb_img, &thumb_path, 82);
-    }
-    Ok(thumb_path.display().to_string())
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let disk_src = Path::new(resolve_disk_path(&photo.path));
+        let thumb_path = disk_cache_file(&app_state, "thumbs", &photo_id);
+        if !cache_is_fresh(&thumb_path, disk_src) {
+            let thumb_img = load_cached_preview(&app_state, &photo_id, &photo.path, 320)?;
+            write_cache_jpeg(&thumb_img, &thumb_path, 82);
+        }
+        Ok(thumb_path.display().to_string())
+    })
+    .await
+    .map_err(|e| format!("Thumbnail task failed: {e}"))?
 }
 
 /// Render a full-resolution 1:1 / 2:1 / 4:1 pixel-peeping loupe tile from the original image file.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn get_photo_loupe_tile(
+pub async fn get_photo_loupe_tile(
     photo_id: String,
     norm_x: f32,
     norm_y: f32,
@@ -1426,39 +1631,44 @@ pub fn get_photo_loupe_tile(
     params: DevelopParams,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PreviewPayload, String> {
-    let photo = {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-    };
-    let disk_src = Path::new(resolve_disk_path(&photo.path));
-    let full = load_image(disk_src).map_err(|e| e.to_string())?;
-    let mut tile_params = params;
-    // Compose requested viewport tile inside the photo's existing crop rectangle
-    let cl = tile_params.crop.left.clamp(0.0, 0.98);
-    let ct = tile_params.crop.top.clamp(0.0, 0.98);
-    let cr = tile_params.crop.right.clamp(cl + 0.02, 1.0);
-    let cb = tile_params.crop.bottom.clamp(ct + 0.02, 1.0);
-    let cw = cr - cl;
-    let ch = cb - ct;
-    let nl = (cl + norm_x.clamp(0.0, 0.96) * cw).clamp(0.0, 0.98);
-    let nt = (ct + norm_y.clamp(0.0, 0.96) * ch).clamp(0.0, 0.98);
-    let nr = (nl + norm_w.clamp(0.02, 1.0) * cw).clamp(nl + 0.02, 1.0);
-    let nb = (nt + norm_h.clamp(0.02, 1.0) * ch).clamp(nt + 0.02, 1.0);
-    tile_params.crop.left = nl;
-    tile_params.crop.top = nt;
-    tile_params.crop.right = nr;
-    tile_params.crop.bottom = nb;
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            db.get_photo(&photo_id)?
+                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+        };
+        let disk_src = Path::new(resolve_disk_path(&photo.path));
+        let full = load_image(disk_src).map_err(|e| e.to_string())?;
+        let mut tile_params = params;
+        // Compose requested viewport tile inside the photo's existing crop rectangle
+        let cl = tile_params.crop.left.clamp(0.0, 0.98);
+        let ct = tile_params.crop.top.clamp(0.0, 0.98);
+        let cr = tile_params.crop.right.clamp(cl + 0.02, 1.0);
+        let cb = tile_params.crop.bottom.clamp(ct + 0.02, 1.0);
+        let cw = cr - cl;
+        let ch = cb - ct;
+        let nl = (cl + norm_x.clamp(0.0, 0.96) * cw).clamp(0.0, 0.98);
+        let nt = (ct + norm_y.clamp(0.0, 0.96) * ch).clamp(0.0, 0.98);
+        let nr = (nl + norm_w.clamp(0.02, 1.0) * cw).clamp(nl + 0.02, 1.0);
+        let nb = (nt + norm_h.clamp(0.02, 1.0) * ch).clamp(nt + 0.02, 1.0);
+        tile_params.crop.left = nl;
+        tile_params.crop.top = nt;
+        tile_params.crop.right = nr;
+        tile_params.crop.bottom = nb;
 
-    let developed = process_image(&full, &tile_params).map_err(|e| e.to_string())?;
-    let fitted = resize_fit(&developed, max_edge.unwrap_or(1400).clamp(256, 2400));
-    let data_url = encode_jpeg_data_url(&fitted, 94).map_err(|e| e.to_string())?;
-    Ok(PreviewPayload {
-        photo_id,
-        data_url,
-        width: fitted.width(),
-        height: fitted.height(),
+        let developed = process_image(&full, &tile_params).map_err(|e| e.to_string())?;
+        let fitted = resize_fit(&developed, max_edge.unwrap_or(1400).clamp(256, 2400));
+        let data_url = encode_jpeg_data_url(&fitted, 94).map_err(|e| e.to_string())?;
+        Ok(PreviewPayload {
+            photo_id,
+            data_url,
+            width: fitted.width(),
+            height: fitted.height(),
+        })
     })
+    .await
+    .map_err(|e| format!("Loupe tile task failed: {e}"))?
 }
 
 /// 2-way Lightroom Classic `.xmp` sidecar sync next to the original photo on disk (`"read"` or `"write"`).
@@ -1579,22 +1789,20 @@ pub struct AiMaskResult {
     pub face_boxes: Vec<[f32; 4]>,
 }
 
-/// Generate a crisp Apple Vision ANE + Guided-Filter raster mask (Subject / Person / Background / Face Parts).
-#[tauri::command]
-pub fn ai_generate_mask(
-    photo_id: String,
-    kind: String,
-    state: State<'_, Arc<AppState>>,
+pub(crate) fn ai_generate_mask_sync(
+    state: &AppState,
+    photo_id: &str,
+    kind: &str,
 ) -> Result<AiMaskResult, String> {
     let photo = state
         .db
         .lock()
         .map_err(|e| e.to_string())?
-        .get_photo(&photo_id)?
+        .get_photo(photo_id)?
         .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
-    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
+    let preview = load_cached_preview(state, photo_id, &photo.path, 640)?;
     let cropped = tphoto_engine::apply_geometry(&preview, &photo.develop.crop)
-        .unwrap_or_else(|_| preview.clone());
+        .unwrap_or_else(|_| (*preview).clone());
 
     let k = kind.to_ascii_lowercase();
     let id = format!("ai-mask-{}", Utc::now().timestamp_millis());
@@ -1648,49 +1856,70 @@ pub fn ai_generate_mask(
     })
 }
 
+/// Generate a crisp Apple Vision ANE + Guided-Filter raster mask (Subject / Person / Background / Face Parts).
+#[tauri::command]
+pub async fn ai_generate_mask(
+    photo_id: String,
+    kind: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AiMaskResult, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ai_generate_mask_sync(&app_state, &photo_id, &kind)
+    })
+    .await
+    .map_err(|e| format!("AI mask task failed: {e}"))?
+}
+
 /// 1-click AI Horizon Straighten + Attention-Saliency Rule-of-Thirds Smart Crop via Apple Vision ANE.
 #[tauri::command]
-pub fn ai_auto_straighten_and_crop(
+pub async fn ai_auto_straighten_and_crop(
     photo_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AutoGeometrySuggestion, String> {
-    let photo = state
-        .db
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get_photo(&photo_id)?
-        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
-    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
-    Ok(detect_horizon_and_smart_crop(&preview))
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = app_state
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+        let preview = load_cached_preview(&app_state, &photo_id, &photo.path, 640)?;
+        Ok(detect_horizon_and_smart_crop(&preview))
+    })
+    .await
+    .map_err(|e| format!("Auto straighten task failed: {e}"))?
 }
 
 /// Detect faces, anatomical masks, eye sharpness, and blink status via Apple Vision ANE.
 #[tauri::command]
-pub fn ai_analyze_portrait_faces(
+pub async fn ai_analyze_portrait_faces(
     photo_id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<FaceStudioAnalysis, String> {
-    let photo = state
-        .db
-        .lock()
-        .map_err(|e| e.to_string())?
-        .get_photo(&photo_id)?
-        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
-    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
-    let cropped = tphoto_engine::apply_geometry(&preview, &photo.develop.crop)
-        .unwrap_or_else(|_| preview.clone());
-    Ok(analyze_faces_and_parts(&cropped, 512))
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let photo = app_state
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+        let preview = load_cached_preview(&app_state, &photo_id, &photo.path, 640)?;
+        let cropped = tphoto_engine::apply_geometry(&preview, &photo.develop.crop)
+            .unwrap_or_else(|_| (*preview).clone());
+        Ok(analyze_faces_and_parts(&cropped, 512))
+    })
+    .await
+    .map_err(|e| format!("Face analysis task failed: {e}"))?
 }
 
-/// 3-Level Multi-Scale Pyramid PatchMatch + Harmonic Poisson Seamless AI Object Removal.
-/// Rasterizes strokes directly at ROI resolution (zero stair-stepping) and updates in-place
-/// while archiving the original source path in SQLite meta so users can restore untouched pixels anytime.
-#[tauri::command]
-pub fn ai_remove_object_brush(
-    photo_id: String,
-    strokes: Vec<BrushStroke>,
-    in_place: Option<bool>,
-    state: State<'_, Arc<AppState>>,
+pub(crate) fn ai_remove_object_brush_sync(
+    state: &AppState,
+    photo_id: &str,
+    strokes: &[BrushStroke],
+    in_place: bool,
 ) -> Result<CatalogPhoto, String> {
     if strokes.is_empty() {
         return Err("Paint over an object before running AI Object Removal.".to_string());
@@ -1699,7 +1928,7 @@ pub fn ai_remove_object_brush(
         .db
         .lock()
         .map_err(|e| e.to_string())?
-        .get_photo(&photo_id)?
+        .get_photo(photo_id)?
         .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
     let disk_src = Path::new(resolve_disk_path(&photo.path));
     let full = load_image(disk_src).map_err(|e| e.to_string())?;
@@ -1710,11 +1939,10 @@ pub fn ai_remove_object_brush(
     let h = working.height();
     let aspect = w as f32 / h.max(1) as f32;
 
-    // Find tight stroke bounding box directly from stroke points + radius (exact, no 512px quantization!)
     let (mut min_nx, mut max_nx) = (1.0f32, 0.0f32);
     let (mut min_ny, mut max_ny) = (1.0f32, 0.0f32);
     let mut any_painted = false;
-    for st in &strokes {
+    for st in strokes {
         let rx = (st.radius / aspect.max(0.25)) * 1.35;
         let ry = st.radius * 1.35;
         for &[px, py] in &st.points {
@@ -1729,7 +1957,6 @@ pub fn ai_remove_object_brush(
         return Err("Brush mask is empty.".to_string());
     }
 
-    // Generous clean donor context around the object (1.25x span, at least 18% of image)
     let pad_x = ((max_nx - min_nx) * 1.25).max(0.18);
     let pad_y = ((max_ny - min_ny) * 1.25).max(0.18);
     let rx0 =
@@ -1742,14 +1969,12 @@ pub fn ai_remove_object_brush(
     let rh = ry1 - ry0;
 
     let roi_img = image::imageops::crop_imm(&working, rx0, ry0, rw, rh).to_image();
-    // Up to 896px internal working ROI for crisp detail with fast 3-level pyramid solve
     let work_roi = resize_fit(&roi_img, 896);
     let ww = work_roi.width();
     let wh = work_roi.height();
 
-    // Rasterize brush strokes DIRECTLY into ROI coordinates so mask edges are razor-accurate
     let mut roi_mask = vec![0u8; (ww as usize) * (wh as usize)];
-    for st in &strokes {
+    for st in strokes {
         if st.points.is_empty() {
             continue;
         }
@@ -1810,7 +2035,6 @@ pub fn ai_remove_object_brush(
         inpainted_small
     };
 
-    // Composite seamlessly onto full-res working image using dilated smooth ROI alpha
     for y in 0..rh {
         let sy = ((y as f32 / rh.max(1) as f32) * (wh.saturating_sub(1)) as f32)
             .round()
@@ -1854,7 +2078,7 @@ pub fn ai_remove_object_brush(
     ));
     working.save(&out_path).map_err(|e| e.to_string())?;
 
-    if in_place.unwrap_or(true) {
+    if in_place {
         let mut preserved = photo.develop.clone();
         preserved.crop = Default::default();
         let new_path_str = out_path.display().to_string();
@@ -1867,11 +2091,11 @@ pub fn ai_remove_object_brush(
             db.update_photo_path(&photo.id, &new_path_str, w, h)?;
             db.update_develop(&photo.id, &preserved)?;
         }
-        // Evict stale memory & disk preview/thumb caches so Viewport refreshes immediately!
         if let Ok(mut cache) = state.preview_cache.lock() {
             cache.remove_matching(&photo.id);
         }
-        let _ = fs::remove_file(disk_cache_file(&state, "thumbs", &photo.id));
+        let _ = fs::remove_file(disk_cache_file(state, "thumbs", &photo.id));
+        let _ = fs::remove_file(disk_cache_file(state, "previews", &photo.id));
         let updated = state
             .db
             .lock()
@@ -1881,7 +2105,7 @@ pub fn ai_remove_object_brush(
         return Ok(updated);
     }
 
-    let mut imported = import_single_path(&state, &out_path)?;
+    let mut imported = import_single_path(state, &out_path)?;
     let mut preserved = photo.develop.clone();
     preserved.crop = Default::default();
     imported.develop = preserved.clone();
@@ -1893,11 +2117,25 @@ pub fn ai_remove_object_brush(
     Ok(imported)
 }
 
-/// Restore a photo's original untouched file path after in-place AI Object Removal.
+/// 3-Level Multi-Scale Pyramid PatchMatch + Harmonic Poisson Seamless AI Object Removal (async worker thread).
 #[tauri::command]
-pub fn restore_photo_original_source(
+pub async fn ai_remove_object_brush(
     photo_id: String,
+    strokes: Vec<BrushStroke>,
+    in_place: Option<bool>,
     state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        ai_remove_object_brush_sync(&app_state, &photo_id, &strokes, in_place.unwrap_or(true))
+    })
+    .await
+    .map_err(|e| format!("Object removal task failed: {e}"))?
+}
+
+pub(crate) fn restore_photo_original_source_sync(
+    state: &AppState,
+    photo_id: &str,
 ) -> Result<CatalogPhoto, String> {
     let orig_path = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -1912,53 +2150,73 @@ pub fn restore_photo_original_source(
     let (w, h) = probe_image_dimensions(disk).unwrap_or((1200, 800));
     {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.update_photo_path(&photo_id, &orig_path, w, h)?;
+        db.update_photo_path(photo_id, &orig_path, w, h)?;
     }
     if let Ok(mut cache) = state.preview_cache.lock() {
-        cache.remove_matching(&photo_id);
+        cache.remove_matching(photo_id);
     }
-    let _ = fs::remove_file(disk_cache_file(&state, "thumbs", &photo_id));
+    let _ = fs::remove_file(disk_cache_file(state, "thumbs", photo_id));
+    let _ = fs::remove_file(disk_cache_file(state, "previews", photo_id));
     state
         .db
         .lock()
         .map_err(|e| e.to_string())?
-        .get_photo(&photo_id)?
+        .get_photo(photo_id)?
         .ok_or_else(|| "Photo not found".to_string())
+}
+
+/// Restore a photo's original untouched file path after in-place AI Object Removal.
+#[tauri::command]
+pub async fn restore_photo_original_source(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        restore_photo_original_source_sync(&app_state, &photo_id)
+    })
+    .await
+    .map_err(|e| format!("Restore original task failed: {e}"))?
 }
 
 /// 1-click Batch Sync Portrait across selected photos — automatically re-detecting each photo's face boxes via Apple Vision ANE!
 #[tauri::command]
-pub fn ai_sync_portrait_batch(
+pub async fn ai_sync_portrait_batch(
     source_portrait: PortraitParams,
     target_photo_ids: Vec<String>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<usize, String> {
-    let mut updated = 0usize;
-    for pid in target_photo_ids {
-        let photo_opt = state
-            .db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .get_photo(&pid)?;
-        let Some(mut photo) = photo_opt else {
-            continue;
-        };
-        let mut next_portrait = source_portrait.clone();
-        if let Ok(preview) = load_cached_preview(&state, &pid, &photo.path, 512) {
-            let analysis = analyze_faces_and_parts(&preview, 384);
-            next_portrait.face_boxes = analysis.face_boxes;
-        } else {
-            next_portrait.face_boxes.clear();
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut updated = 0usize;
+        for pid in target_photo_ids {
+            let photo_opt = app_state
+                .db
+                .lock()
+                .map_err(|e| e.to_string())?
+                .get_photo(&pid)?;
+            let Some(mut photo) = photo_opt else {
+                continue;
+            };
+            let mut next_portrait = source_portrait.clone();
+            if let Ok(preview) = load_cached_preview(&app_state, &pid, &photo.path, 512) {
+                let analysis = analyze_faces_and_parts(&preview, 384);
+                next_portrait.face_boxes = analysis.face_boxes;
+            } else {
+                next_portrait.face_boxes.clear();
+            }
+            photo.develop.portrait = next_portrait;
+            app_state
+                .db
+                .lock()
+                .map_err(|e| e.to_string())?
+                .update_develop(&pid, &photo.develop)?;
+            updated += 1;
         }
-        photo.develop.portrait = next_portrait;
-        state
-            .db
-            .lock()
-            .map_err(|e| e.to_string())?
-            .update_develop(&pid, &photo.develop)?;
-        updated += 1;
-    }
-    Ok(updated)
+        Ok(updated)
+    })
+    .await
+    .map_err(|e| format!("Batch portrait sync failed: {e}"))?
 }
 
 /// Inspect Local Apple Silicon AI Models & `< 1.5 GB` Unified Memory RAM Budget.
@@ -2043,22 +2301,28 @@ pub fn get_mcp_hub_info(state: State<'_, Arc<AppState>>) -> Result<McpHubInfo, S
 }
 
 #[tauri::command]
-pub fn get_muse_remote_mcp_status(
+pub async fn get_muse_remote_mcp_status(
     state: State<'_, Arc<AppState>>,
 ) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpStatus, String> {
-    Ok(state.muse_remote_mcp.status())
+    let muse = Arc::clone(&state.muse_remote_mcp);
+    tauri::async_runtime::spawn_blocking(move || Ok(muse.status()))
+        .await
+        .map_err(|e| format!("Muse status task failed: {e}"))?
 }
 
 #[tauri::command]
-pub fn update_muse_remote_mcp_config(
+pub async fn update_muse_remote_mcp_config(
     enabled: Option<bool>,
     permission: Option<String>,
     port: Option<u16>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpStatus, String> {
-    state
-        .muse_remote_mcp
-        .update_config(enabled, permission.as_deref(), port)
+    let muse = Arc::clone(&state.muse_remote_mcp);
+    tauri::async_runtime::spawn_blocking(move || {
+        muse.update_config(enabled, permission.as_deref(), port)
+    })
+    .await
+    .map_err(|e| format!("Muse config task failed: {e}"))?
 }
 
 #[tauri::command]

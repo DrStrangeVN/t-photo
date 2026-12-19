@@ -393,6 +393,7 @@ export const ViewportCanvas: React.FC<Props> = ({
     }
     let cancelled = false;
     const img = new Image();
+    img.crossOrigin = "anonymous";
     img.onload = () => {
       if (cancelled) return;
       imgRef.current = img;

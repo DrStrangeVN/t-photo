@@ -51,6 +51,14 @@ export interface PreviewPayload {
   height: number;
 }
 
+export interface PreviewPathPayload {
+  photo_id: string;
+  file_path: string;
+  width: number;
+  height: number;
+  modified_ms: number;
+}
+
 export interface BatchExportRequest {
   photo_ids: string[];
   output_dir: string;
@@ -77,6 +85,11 @@ export const api = {
   importPhotos: (paths: string[]) => invoke<CatalogPhoto[]>("import_photos", { paths }),
   getPhotoPreview: (photoId: string, maxEdge?: number) =>
     invoke<PreviewPayload>("get_photo_preview", { photoId, maxEdge }),
+  getPhotoPreviewUrl: async (photoId: string, maxEdge = 2048): Promise<string> => {
+    const res = await invoke<PreviewPathPayload>("get_photo_preview_path", { photoId, maxEdge });
+    const url = convertFileSrc(res.file_path);
+    return res.modified_ms > 0 ? `${url}?v=${res.modified_ms}` : url;
+  },
   getPhotoThumbnailUrl: async (photoId: string): Promise<string> => {
     const path = await invoke<string>("get_photo_thumbnail_path", { photoId });
     return convertFileSrc(path);

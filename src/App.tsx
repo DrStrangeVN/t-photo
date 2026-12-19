@@ -1,5 +1,5 @@
 // language: TypeScript, file: src/App.tsx, target: React 19 + Tauri v2
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { api, type ExportOptions } from "./engine/tauriApi";
@@ -39,19 +39,47 @@ import {
   scaleDevelopParams,
 } from "./types/photo";
 import { studioMidi } from "./engine/midiController";
-import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
+import type { PaletteCommand } from "./components/CommandPalette";
 import { TopBar } from "./components/TopBar";
-import { LibraryView } from "./components/LibraryView";
 import { LeftPresetDock, type HistoryEntry } from "./components/LeftPresetDock";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import { RightInspector } from "./components/RightInspector";
 import { Filmstrip } from "./components/Filmstrip";
-import { PluginsLabView } from "./components/PluginsLabView";
-import { AiMcpHubView } from "./components/AiMcpHubView";
-import { ExportModal } from "./components/ExportModal";
-import { BatchFolderStudioModal } from "./components/BatchFolderStudioModal";
-import { ShortcutModal } from "./components/ShortcutModal";
-import { TrayPopoverView } from "./components/TrayPopoverView";
+
+// Code-split secondary studios & modals so initial Develop boot parses minimal JS
+const CommandPalette = lazy(() =>
+  import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const LibraryView = lazy(() =>
+  import("./components/LibraryView").then((m) => ({ default: m.LibraryView })),
+);
+const PluginsLabView = lazy(() =>
+  import("./components/PluginsLabView").then((m) => ({ default: m.PluginsLabView })),
+);
+const AiMcpHubView = lazy(() =>
+  import("./components/AiMcpHubView").then((m) => ({ default: m.AiMcpHubView })),
+);
+const ExportModal = lazy(() =>
+  import("./components/ExportModal").then((m) => ({ default: m.ExportModal })),
+);
+const BatchFolderStudioModal = lazy(() =>
+  import("./components/BatchFolderStudioModal").then((m) => ({ default: m.BatchFolderStudioModal })),
+);
+const ShortcutModal = lazy(() =>
+  import("./components/ShortcutModal").then((m) => ({ default: m.ShortcutModal })),
+);
+const TrayPopoverView = lazy(() =>
+  import("./components/TrayPopoverView").then((m) => ({ default: m.TrayPopoverView })),
+);
+
+async function loadBestPreviewUrl(photoId: string): Promise<string> {
+  try {
+    return await api.getPhotoPreviewUrl(photoId, 2048);
+  } catch {
+    const prev = await api.getPhotoPreview(photoId, 1800);
+    return prev.data_url;
+  }
+}
 
 const EMPTY_HISTOGRAM: LiveHistogram = {
   r: new Array(64).fill(0),
@@ -69,7 +97,11 @@ export const App: React.FC = () => {
   );
 
   if (isPopover) {
-    return <TrayPopoverView />;
+    return (
+      <Suspense fallback={null}>
+        <TrayPopoverView />
+      </Suspense>
+    );
   }
 
   return <MainStudioApp />;
@@ -291,8 +323,8 @@ const MainStudioApp: React.FC = () => {
     api.setActivePhoto(photo.id).catch(() => {});
 
     try {
-      const prev = await api.getPhotoPreview(photo.id, 1800);
-      setActivePreviewUrl(prev.data_url);
+      const url = await loadBestPreviewUrl(photo.id);
+      setActivePreviewUrl(url);
     } catch {
       setActivePreviewUrl(null);
     }
@@ -801,8 +833,8 @@ const MainStudioApp: React.FC = () => {
         const updated = await api.aiRemoveObjectBrush(activePhotoId, strokes, true);
         const fresh = await api.listCatalogPhotos();
         setPhotos(fresh);
-        const prev = await api.getPhotoPreview(updated.id, 1800);
-        setActivePreviewUrl(prev.data_url);
+        const url = await loadBestPreviewUrl(updated.id);
+        setActivePreviewUrl(url);
         loadThumbnails([updated]);
         notify(`Đã xoá vật thể liền mạch tại chỗ (${updated.filename}) — có thể tô tiếp hoặc bấm Ảnh gốc để khôi phục.`);
       } catch (err) {
@@ -821,8 +853,8 @@ const MainStudioApp: React.FC = () => {
       const restored = await api.restorePhotoOriginalSource(activePhotoId);
       const fresh = await api.listCatalogPhotos();
       setPhotos(fresh);
-      const prev = await api.getPhotoPreview(restored.id, 1800);
-      setActivePreviewUrl(prev.data_url);
+      const url = await loadBestPreviewUrl(restored.id);
+      setActivePreviewUrl(url);
       loadThumbnails([restored]);
       notify(`Đã khôi phục file ảnh gốc ban đầu (${restored.filename}).`);
     } catch (err) {
@@ -895,6 +927,8 @@ const MainStudioApp: React.FC = () => {
     photos,
     handleImportFiles,
     handleAutoEnhance,
+    handleUndo,
+    handleRedo,
     pushHistorySnapshot,
     loadThumbnails,
     openPhoto,
@@ -905,6 +939,8 @@ const MainStudioApp: React.FC = () => {
     photos,
     handleImportFiles,
     handleAutoEnhance,
+    handleUndo,
+    handleRedo,
     pushHistorySnapshot,
     loadThumbnails,
     openPhoto,
@@ -993,6 +1029,92 @@ const MainStudioApp: React.FC = () => {
           }
         }
         eventHandlersRef.current.notify(summary || `MCP: ${label}`);
+        api.getMcpHubInfo().then(setMcpInfo).catch(() => {});
+      }),
+    );
+
+    unsubs.push(
+      listen<{
+        action: string;
+        mode?: string;
+        photo_id?: string;
+        photo?: CatalogPhoto;
+        payload?: {
+          catalog_changed?: boolean;
+          presets_changed?: boolean;
+          logos_changed?: boolean;
+          collections_changed?: boolean;
+          open_photo_id?: string | null;
+          photo_id?: string;
+        };
+      }>("mcp-studio-ui-action", async (ev) => {
+        const { action, mode: nextMode, photo_id, photo, payload } = ev.payload;
+        if (action === "set_mode" && nextMode) {
+          if (nextMode === "batch_studio") {
+            setBatchStudioOpen(true);
+          } else if (nextMode === "export") {
+            setExportOpen(true);
+          } else if (
+            nextMode === "library" ||
+            nextMode === "develop" ||
+            nextMode === "plugins" ||
+            nextMode === "ai-mcp"
+          ) {
+            setBatchStudioOpen(false);
+            setExportOpen(false);
+            setMode(nextMode);
+          }
+        } else if (action === "undo") {
+          eventHandlersRef.current.handleUndo();
+        } else if (action === "redo") {
+          eventHandlersRef.current.handleRedo();
+        } else if (action === "open_photo" && photo_id) {
+          let match = eventHandlersRef.current.photos.find((p) => p.id === photo_id);
+          if (!match) {
+            const fresh = await api.listCatalogPhotos().catch(() => []);
+            if (fresh.length > 0) {
+              setPhotos(fresh);
+              match = fresh.find((p) => p.id === photo_id);
+            }
+          }
+          if (match) {
+            await eventHandlersRef.current.openPhoto(match);
+            setMode("develop");
+          }
+        } else if (action === "photo_reloaded" && photo) {
+          const fresh = await api.listCatalogPhotos().catch(() => []);
+          if (fresh.length > 0) setPhotos(fresh);
+          eventHandlersRef.current.loadThumbnails([photo]);
+          if (eventHandlersRef.current.activePhotoId === photo.id) {
+            const url = await loadBestPreviewUrl(photo.id).catch(() => null);
+            if (url) setActivePreviewUrl(url);
+            setParams(photo.develop);
+          }
+        } else if (action === "catalog_sync") {
+          if (payload?.catalog_changed || payload?.photo_id || payload?.open_photo_id) {
+            const fresh = await api.listCatalogPhotos().catch(() => []);
+            setPhotos(fresh);
+            eventHandlersRef.current.loadThumbnails(fresh);
+            const targetId = payload?.open_photo_id ?? payload?.photo_id;
+            if (targetId) {
+              const target = fresh.find((p) => p.id === targetId);
+              if (target && payload?.open_photo_id) {
+                await eventHandlersRef.current.openPhoto(target);
+              } else if (target && eventHandlersRef.current.activePhotoId === target.id) {
+                setParams(target.develop);
+              }
+            }
+          }
+          if (payload?.presets_changed) {
+            api.listAllPresets().then(setPresets).catch(() => {});
+          }
+          if (payload?.logos_changed) {
+            api.listBrandLogos().then(setSavedLogos).catch(() => {});
+          }
+          if (payload?.collections_changed) {
+            api.listCollections().then(setCollections).catch(() => {});
+          }
+        }
         api.getMcpHubInfo().then(setMcpInfo).catch(() => {});
       }),
     );
@@ -1445,8 +1567,9 @@ const MainStudioApp: React.FC = () => {
         onToggleFilmstrip={() => setShowFilmstrip((v) => !v)}
       />
 
-      {/* MODE 1: LIBRARY */}
+      {/* MODE 1: LIBRARY (Code-Split) */}
       {mode === "library" && (
+        <Suspense fallback={null}>
         <LibraryView
           photos={photos}
           thumbnails={thumbnails}
@@ -1614,6 +1737,7 @@ const MainStudioApp: React.FC = () => {
           onToggleTether={handleToggleTether}
           lang={lang}
         />
+        </Suspense>
       )}
 
       {/* MODE 2: DEVELOP STUDIO (LIGHTROOM CLONE + SURPASS) */}
@@ -1916,8 +2040,9 @@ const MainStudioApp: React.FC = () => {
         </div>
       )}
 
-      {/* MODE 3: 18 ONE-CLICK PLUGINS LAB */}
+      {/* MODE 3: 24 ONE-CLICK PLUGINS LAB (Code-Split) */}
       {mode === "plugins" && (
+        <Suspense fallback={null}>
         <PluginsLabView
           plugins={plugins}
           hasActivePhoto={activePhoto !== null}
@@ -1942,10 +2067,12 @@ const MainStudioApp: React.FC = () => {
           onImportTplugin={handleImportTplugin}
           onExportTplugin={handleExportTplugin}
         />
+        </Suspense>
       )}
 
-      {/* MODE 4: AI DIRECTOR & NATIVE RUST MCP 2.0 HUB */}
+      {/* MODE 4: AI DIRECTOR & NATIVE RUST MCP 3.0 HUB (Code-Split) */}
       {mode === "ai-mcp" && (
+        <Suspense fallback={null}>
         <AiMcpHubView
           activePhotoId={activePhotoId}
           activePhotoName={activePhoto?.filename ?? null}
@@ -2015,43 +2142,60 @@ const MainStudioApp: React.FC = () => {
             }
           }}
         />
+        </Suspense>
       )}
 
-      {/* Modals */}
-      <BatchFolderStudioModal
-        open={batchStudioOpen}
-        onClose={() => setBatchStudioOpen(false)}
-        photos={photos}
-        selectedIds={selectedIds}
-        activePhoto={activePhoto}
-        currentParams={params}
-        presets={presets}
-        savedLogos={savedLogos}
-        onSavePreset={async (name, category) => {
-          await api.saveCustomPreset(name, category, "T-Photo Batch Sample Preset", params);
-          const fresh = await api.listAllPresets();
-          setPresets(fresh);
-        }}
-        onImportLogo={handleImportBrandLogo}
-        onOpenSampleInDevelop={handleOpenSampleInDevelop}
-        onNotify={notify}
-      />
-      <ExportModal
-        open={exportOpen}
-        batchCount={selectedIds.length > 1 ? selectedIds.length : 1}
-        defaultFilename={activePhoto?.filename ?? "photo.jpg"}
-        defaultUpscale2x={activePhotoId ? Boolean(upscale2xPhotos[activePhotoId]) : false}
-        onClose={() => setExportOpen(false)}
-        onExportSingle={handleExportSingle}
-        onExportBatch={handleExportBatch}
-      />
-      <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
-      <CommandPalette
-        open={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        commands={paletteCommands}
-        lang={lang}
-      />
+      {/* Lazy-Mounted Modals (zero startup cost when closed!) */}
+      {batchStudioOpen && (
+        <Suspense fallback={null}>
+          <BatchFolderStudioModal
+            open={batchStudioOpen}
+            onClose={() => setBatchStudioOpen(false)}
+            photos={photos}
+            selectedIds={selectedIds}
+            activePhoto={activePhoto}
+            currentParams={params}
+            presets={presets}
+            savedLogos={savedLogos}
+            onSavePreset={async (name, category) => {
+              await api.saveCustomPreset(name, category, "T-Photo Batch Sample Preset", params);
+              const fresh = await api.listAllPresets();
+              setPresets(fresh);
+            }}
+            onImportLogo={handleImportBrandLogo}
+            onOpenSampleInDevelop={handleOpenSampleInDevelop}
+            onNotify={notify}
+          />
+        </Suspense>
+      )}
+      {exportOpen && (
+        <Suspense fallback={null}>
+          <ExportModal
+            open={exportOpen}
+            batchCount={selectedIds.length > 1 ? selectedIds.length : 1}
+            defaultFilename={activePhoto?.filename ?? "photo.jpg"}
+            defaultUpscale2x={activePhotoId ? Boolean(upscale2xPhotos[activePhotoId]) : false}
+            onClose={() => setExportOpen(false)}
+            onExportSingle={handleExportSingle}
+            onExportBatch={handleExportBatch}
+          />
+        </Suspense>
+      )}
+      {shortcutsOpen && (
+        <Suspense fallback={null}>
+          <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+        </Suspense>
+      )}
+      {commandPaletteOpen && (
+        <Suspense fallback={null}>
+          <CommandPalette
+            open={commandPaletteOpen}
+            onClose={() => setCommandPaletteOpen(false)}
+            commands={paletteCommands}
+            lang={lang}
+          />
+        </Suspense>
+      )}
 
       {/* Subtle Floating Toast */}
       {toast && (

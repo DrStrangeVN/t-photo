@@ -9,7 +9,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, AtomicU16, Ordering},
-    Arc, Mutex, RwLock,
+    Arc, Condvar, Mutex, RwLock,
 };
 use std::thread::JoinHandle;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
@@ -109,7 +109,7 @@ pub struct MuseRemoteMcpTokenResult {
     pub rotated: bool,
 }
 
-/// 3-tier permission gating for T-Photo Remote MCP tools.
+/// 3-tier permission gating for T-Photo Remote MCP tools (40 tools total).
 #[must_use]
 pub fn is_tool_allowed_for_remote(tool_name: &str, perm: RemoteMcpPermission) -> bool {
     match perm {
@@ -119,6 +119,8 @@ pub fn is_tool_allowed_for_remote(tool_name: &str, perm: RemoteMcpPermission) ->
             "list_presets"
                 | "list_plugins"
                 | "list_luts"
+                | "list_brand_logos"
+                | "list_style_profiles"
                 | "analyze_image"
                 | "render_preview_image"
                 | "compare_before_after_metrics"
@@ -128,9 +130,11 @@ pub fn is_tool_allowed_for_remote(tool_name: &str, perm: RemoteMcpPermission) ->
         RemoteMcpPermission::SafeControl => !matches!(
             tool_name,
             "batch_process"
+                | "batch_folder_pipeline"
                 | "batch_smart_export"
                 | "import_xmp_preset"
                 | "catalog_import_lrcat"
+                | "catalog_import_photos"
                 | "studio_live_command"
         ),
     }
@@ -235,7 +239,8 @@ pub fn config_store_path(data_dir: &Path) -> PathBuf {
 
 fn write_owner_only_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed creating security dir: {e}"))?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed creating security dir: {e}"))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -413,7 +418,12 @@ fn parse_origin(origin: &str) -> Option<(String, String)> {
     let trimmed = origin.trim();
     let (scheme, rest) = trimmed.split_once("://")?;
     let scheme_lower = scheme.to_ascii_lowercase();
-    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') || rest.contains('@') {
+    if rest.is_empty()
+        || rest.contains('/')
+        || rest.contains('?')
+        || rest.contains('#')
+        || rest.contains('@')
+    {
         return None;
     }
     Some((scheme_lower, rest.to_string()))
@@ -452,10 +462,7 @@ pub fn is_remote_tailscale_request(headers: &[(String, String)]) -> bool {
         }
         if matches!(
             key.as_str(),
-            "x-forwarded-for"
-                | "x-forwarded-host"
-                | "tailscale-user-login"
-                | "tailscale-user-name"
+            "x-forwarded-for" | "x-forwarded-host" | "tailscale-user-login" | "tailscale-user-name"
         ) {
             return true;
         }
@@ -550,10 +557,7 @@ impl MuseRemoteMcpState {
 
     #[must_use]
     pub fn config_snapshot(&self) -> MuseRemoteMcpConfig {
-        self.config
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_default()
+        self.config.read().map(|c| c.clone()).unwrap_or_default()
     }
 
     #[must_use]
@@ -630,7 +634,9 @@ impl MuseRemoteMcpState {
         }
         if let Some(p) = port {
             if p < MIN_REMOTE_MCP_PORT {
-                return Err(format!("Port must be between {MIN_REMOTE_MCP_PORT} and 65535"));
+                return Err(format!(
+                    "Port must be between {MIN_REMOTE_MCP_PORT} and 65535"
+                ));
             }
             next.port = p;
         }
@@ -662,9 +668,7 @@ impl MuseRemoteMcpState {
             .map(|t| mask_token_hint(&t))
             .unwrap_or_else(|_| "••••••••".to_string());
         let ts_host = detect_tailscale_magicdns();
-        let display_host = ts_host
-            .as_deref()
-            .unwrap_or("<machine>.<tailnet>.ts.net");
+        let display_host = ts_host.as_deref().unwrap_or("<machine>.<tailnet>.ts.net");
         let remote_url = format!("https://{display_host}/{APP_SLUG}/muse/mcp");
         let last_error = self.last_error.lock().ok().and_then(|g| g.clone());
 
@@ -710,7 +714,10 @@ pub struct MuseRemoteMcpServer {
 }
 
 impl MuseRemoteMcpServer {
-    pub fn start(state: Arc<MuseRemoteMcpState>, bind_port_override: Option<u16>) -> Result<Self, String> {
+    pub fn start(
+        state: Arc<MuseRemoteMcpState>,
+        bind_port_override: Option<u16>,
+    ) -> Result<Self, String> {
         let target_port = bind_port_override.unwrap_or_else(|| state.effective_port());
         let addr = format!("127.0.0.1:{target_port}");
         let server = match Server::http(&addr) {
@@ -733,12 +740,34 @@ impl MuseRemoteMcpServer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_clone = Arc::clone(&stop_flag);
 
+        const MAX_CONCURRENT_REQUESTS: usize = 12;
+        let inflight = Arc::new((Mutex::new(0usize), Condvar::new()));
+
         let handle = std::thread::spawn(move || {
             for request in srv_clone.incoming_requests() {
                 if stop_clone.load(Ordering::Relaxed) {
                     break;
                 }
-                handle_http_request(request, &st_clone);
+                // Bounded concurrent worker dispatch so heavy batch/inpaint calls never block parallel Muse requests!
+                {
+                    let (lock, cvar) = &*inflight;
+                    if let Ok(mut active) = lock.lock() {
+                        while *active >= MAX_CONCURRENT_REQUESTS {
+                            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *active += 1;
+                    }
+                }
+                let st_req = Arc::clone(&st_clone);
+                let inflight_req = Arc::clone(&inflight);
+                std::thread::spawn(move || {
+                    handle_http_request(request, &st_req);
+                    let (lock, cvar) = &*inflight_req;
+                    if let Ok(mut active) = lock.lock() {
+                        *active = active.saturating_sub(1);
+                        cvar.notify_one();
+                    }
+                });
             }
             st_clone.set_running(false, 0, None);
         });
@@ -865,7 +894,12 @@ fn handle_http_request(mut req: tiny_http::Request, state: &MuseRemoteMcpState) 
     let headers: Vec<(String, String)> = req
         .headers()
         .iter()
-        .map(|h| (h.field.as_str().as_str().to_string(), h.value.as_str().to_string()))
+        .map(|h| {
+            (
+                h.field.as_str().as_str().to_string(),
+                h.value.as_str().to_string(),
+            )
+        })
         .collect();
 
     // 1. Strict Host allowlist on all requests
@@ -875,12 +909,7 @@ fn handle_http_request(mut req: tiny_http::Request, state: &MuseRemoteMcpState) 
         .map(|(_, v)| v.as_str());
     let host_ok = host_val.is_some_and(is_allowed_host);
     if !host_ok {
-        respond_json(
-            req,
-            403,
-            &json!({ "error": "Forbidden Host header" }),
-            &[],
-        );
+        respond_json(req, 403, &json!({ "error": "Forbidden Host header" }), &[]);
         return;
     }
 
@@ -1054,9 +1083,8 @@ mod tests {
     ) -> RawHttpResp {
         let mut stream = TcpStream::connect(format!("127.0.0.1:{port}")).expect("connect");
         let payload = body.unwrap_or("");
-        let mut req_txt = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n"
-        );
+        let mut req_txt =
+            format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
         for (k, v) in extra_headers {
             req_txt.push_str(&format!("{k}: {v}\r\n"));
         }
@@ -1202,7 +1230,10 @@ mod tests {
             "POST",
             "/muse/mcp",
             &host,
-            &[("Authorization", "Bearer 0000000000000000000000000000000000000000000000000000000000000000")],
+            &[(
+                "Authorization",
+                "Bearer 0000000000000000000000000000000000000000000000000000000000000000",
+            )],
             Some(ping_body),
         );
         assert_eq!(r_wrong.status, 401);
@@ -1259,7 +1290,10 @@ mod tests {
             .len();
         assert_eq!(
             local_tools_len,
-            tools::tool_definitions().as_array().map(Vec::len).unwrap_or(0)
+            tools::tool_definitions()
+                .as_array()
+                .map(Vec::len)
+                .unwrap_or(0)
         );
 
         // 6. Enable Remote MCP live (default tier = read_only) & check config 0600 persisted
@@ -1313,10 +1347,14 @@ mod tests {
                 ("Origin", "https://mac.tail123.ts.net"),
                 ("Authorization", &auth_hdr),
             ],
-            Some(r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            ),
         );
         assert_eq!(r_init.status, 200);
-        assert!(r_init.header("mcp-session-id").is_some_and(|s| !s.is_empty()));
+        assert!(r_init
+            .header("mcp-session-id")
+            .is_some_and(|s| !s.is_empty()));
         assert_eq!(r_init.header("cache-control"), Some("no-store"));
 
         // Notification -> 202
@@ -1340,8 +1378,14 @@ mod tests {
             Some(r#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#),
         );
         assert_eq!(r_list_ro.status, 200);
-        let ro_count = r_list_ro.json()["result"]["tools"].as_array().expect("arr").len();
-        assert_eq!(ro_count, allowed_tool_names(RemoteMcpPermission::ReadOnly).len());
+        let ro_count = r_list_ro.json()["result"]["tools"]
+            .as_array()
+            .expect("arr")
+            .len();
+        assert_eq!(
+            ro_count,
+            allowed_tool_names(RemoteMcpPermission::ReadOnly).len()
+        );
         assert!(ro_count < local_tools_len);
 
         // Calling safe_control tool in read_only -> 403 -32003
@@ -1351,7 +1395,9 @@ mod tests {
             "/muse/mcp",
             &host,
             &[("Authorization", &auth_hdr)],
-            Some(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply_preset","arguments":{}}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"apply_preset","arguments":{}}}"#,
+            ),
         );
         assert_eq!(r_call_ro_deny.status, 403);
         assert_eq!(r_call_ro_deny.json()["error"]["code"], -32003);
@@ -1363,7 +1409,9 @@ mod tests {
             "/muse/mcp",
             &host,
             &[("Authorization", &auth_hdr)],
-            Some(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_presets","arguments":{}}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"list_presets","arguments":{}}}"#,
+            ),
         );
         assert_eq!(r_call_ro_ok.status, 200);
 
@@ -1377,7 +1425,9 @@ mod tests {
             "/muse/mcp",
             &host,
             &[("Authorization", &auth_hdr)],
-            Some(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"apply_preset","arguments":{}}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"apply_preset","arguments":{}}}"#,
+            ),
         );
         assert_eq!(r_sc_ok.status, 200);
 
@@ -1387,15 +1437,15 @@ mod tests {
             "/muse/mcp",
             &host,
             &[("Authorization", &auth_hdr)],
-            Some(r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"studio_live_command","arguments":{"action":"get_state"}}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"studio_live_command","arguments":{"action":"get_state"}}}"#,
+            ),
         );
         assert_eq!(r_sc_deny.status, 403);
         assert_eq!(r_sc_deny.json()["error"]["code"], -32003);
 
         // Switch live to full: studio_live_command reaches tool handler (HTTP 200) & tools/list returns all tools
-        state
-            .update_config(None, Some("full"), None)
-            .expect("full");
+        state.update_config(None, Some("full"), None).expect("full");
         let r_list_full = raw_request(
             port,
             "POST",
@@ -1405,7 +1455,10 @@ mod tests {
             Some(r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#),
         );
         assert_eq!(
-            r_list_full.json()["result"]["tools"].as_array().expect("arr").len(),
+            r_list_full.json()["result"]["tools"]
+                .as_array()
+                .expect("arr")
+                .len(),
             local_tools_len
         );
         let r_full_ok = raw_request(
@@ -1414,7 +1467,9 @@ mod tests {
             "/muse/mcp",
             &host,
             &[("Authorization", &auth_hdr)],
-            Some(r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch_process","arguments":{}}}"#),
+            Some(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"batch_process","arguments":{}}}"#,
+            ),
         );
         assert_eq!(r_full_ok.status, 200);
 
@@ -1445,7 +1500,9 @@ mod tests {
         assert_eq!(r_new.status, 200);
 
         // 11. Live disable -> 403 -32001
-        state.update_config(Some(false), None, None).expect("disable");
+        state
+            .update_config(Some(false), None, None)
+            .expect("disable");
         let r_off = raw_request(
             port,
             "POST",
@@ -1457,6 +1514,45 @@ mod tests {
         assert_eq!(r_off.status, 403);
         assert_eq!(r_off.json()["error"]["code"], -32001);
 
+        server.stop();
+    }
+
+    #[test]
+    fn muse_remote_mcp_handles_parallel_concurrent_requests() {
+        let dir = tempdir().expect("tempdir");
+        let state = Arc::new(MuseRemoteMcpState::load_isolated(dir.path().to_path_buf()));
+        state
+            .update_config(Some(true), Some("full"), None)
+            .expect("enable full");
+        let server = MuseRemoteMcpServer::start(Arc::clone(&state), Some(0)).expect("start");
+        let port = server.bound_port();
+        let token = state.reveal_token().expect("token").token;
+
+        let mut handles = Vec::new();
+        for i in 0..8u64 {
+            let tok = token.clone();
+            handles.push(std::thread::spawn(move || {
+                let host = format!("127.0.0.1:{port}");
+                let auth = format!("Bearer {tok}");
+                let body = format!(
+                    r#"{{"jsonrpc":"2.0","id":{},"method":"tools/call","params":{{"name":"list_brand_logos","arguments":{{}}}}}}"#,
+                    100 + i
+                );
+                let resp = raw_request(
+                    port,
+                    "POST",
+                    "/muse/mcp",
+                    &host,
+                    &[("Authorization", &auth)],
+                    Some(&body),
+                );
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.json()["result"]["isError"], false);
+            }));
+        }
+        for h in handles {
+            h.join().expect("worker joined");
+        }
         server.stop();
     }
 }

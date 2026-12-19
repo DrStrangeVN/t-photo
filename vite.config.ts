@@ -16,5 +16,14 @@ export default defineConfig({
     target: ["es2022", "safari16"],
     minify: "esbuild",
     sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          "vendor-react": ["react", "react-dom"],
+          "vendor-icons": ["lucide-react"],
+          "engine-webgl": ["./src/engine/webglPipeline.ts"],
+        },
+      },
+    },
   },
 });
