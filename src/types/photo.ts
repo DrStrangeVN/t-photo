@@ -148,6 +148,74 @@ export interface PortraitParams {
   face_boxes: Array<[number, number, number, number]>;
 }
 
+export interface FilmLabParams {
+  enabled: boolean;
+  cmy_cyan: number;
+  cmy_magenta: number;
+  cmy_yellow: number;
+  print_density: number;
+  film_compression: number;
+  optical_bloom: number;
+  rgb_silver_grain: number;
+}
+
+export type EffectBlendMode = "normal" | "multiply" | "screen" | "overlay" | "soft_light";
+
+export interface EffectLayer {
+  id: string;
+  name: string;
+  kind:
+    | "bleach_bypass"
+    | "split_warmth"
+    | "matte_lift"
+    | "orton_dream"
+    | "film_halation"
+    | "clarity_punch"
+    | string;
+  enabled: boolean;
+  opacity: number;
+  intensity: number;
+  blend_mode: EffectBlendMode;
+}
+
+export type SoftProofMode = "off" | "srgb" | "display_p3" | "adobe_rgb" | "cmyk_print";
+export type StudioLang = "vi" | "en";
+
+export interface TPluginSliderDef {
+  key: string;
+  label: string;
+  min: number;
+  max: number;
+  default_value: number;
+}
+
+export interface TPluginBundle {
+  sdk_version: string;
+  id: string;
+  name: string;
+  author: string;
+  version: string;
+  category: string;
+  badge: string;
+  description: string;
+  params: DevelopParams;
+  effect_layers: EffectLayer[];
+  sliders: TPluginSliderDef[];
+  optional_glsl_snippet?: string | null;
+}
+
+export interface TetherStatus {
+  active: boolean;
+  watch_dir: string | null;
+  imported_count: number;
+}
+
+export interface ScopeFrame {
+  width: number;
+  height: number;
+  pixels: Uint8Array;
+}
+
 export interface AutoGeometrySuggestion {
   straighten_deg: number;
   horizon_confidence: number;
@@ -286,6 +354,8 @@ export interface DevelopParams {
   lens_profile_name?: string | null;
   lens_blur?: OpticalLensBlurParams;
   portrait?: PortraitParams;
+  film_lab?: FilmLabParams;
+  effect_stack?: EffectLayer[];
 }
 
 export interface ExifMetadata {
@@ -645,6 +715,21 @@ export function defaultDevelopParams(): DevelopParams {
     lens_profile_name: null,
     lens_blur: defaultOpticalLensBlur(),
     portrait: defaultPortraitParams(),
+    film_lab: defaultFilmLabParams(),
+    effect_stack: [],
+  };
+}
+
+export function defaultFilmLabParams(): FilmLabParams {
+  return {
+    enabled: false,
+    cmy_cyan: 0,
+    cmy_magenta: 0,
+    cmy_yellow: 0,
+    print_density: 0,
+    film_compression: 0,
+    optical_bloom: 0,
+    rgb_silver_grain: 0,
   };
 }
 
@@ -790,5 +875,21 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
           eye_enhance: clamp(src.portrait.eye_enhance * f, 0, 100),
         }
       : defaultPortraitParams(),
+    film_lab: src.film_lab
+      ? {
+          enabled: src.film_lab.enabled && f > 0.01,
+          cmy_cyan: clamp(src.film_lab.cmy_cyan * f, -100, 100),
+          cmy_magenta: clamp(src.film_lab.cmy_magenta * f, -100, 100),
+          cmy_yellow: clamp(src.film_lab.cmy_yellow * f, -100, 100),
+          print_density: clamp(src.film_lab.print_density * f, -100, 100),
+          film_compression: clamp(src.film_lab.film_compression * f, 0, 100),
+          optical_bloom: clamp(src.film_lab.optical_bloom * f, 0, 100),
+          rgb_silver_grain: clamp(src.film_lab.rgb_silver_grain * f, 0, 100),
+        }
+      : defaultFilmLabParams(),
+    effect_stack: (src.effect_stack ?? []).map((layer) => ({
+      ...layer,
+      opacity: clamp(layer.opacity * f, 0, 100),
+    })),
   };
 }

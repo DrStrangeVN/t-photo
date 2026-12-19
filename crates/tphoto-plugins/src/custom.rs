@@ -55,6 +55,21 @@ pub fn list_all_plugins() -> Vec<PluginInfo> {
                 source: "user".to_string(),
             });
         }
+        for sdk_p in crate::sdk::load_tplugin_bundles_from_dir(&dir) {
+            all.push(PluginInfo {
+                id: sdk_p.id,
+                name: sdk_p.name,
+                category: sdk_p.category,
+                badge: sdk_p.badge,
+                description: format!(
+                    "{} (v{} · {})",
+                    sdk_p.description, sdk_p.version, sdk_p.author
+                ),
+                requires_reference: false,
+                supports_intensity: true,
+                source: "tplugin-sdk".to_string(),
+            });
+        }
     }
     all
 }
@@ -104,6 +119,28 @@ pub fn apply_any_plugin(
                         plugin_name: found.name.clone(),
                         params: next,
                         summary: format!("Đã áp dụng User Plugin '{}'.", found.name),
+                        upscale_2x_requested: false,
+                    });
+                }
+                if let Some(sdk_p) = crate::sdk::load_tplugin_bundles_from_dir(&dir)
+                    .into_iter()
+                    .find(|m| m.id == plugin_id)
+                {
+                    let mut merged_look = sdk_p.params.clone();
+                    for layer in sdk_p.effect_layers {
+                        if !merged_look.effect_stack.iter().any(|e| e.id == layer.id) {
+                            merged_look.effect_stack.push(layer);
+                        }
+                    }
+                    let next = base.apply_look_preserving_crop(&merged_look, intensity_percent);
+                    return Ok(PluginApplyResult {
+                        plugin_id: sdk_p.id,
+                        plugin_name: sdk_p.name.clone(),
+                        params: next,
+                        summary: format!(
+                            "Đã áp dụng .tplugin SDK '{}' (v{}).",
+                            sdk_p.name, sdk_p.version
+                        ),
                         upscale_2x_requested: false,
                     });
                 }

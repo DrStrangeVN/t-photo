@@ -1,0 +1,76 @@
+// language: TypeScript, file: src/i18n.ts, target: React 19 VI/EN Instant UI Dictionary
+import type { StudioLang } from "./types/photo";
+
+const VI = {
+  "nav.library": "Thư viện",
+  "nav.develop": "Chỉnh sửa",
+  "nav.plugins": "Plugins · Nét 1 chạm",
+  "nav.aiMcp": "AI & MCP Hub",
+  "top.export": "Xuất ảnh",
+  "top.import": "Nhập ảnh (⌘O)",
+  "top.undo": "Hoàn tác (⌘Z)",
+  "top.redo": "Làm lại (⌘⇧Z)",
+  "top.shortcuts": "Phím tắt chuẩn Lightroom (?)",
+  "top.palette": "Bảng lệnh nhanh (⌘⇧P)",
+  "top.theme": "Chuyển Giao diện Tối / Sáng",
+  "top.lang": "Chuyển ngôn ngữ Tiếng Việt / English",
+  "scope.histogram": "Histogram",
+  "scope.waveform": "Waveform",
+  "scope.parade": "Parade",
+  "scope.vectorscope": "Vectorscope",
+  "scope.dragHint": "Kéo ngang trên biểu đồ để chỉnh nhanh vùng sáng",
+  "inspector.soloMode": "Solo",
+  "inspector.soloTitle": "Chế độ Solo: Mở một mục tự động đóng các mục khác",
+  "inspector.filmLab": "Film Lab (CMY Tuyến Tính)",
+  "inspector.effectStack": "Chuỗi Hiệu Ứng (Effect Stack)",
+  "viewport.proofOff": "Proof: Tắt",
+  "viewport.gamutWarn": "Gamut",
+  "viewport.edr": "P3/EDR",
+  "lib.hdrMerge": "Ghép HDR",
+  "lib.panorama": "Ghép Panorama",
+  "lib.focusStack": "Focus Stack",
+  "lib.tetherStart": "Tether",
+  "lib.tetherStop": "Đang Tether",
+  "palette.placeholder": "Tìm lệnh, preset, AI, Soft Proofing, HDR, Tether…",
+  "palette.empty": "Không tìm thấy lệnh phù hợp",
+} as const;
+
+export type I18nKey = keyof typeof VI;
+
+const EN: Record<I18nKey, string> = {
+  "nav.library": "Library",
+  "nav.develop": "Develop",
+  "nav.plugins": "Plugins · 1-Click",
+  "nav.aiMcp": "AI & MCP Hub",
+  "top.export": "Export",
+  "top.import": "Import Photos (⌘O)",
+  "top.undo": "Undo (⌘Z)",
+  "top.redo": "Redo (⌘⇧Z)",
+  "top.shortcuts": "Lightroom Shortcuts (?)",
+  "top.palette": "Command Palette (⌘⇧P)",
+  "top.theme": "Toggle Dark / Light Mode",
+  "top.lang": "Switch Vietnamese / English",
+  "scope.histogram": "Histogram",
+  "scope.waveform": "Waveform",
+  "scope.parade": "Parade",
+  "scope.vectorscope": "Vectorscope",
+  "scope.dragHint": "Drag horizontally on zones to adjust Blacks/Shadows/Exposure/Highlights/Whites",
+  "inspector.soloMode": "Solo",
+  "inspector.soloTitle": "Solo Accordion Mode: opening one section collapses siblings",
+  "inspector.filmLab": "True Linear Film Lab",
+  "inspector.effectStack": "Modular Effect Stack",
+  "viewport.proofOff": "Proof: Off",
+  "viewport.gamutWarn": "Gamut",
+  "viewport.edr": "P3/EDR",
+  "lib.hdrMerge": "HDR Merge",
+  "lib.panorama": "Panorama",
+  "lib.focusStack": "Focus Stack",
+  "lib.tetherStart": "Tether",
+  "lib.tetherStop": "Tethering",
+  "palette.placeholder": "Search commands, presets, AI, Soft Proofing, HDR, Tether…",
+  "palette.empty": "No matching command",
+};
+
+export function tr(lang: StudioLang, key: I18nKey): string {
+  return lang === "en" ? EN[key] : VI[key];
+}

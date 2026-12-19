@@ -24,12 +24,18 @@ import {
   type PhotoPreset,
   type PhotoSnapshot,
   type PluginInfo,
+  type ScopeFrame,
+  type SoftProofMode,
+  type StudioLang,
   type StudioMode,
+  type TetherStatus,
   defaultDevelopParams,
   defaultOpticalLensBlur,
   defaultPortraitParams,
   scaleDevelopParams,
 } from "./types/photo";
+import { studioMidi } from "./engine/midiController";
+import { CommandPalette, type PaletteCommand } from "./components/CommandPalette";
 import { TopBar } from "./components/TopBar";
 import { LibraryView } from "./components/LibraryView";
 import { LeftPresetDock, type HistoryEntry } from "./components/LeftPresetDock";
@@ -69,6 +75,17 @@ const MainStudioApp: React.FC = () => {
   const [theme, setTheme] = useState<"dark" | "light">("dark");
   const [glassLevel, setGlassLevel] = useState<number>(0.56);
   const [backdrop, setBackdrop] = useState<CanvasBackdrop>("dark");
+  const [lang, setLang] = useState<StudioLang>("vi");
+  const [softProofMode, setSoftProofMode] = useState<SoftProofMode>("off");
+  const [showGamutWarning, setShowGamutWarning] = useState(false);
+  const [hdrEdr, setHdrEdr] = useState(false);
+  const [scopeFrame, setScopeFrame] = useState<ScopeFrame | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [tetherStatus, setTetherStatus] = useState<TetherStatus>({
+    active: false,
+    watch_dir: null,
+    imported_count: 0,
+  });
 
   // Catalog & active photo
   const [photos, setPhotos] = useState<CatalogPhoto[]>([]);
@@ -286,7 +303,7 @@ const MainStudioApp: React.FC = () => {
   // Initial Studio Boot: Restore persisted settings + Catalog + Presets + LUTs + Plugins + MCP Hub + Live agy-forge
   useEffect(() => {
     const boot = async () => {
-      const [cat, colls, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance] = await Promise.all([
+      const [cat, colls, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance, savedLang, tStatus] = await Promise.all([
         api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
         api.listCollections().catch(() => [] as CatalogCollection[]),
         api.listAllPresets().catch(() => [] as PhotoPreset[]),
@@ -296,7 +313,11 @@ const MainStudioApp: React.FC = () => {
         api.getAppSetting("llm_config").catch(() => null),
         api.getAppSetting("upscale2x_photos").catch(() => null),
         api.getAppSetting("studio_appearance").catch(() => null),
+        api.getAppSetting("studio_lang").catch(() => null),
+        api.getTetherStatus().catch(() => ({ active: false, watch_dir: null, imported_count: 0 } as TetherStatus)),
       ]);
+      if (savedLang === "vi" || savedLang === "en") setLang(savedLang);
+      setTetherStatus(tStatus);
       if (savedAppearance) {
         try {
           const parsed = JSON.parse(savedAppearance) as { theme?: "dark" | "light"; glassLevel?: number };
@@ -812,6 +833,21 @@ const MainStudioApp: React.FC = () => {
     );
 
     unsubs.push(
+      listen<{ photo: CatalogPhoto; watch_dir: string; imported_count: number }>(
+        "tether-photo-imported",
+        async (ev) => {
+          const { photo, watch_dir, imported_count } = ev.payload;
+          setTetherStatus({ active: true, watch_dir, imported_count });
+          const fresh = await api.listCatalogPhotos().catch(() => []);
+          if (fresh.length > 0) setPhotos(fresh);
+          eventHandlersRef.current.loadThumbnails([photo]);
+          eventHandlersRef.current.openPhoto(photo);
+          eventHandlersRef.current.notify(`Tethered shot #${imported_count}: ${photo.filename}`);
+        },
+      ),
+    );
+
+    unsubs.push(
       listen<{ action: string }>("popover-quick-action", (ev) => {
         if (ev.payload.action === "import") eventHandlersRef.current.handleImportFiles();
         else if (ev.payload.action === "auto-enhance") eventHandlersRef.current.handleAutoEnhance();
@@ -902,6 +938,9 @@ const MainStudioApp: React.FC = () => {
       } else if (meta && e.key.toLowerCase() === "e") {
         e.preventDefault();
         setExportOpen(true);
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
       } else if (meta && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setMode("develop");
@@ -956,6 +995,7 @@ const MainStudioApp: React.FC = () => {
         setObjectRemoveMode(false);
         setQuickAiOpen(false);
         setShortcutsOpen(false);
+        setCommandPaletteOpen(false);
         setExportOpen(false);
       } else if (e.key === "F6") {
         setShowFilmstrip((v) => !v);
@@ -1001,6 +1041,181 @@ const MainStudioApp: React.FC = () => {
     notify,
     cropMode,
     handleToggleMaskBrushMode,
+  ]);
+
+  // Live WebMIDI Hardware Controller binding into active Develop sliders & actions
+  const midiLatestRef = useRef({ params, commitParams, handleUndo, handleRedo, activePhotoId });
+  midiLatestRef.current = { params, commitParams, handleUndo, handleRedo, activePhotoId };
+  useEffect(() => {
+    const offParam = studioMidi.subscribeParamChange((paramKey, val) => {
+      const { params: cur, commitParams: commit } = midiLatestRef.current;
+      commit({ ...cur, [paramKey]: val });
+    });
+    const offAction = studioMidi.subscribeAction((act) => {
+      const cur = midiLatestRef.current;
+      if (act === "undo") cur.handleUndo();
+      else if (act === "redo") cur.handleRedo();
+      else if ((act === "pick" || act === "reject") && cur.activePhotoId) {
+        api.updatePhotoMetadata(cur.activePhotoId, undefined, act).catch(() => {});
+        setPhotos((prev) => prev.map((p) => (p.id === cur.activePhotoId ? { ...p, flag: act } : p)));
+      }
+    });
+    return () => {
+      offParam();
+      offAction();
+    };
+  }, []);
+
+  // Phase 4 Computational Photography (HDR / Panorama / Focus Stack), Tethered Shooting & .tplugin SDK
+  const handleToggleTether = useCallback(async () => {
+    try {
+      if (tetherStatus.active) {
+        const st = await api.stopTetherWatch();
+        setTetherStatus(st);
+        notify("Đã dừng Tethered Shooting.");
+        return;
+      }
+      const dir = await api.pickFolder();
+      if (!dir) return;
+      const st = await api.startTetherWatch(dir);
+      setTetherStatus(st);
+      notify(`Đang theo dõi Tethered Shooting tại: ${dir}`);
+    } catch (err) {
+      notify(`Lỗi Tether: ${String(err)}`);
+    }
+  }, [tetherStatus.active, notify]);
+
+  const handleComputationalMerge = useCallback(
+    async (kind: "hdr" | "pano" | "focus") => {
+      if (selectedIds.length < 2) {
+        notify("Cần chọn ít nhất 2 ảnh trong Thư viện để ghép.");
+        return;
+      }
+      const label = kind === "hdr" ? "HDR Exposure Fusion" : kind === "pano" ? "Panorama" : "Focus Stack";
+      notify(`Đang chạy ${label} (${selectedIds.length} ảnh · Rust Rayon)…`);
+      try {
+        const created =
+          kind === "hdr"
+            ? await api.mergeHdrPhotos(selectedIds)
+            : kind === "pano"
+              ? await api.stitchPanoramaPhotos(selectedIds)
+              : await api.mergeFocusStackPhotos(selectedIds);
+        const fresh = await api.listCatalogPhotos();
+        setPhotos(fresh);
+        loadThumbnails([created]);
+        openPhoto(created);
+        setMode("develop");
+        notify(`Hoàn tất ${label}: ${created.filename} (${created.width}×${created.height})`);
+      } catch (err) {
+        notify(`Lỗi ${label}: ${String(err)}`);
+      }
+    },
+    [selectedIds, loadThumbnails, openPhoto, notify],
+  );
+
+  const handleImportTplugin = useCallback(async () => {
+    const file = await api.pickTpluginFile();
+    if (!file) return;
+    try {
+      const bundle = await api.importTpluginFile(file);
+      const fresh = await api.listPlugins();
+      setPlugins(fresh);
+      notify(`Đã cài .tplugin SDK "${bundle.name}" (v${bundle.version}, ${bundle.effect_layers.length} effect layers).`);
+    } catch (err) {
+      notify(`Lỗi nhập .tplugin: ${String(err)}`);
+    }
+  }, [notify]);
+
+  const handleExportTplugin = useCallback(async () => {
+    const outPath = await api.pickSavePath("T-Photo_Look.tplugin", "tplugin");
+    if (!outPath) return;
+    try {
+      const stem = outPath.split("/").pop()?.replace(/\.tplugin$/i, "") || "T-Photo Look";
+      await api.exportTpluginBundle(
+        {
+          sdk_version: "1.0",
+          id: `tplugin-${Date.now().toString(36)}`,
+          name: stem,
+          author: "T-Photo Studio",
+          version: "1.0.0",
+          category: "T-Plugin SDK",
+          badge: "SDK",
+          description: `Portable .tplugin bundle (${params.effect_stack?.length ?? 0} effect layers, Film Lab ${params.film_lab?.enabled ? "ON" : "OFF"}).`,
+          params,
+          effect_layers: params.effect_stack ?? [],
+          sliders: [{ key: "intensity", label: "Intensity", min: 0, max: 150, default_value: 100 }],
+          optional_glsl_snippet: null,
+        },
+        outPath,
+      );
+      notify(`Đã xuất gói .tplugin SDK: ${outPath}`);
+    } catch (err) {
+      notify(`Lỗi xuất .tplugin: ${String(err)}`);
+    }
+  }, [params, notify]);
+
+  const handleStraightenDelta = useCallback(
+    (deltaDeg: number) => {
+      const nextAngle = Math.max(-45, Math.min(45, Number((params.crop.straighten + deltaDeg).toFixed(2))));
+      commitParams({ ...params, crop: { ...params.crop, straighten: nextAngle } });
+    },
+    [params, commitParams],
+  );
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const base: PaletteCommand[] = [
+      { id: "mode-lib", title: "Chuyển sang Thư viện (Library)", category: "Studio", shortcut: "⌘1", run: () => setMode("library") },
+      { id: "mode-dev", title: "Chuyển sang Chỉnh sửa (Develop)", category: "Studio", shortcut: "⌘2", run: () => setMode("develop") },
+      { id: "mode-plug", title: "Mở Kho Plugin 1 chạm", category: "Studio", shortcut: "⌘3", run: () => setMode("plugins") },
+      { id: "mode-ai", title: "Mở AI Director & MCP 2.0 Hub", category: "Studio", shortcut: "⌘4", run: () => setMode("ai-mcp") },
+      { id: "ai-auto", title: "AI Auto Enhance (Tối ưu sáng & màu)", category: "AI", shortcut: "⌘⇧A", run: handleAutoEnhance },
+      { id: "ai-crisp", title: "Nét căng 1 chạm (Ultra Crisp HD)", category: "AI", run: handleInstantCrisp },
+      { id: "ai-horizon", title: "AI Auto Straighten & Smart Crop (ANE)", category: "AI", run: handleAiAutoStraighten },
+      { id: "ai-quick", title: "Bật thanh AI Director trực tiếp", category: "AI", shortcut: "⌘K", run: () => { setMode("develop"); setQuickAiOpen(true); } },
+      { id: "proof-cmyk", title: "Soft Proofing: CMYK Print + Cảnh báo Gamut", category: "Color", keywords: "icc print gamut", run: () => { setMode("develop"); setSoftProofMode("cmyk_print"); setShowGamutWarning(true); notify("Đã bật CMYK Soft Proofing + Out-of-Gamut Warning."); } },
+      { id: "proof-off", title: "Tắt ICC Soft Proofing", category: "Color", run: () => { setSoftProofMode("off"); setShowGamutWarning(false); } },
+      { id: "toggle-edr", title: `Wide Display P3 & HDR EDR (${hdrEdr ? "Đang bật" : "Đang tắt"})`, category: "Color", run: () => setHdrEdr((v) => !v) },
+      { id: "toggle-clip", title: "Cảnh báo cháy sáng / bệt tối (Clipping Zebra)", category: "Viewport", shortcut: "J", run: () => setShowClipping((v) => !v) },
+      { id: "toggle-mask-ov", title: "Lớp phủ đỏ Ruby Mask Overlay", category: "Masking", shortcut: "O", run: () => setShowMaskOverlay((v) => !v) },
+      { id: "merge-hdr", title: "Ghép ảnh HDR Exposure Fusion (từ ảnh đang chọn)", category: "Merge", run: () => handleComputationalMerge("hdr") },
+      { id: "merge-pano", title: "Ghép ảnh toàn cảnh Panorama", category: "Merge", run: () => handleComputationalMerge("pano") },
+      { id: "merge-focus", title: "Ghép Focus Stack siêu nét Macro", category: "Merge", run: () => handleComputationalMerge("focus") },
+      { id: "tether", title: tetherStatus.active ? "Dừng Tethered Shooting" : "Bắt đầu Tethered Shooting (Theo dõi máy ảnh)", category: "Studio", run: handleToggleTether },
+      { id: "tplugin-in", title: "Nhập gói mở rộng .tplugin SDK", category: "SDK", run: handleImportTplugin },
+      { id: "tplugin-out", title: "Xuất Grade + Film Lab + Effect Stack ra .tplugin", category: "SDK", run: handleExportTplugin },
+      { id: "import", title: "Nhập ảnh / Camera RAW vào Studio", category: "File", shortcut: "⌘O", run: handleImportFiles },
+      { id: "export", title: "Xuất ảnh (16-bit PNG/TIFF, HEIC, AVIF, HDR JPEG)", category: "File", shortcut: "⌘E", run: () => setExportOpen(true) },
+      { id: "toggle-lang", title: `Chuyển ngôn ngữ giao diện (${lang === "vi" ? "Tiếng Việt → English" : "English → Tiếng Việt"})`, category: "UI", run: () => { const nxt: StudioLang = lang === "vi" ? "en" : "vi"; setLang(nxt); api.setAppSetting("studio_lang", nxt).catch(() => {}); } },
+      { id: "toggle-theme", title: `Chuyển giao diện (${theme === "dark" ? "Tối → Sáng" : "Sáng → Tối"})`, category: "UI", run: () => { const nxt = theme === "dark" ? "light" : "dark"; setTheme(nxt); api.setAppSetting("studio_appearance", JSON.stringify({ theme: nxt, glassLevel })).catch(() => {}); api.syncAppearanceAcrossWindows(nxt, glassLevel).catch(() => {}); } },
+    ];
+    const presetCmds: PaletteCommand[] = presets.slice(0, 24).map((p) => ({
+      id: `preset-${p.id}`,
+      title: `Áp Preset: ${p.name}`,
+      category: p.category,
+      keywords: p.tags.join(" "),
+      run: () => {
+        setMode("develop");
+        handleSelectPreset(p);
+      },
+    }));
+    return [...base, ...presetCmds];
+  }, [
+    handleAutoEnhance,
+    handleInstantCrisp,
+    handleAiAutoStraighten,
+    hdrEdr,
+    handleComputationalMerge,
+    tetherStatus.active,
+    handleToggleTether,
+    handleImportTplugin,
+    handleExportTplugin,
+    handleImportFiles,
+    lang,
+    theme,
+    glassLevel,
+    presets,
+    handleSelectPreset,
+    notify,
   ]);
 
   const handleExportSingle = async (opts: ExportOptions) => {
@@ -1070,6 +1285,13 @@ const MainStudioApp: React.FC = () => {
         onImport={handleImportFiles}
         onExport={() => setExportOpen(true)}
         onShowShortcuts={() => setShortcutsOpen(true)}
+        onOpenPalette={() => setCommandPaletteOpen(true)}
+        lang={lang}
+        onToggleLang={() => {
+          const next: StudioLang = lang === "vi" ? "en" : "vi";
+          setLang(next);
+          api.setAppSetting("studio_lang", next).catch(() => {});
+        }}
         showLeftDock={showLeftDock}
         showRightDock={showRightDock}
         showFilmstrip={showFilmstrip}
@@ -1239,6 +1461,12 @@ const MainStudioApp: React.FC = () => {
             notify(`Đã đồng bộ công thức màu hiện tại lên ${count} ảnh!`);
           }}
           onBatchExport={() => setExportOpen(true)}
+          onMergeHdr={() => handleComputationalMerge("hdr")}
+          onStitchPanorama={() => handleComputationalMerge("pano")}
+          onMergeFocusStack={() => handleComputationalMerge("focus")}
+          tetherStatus={tetherStatus}
+          onToggleTether={handleToggleTether}
+          lang={lang}
         />
       )}
 
@@ -1358,6 +1586,15 @@ const MainStudioApp: React.FC = () => {
               backdrop={backdrop}
               onBackdropChange={setBackdrop}
               onHistogramUpdate={setHistogram}
+              onScopeFrameUpdate={setScopeFrame}
+              softProofMode={softProofMode}
+              onSoftProofModeChange={setSoftProofMode}
+              showGamutWarning={showGamutWarning}
+              onToggleGamutWarning={() => setShowGamutWarning((v) => !v)}
+              hdrEdr={hdrEdr}
+              onToggleHdrEdr={() => setHdrEdr((v) => !v)}
+              onStraightenDelta={handleStraightenDelta}
+              lang={lang}
               onCropRectChange={(left, top, right, bottom, commit) =>
                 commitParams(
                   { ...params, crop: { ...params.crop, left, top, right, bottom } },
@@ -1396,6 +1633,8 @@ const MainStudioApp: React.FC = () => {
                 params={params}
                 exif={activePhoto?.exif}
                 histogram={histogram}
+                scopeFrame={scopeFrame}
+                lang={lang}
                 showClipping={showClipping}
                 onToggleClipping={() => setShowClipping((c) => !c)}
                 onChange={(next, lbl) => commitParams(next, lbl)}
@@ -1512,6 +1751,8 @@ const MainStudioApp: React.FC = () => {
             setPlugins(fresh);
             notify(`Đã cài đặt Custom Plugin "${name}".`);
           }}
+          onImportTplugin={handleImportTplugin}
+          onExportTplugin={handleExportTplugin}
         />
       )}
 
@@ -1599,6 +1840,12 @@ const MainStudioApp: React.FC = () => {
         onExportBatch={handleExportBatch}
       />
       <ShortcutModal open={shortcutsOpen} onClose={() => setShortcutsOpen(false)} />
+      <CommandPalette
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        commands={paletteCommands}
+        lang={lang}
+      />
 
       {/* Subtle Floating Toast */}
       {toast && (

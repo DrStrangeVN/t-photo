@@ -521,6 +521,42 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     };
     cases.push(("phase2_portrait_studio_and_lens_blur", p_p2_portrait, 4.0));
 
+    // Case 21: Phase 4 — True Linear Film Lab (CMY Printer Lights + Print Density + Highlight Roll-Off + RGB Silver Grain) + Modular Effect Stack
+    let p_p4_film_fx = DevelopParams {
+        film_lab: tphoto_engine::FilmLabParams {
+            enabled: true,
+            cmy_cyan: 18.0,
+            cmy_magenta: -10.0,
+            cmy_yellow: 24.0,
+            print_density: 22.0,
+            film_compression: 48.0,
+            optical_bloom: 36.0,
+            rgb_silver_grain: 28.0,
+        },
+        effect_stack: vec![
+            tphoto_engine::EffectLayer {
+                id: "fx-split".into(),
+                name: "Split Warmth".into(),
+                kind: "split_warmth".into(),
+                enabled: true,
+                opacity: 72.0,
+                intensity: 80.0,
+                blend_mode: tphoto_engine::EffectBlendMode::SoftLight,
+            },
+            tphoto_engine::EffectLayer {
+                id: "fx-bleach".into(),
+                name: "Bleach Bypass".into(),
+                kind: "bleach_bypass".into(),
+                enabled: true,
+                opacity: 35.0,
+                intensity: 65.0,
+                blend_mode: tphoto_engine::EffectBlendMode::Overlay,
+            },
+        ],
+        ..DevelopParams::default()
+    };
+    cases.push(("phase4_film_lab_and_effect_stack", p_p4_film_fx, 2.0));
+
     // Prepare Kodak 2383 LUT payload matching load_lut_texture command (including RGB16F float data)
     let kodak = resolve_lut("lut:kodak-2383").expect("resolve kodak lut");
     let mut kodak_u8 = Vec::with_capacity(kodak.data.len() * 3);

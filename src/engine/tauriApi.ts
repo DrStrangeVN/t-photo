@@ -31,6 +31,8 @@ import type {
   PluginInfo,
   PortraitParams,
   StyleProfileSummary,
+  TetherStatus,
+  TPluginBundle,
 } from "../types/photo";
 
 export type { ExportOptions };
@@ -184,6 +186,20 @@ export const api = {
     description: string;
     params: DevelopParams;
   }) => invoke<string>("install_custom_plugin", { manifest }),
+  importTpluginFile: (filePath: string) =>
+    invoke<TPluginBundle>("import_tplugin_file_cmd", { filePath }),
+  exportTpluginBundle: (bundle: TPluginBundle, outputPath: string) =>
+    invoke<string>("export_tplugin_bundle_cmd", { bundle, outputPath }),
+  mergeHdrPhotos: (photoIds: string[]) =>
+    invoke<CatalogPhoto>("merge_hdr_photos", { photoIds }),
+  stitchPanoramaPhotos: (photoIds: string[]) =>
+    invoke<CatalogPhoto>("stitch_panorama_photos", { photoIds }),
+  mergeFocusStackPhotos: (photoIds: string[]) =>
+    invoke<CatalogPhoto>("merge_focus_stack_photos", { photoIds }),
+  startTetherWatch: (watchDir: string) =>
+    invoke<TetherStatus>("start_tether_watch", { watchDir }),
+  stopTetherWatch: () => invoke<TetherStatus>("stop_tether_watch"),
+  getTetherStatus: () => invoke<TetherStatus>("get_tether_status"),
 
   aiDirectPhoto: (
     photoId: string | null,
@@ -278,6 +294,14 @@ export const api = {
     const res = await open({
       multiple: false,
       filters: [{ name: "Lightroom Classic Catalog (.lrcat)", extensions: ["lrcat"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickTpluginFile: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "T-Photo Plugin SDK (.tplugin)", extensions: ["tplugin", "json"] }],
     });
     return typeof res === "string" ? res : null;
   },

@@ -2,6 +2,7 @@
 import React from "react";
 import {
   Bot,
+  Command,
   Download,
   ImagePlus,
   Keyboard,
@@ -16,7 +17,8 @@ import {
   Undo2,
   Wand2,
 } from "lucide-react";
-import type { StudioMode } from "../types/photo";
+import type { StudioLang, StudioMode } from "../types/photo";
+import { tr } from "../i18n";
 
 interface Props {
   mode: StudioMode;
@@ -32,6 +34,9 @@ interface Props {
   onImport: () => void;
   onExport: () => void;
   onShowShortcuts: () => void;
+  onOpenPalette: () => void;
+  lang: StudioLang;
+  onToggleLang: () => void;
   showLeftDock: boolean;
   showRightDock: boolean;
   showFilmstrip: boolean;
@@ -54,6 +59,9 @@ export const TopBar: React.FC<Props> = ({
   onImport,
   onExport,
   onShowShortcuts,
+  onOpenPalette,
+  lang,
+  onToggleLang,
   showLeftDock,
   showRightDock,
   showFilmstrip,
@@ -105,10 +113,10 @@ export const TopBar: React.FC<Props> = ({
       <nav className="flex items-center gap-1 p-1 rounded-xl" style={{ background: "var(--well-bg)" }}>
         {(
           [
-            ["library", "Thư viện", LayoutGrid],
-            ["develop", "Chỉnh sửa", SlidersHorizontal],
-            ["plugins", "Plugins · Nét 1 chạm", Wand2],
-            ["ai-mcp", "AI & MCP Hub", Bot],
+            ["library", tr(lang, "nav.library"), LayoutGrid],
+            ["develop", tr(lang, "nav.develop"), SlidersHorizontal],
+            ["plugins", tr(lang, "nav.plugins"), Wand2],
+            ["ai-mcp", tr(lang, "nav.aiMcp"), Bot],
           ] as const
         ).map(([id, label, Icon]) => {
           const active = mode === id;
@@ -189,10 +197,31 @@ export const TopBar: React.FC<Props> = ({
 
         <button
           type="button"
+          onClick={onOpenPalette}
+          className="flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-mono-num cursor-pointer"
+          style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+          title={tr(lang, "top.palette")}
+        >
+          <Command className="w-3 h-3" />
+          <span>⇧P</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleLang}
+          className="px-2 py-1 rounded-lg text-[10px] font-mono-num font-semibold cursor-pointer uppercase"
+          style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+          title={tr(lang, "top.lang")}
+        >
+          {lang}
+        </button>
+
+        <button
+          type="button"
           onClick={onToggleTheme}
           className="p-1.5 rounded-lg cursor-pointer"
           style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
-          title="Chuyển Giao diện Tối / Sáng"
+          title={tr(lang, "top.theme")}
         >
           {theme === "dark" ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
         </button>
@@ -202,7 +231,7 @@ export const TopBar: React.FC<Props> = ({
           onClick={onShowShortcuts}
           className="p-1.5 rounded-lg cursor-pointer"
           style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
-          title="Phím tắt chuẩn Lightroom (?)"
+          title={tr(lang, "top.shortcuts")}
         >
           <Keyboard className="w-3.5 h-3.5" />
         </button>
@@ -212,7 +241,7 @@ export const TopBar: React.FC<Props> = ({
           onClick={onImport}
           className="p-1.5 rounded-lg cursor-pointer"
           style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
-          title="Nhập ảnh (⌘O)"
+          title={tr(lang, "top.import")}
         >
           <ImagePlus className="w-3.5 h-3.5" />
         </button>
@@ -225,7 +254,7 @@ export const TopBar: React.FC<Props> = ({
           title="Xuất ảnh chất lượng cao (⌘E)"
         >
           <Download className="w-3.5 h-3.5" />
-          Xuất ảnh
+          {tr(lang, "top.export")}
         </button>
       </div>
     </header>

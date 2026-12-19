@@ -5,9 +5,12 @@ import type {
   CropTransform,
   CurvePoint,
   DevelopParams,
+  EffectBlendMode,
   LocalMask,
   LutTexturePayload,
   PortraitParams,
+  ScopeFrame,
+  SoftProofMode,
   ToneCurve,
 } from "../types/photo";
 
@@ -1260,6 +1263,13 @@ uniform vec4 u_overlayGeom;
 uniform int u_compareMode; // 0=off, 1=before, 2=split-v, 3=split-h
 uniform float u_splitPos;
 
+// Phase 4 Stage 4.5: True Linear Film Lab + Modular Effect Stack + ICC Soft Proofing
+uniform vec4 u_filmLabA; // enabled, cmy_cyan, cmy_magenta, cmy_yellow
+uniform vec4 u_filmLabB; // print_density, film_compression, optical_bloom, rgb_silver_grain
+uniform int u_fxCount;
+uniform vec4 u_fxMeta[6]; // kindId, blendModeId, alpha, 0
+uniform vec4 u_softProof; // mode (0=off,1=srgb,2=p3,3=adobe,4=cmyk), showGamutWarn, hdrEdr, 0
+
 ${SHARED_GLSL}
 
 // Bit-exact 32-bit uint hash matching Rust \`grain_noise\` in crates/tphoto-engine/src/pipeline.rs!
@@ -1271,6 +1281,136 @@ float grainNoise(uint x, uint y, float size, float resScale) {
   n = (n ^ (n >> 13u)) * 1274126177u;
   float u = float((n ^ (n >> 16u)) & 65535u) / 65535.0;
   return (u - 0.5) * 2.0;
+}
+
+vec3 applyFilmLab(vec3 p, uint px, uint py) {
+  if (u_filmLabA.x < 0.5) return p;
+  vec3 lin = pow(clamp(p, 0.0, 1.0), vec3(2.2));
+
+  float cGain = clamp(1.0 - (u_filmLabA.y / 100.0) * 0.45, 0.35, 1.85);
+  float mGain = clamp(1.0 - (u_filmLabA.z / 100.0) * 0.45, 0.35, 1.85);
+  float yGain = clamp(1.0 - (u_filmLabA.w / 100.0) * 0.45, 0.35, 1.85);
+  lin *= vec3(cGain, mGain, yGain);
+
+  if (abs(u_filmLabB.x) > 1e-4) {
+    float densGain = exp2((u_filmLabB.x / 100.0) * 0.72);
+    float dmaxGamma = 1.0 + (max(u_filmLabB.x, 0.0) / 100.0) * 0.28;
+    lin = pow(max(lin * densGain, vec3(0.0)), vec3(dmaxGamma));
+  }
+
+  if (u_filmLabB.y > 1e-4) {
+    float k = (u_filmLabB.y / 100.0) * 1.45;
+    lin = (lin * (1.0 + k * 0.32)) / (1.0 + lin * k);
+  }
+
+  if (u_filmLabB.z > 1e-4) {
+    float bl = u_filmLabB.z / 100.0;
+    float lum = clamp(luma(lin), 0.0, 2.0);
+    float hi = clamp((lum - 0.35) / 0.65, 0.0, 1.0);
+    float glow = hi * hi * bl * 0.22;
+    lin += vec3(glow * 1.08, glow * 0.96, glow * 0.84);
+  }
+
+  vec3 s = pow(clamp(lin, 0.0, 1.0), vec3(1.0 / 2.2));
+  if (u_filmLabB.w > 1e-4) {
+    float amt = (u_filmLabB.w / 100.0) * 0.095;
+    float lum = luma(s);
+    float midW = 0.35 + 0.65 * (1.0 - pow(2.0 * lum - 1.0, 2.0));
+    float nr = grainNoise(px, py, 22.0, 1.0);
+    float ng = grainNoise(px + 19u, py + 37u, 22.0, 1.0);
+    float nb = grainNoise(px + 53u, py + 11u, 22.0, 1.0);
+    s = clamp(s + vec3(nr, ng, nb) * amt * midW, 0.0, 1.0);
+  }
+  return s;
+}
+
+float blendChannel(float base, float over, int mode) {
+  if (mode == 1) return base * over;
+  if (mode == 2) return 1.0 - (1.0 - base) * (1.0 - over);
+  if (mode == 3) return base < 0.5 ? (2.0 * base * over) : (1.0 - 2.0 * (1.0 - base) * (1.0 - over));
+  if (mode == 4) return (1.0 - 2.0 * over) * base * base + 2.0 * over * base;
+  return over;
+}
+
+vec3 applyEffectStack(vec3 p) {
+  vec3 c = p;
+  for (int i = 0; i < 6; i++) {
+    if (i >= u_fxCount) break;
+    int kind = int(u_fxMeta[i].x + 0.5);
+    int mode = int(u_fxMeta[i].y + 0.5);
+    float alpha = clamp(u_fxMeta[i].z, 0.0, 1.0);
+    if (alpha <= 1e-4) continue;
+    float lum = luma(c);
+    vec3 eff;
+    if (kind == 0) { // bleach_bypass
+      eff = clamp(((c * 0.38 + vec3(lum) * 0.62) - 0.5) * 1.38 + 0.5, 0.0, 1.0);
+    } else if (kind == 1) { // split_warmth
+      float hi = pow(max(lum, 0.0), 1.2);
+      float sh = pow(max(1.0 - lum, 0.0), 1.2);
+      eff = clamp(vec3(c.r + hi * 0.14 - sh * 0.06, c.g + hi * 0.05 + sh * 0.01, c.b - hi * 0.10 + sh * 0.11), 0.0, 1.0);
+    } else if (kind == 2) { // matte_lift
+      eff = clamp(vec3(0.07 + c.r * 0.87, 0.065 + c.g * 0.87, 0.075 + c.b * 0.86), 0.0, 1.0);
+    } else if (kind == 3) { // orton_dream
+      eff = clamp(1.0 - (1.0 - c) * (1.0 - c * 0.65), 0.0, 1.0);
+    } else if (kind == 4) { // film_halation
+      float hi = clamp((lum - 0.62) / 0.38, 0.0, 1.0);
+      eff = clamp(c + vec3(hi * 0.28, hi * 0.11, hi * 0.03), 0.0, 1.0);
+    } else { // clarity_punch
+      vec3 sc = c * c * (3.0 - 2.0 * c);
+      vec3 s = clamp(c * 0.55 + sc * 0.45, 0.0, 1.0);
+      float sl = luma(s);
+      eff = clamp(vec3(sl) + (s - vec3(sl)) * 1.15, 0.0, 1.0);
+    }
+    vec3 bl = vec3(
+      blendChannel(c.r, eff.r, mode),
+      blendChannel(c.g, eff.g, mode),
+      blendChannel(c.b, eff.b, mode)
+    );
+    c = clamp(mix(c, bl, alpha), 0.0, 1.0);
+  }
+  return c;
+}
+
+vec3 applySoftProof(vec3 c) {
+  int mode = int(u_softProof.x + 0.5);
+  bool warn = u_softProof.y > 0.5;
+  if (u_softProof.z > 0.5 && mode == 0) {
+    // HDR EDR subtle specular headroom lift for XDR displays
+    float lum = luma(c);
+    float hi = clamp((lum - 0.72) / 0.28, 0.0, 1.0);
+    c = clamp(c + c * hi * hi * 0.14, 0.0, 1.0);
+  }
+  if (mode == 0) return c;
+
+  float mx = max(max(c.r, c.g), c.b);
+  float mn = min(min(c.r, c.g), c.b);
+  float chroma = mx - mn;
+  float lum = luma(c);
+  bool oog = false;
+
+  if (mode == 4) {
+    // CMYK Coated Print Paper Simulation (paper white 0.94, D-max black 0.045, subtractive gamut roll-off)
+    oog = (chroma > 0.58) || (c.b > 0.78 && c.r < 0.28) || (c.g > 0.80 && c.r < 0.25) || (lum < 0.04);
+    vec3 muted = mix(vec3(lum), c, 0.82);
+    muted = vec3(0.045) + muted * 0.895;
+    muted *= vec3(1.00, 0.992, 0.968); // warm cotton paper white tint
+    c = clamp(muted, 0.0, 1.0);
+  } else if (mode == 1) {
+    // sRGB Web gamut check
+    oog = chroma > 0.78 && mx > 0.86;
+    c = mix(vec3(lum), c, 0.96);
+  } else if (mode == 3) {
+    // AdobeRGB print workspace
+    oog = chroma > 0.86 && c.r > 0.88 && c.b > 0.72;
+  } else if (mode == 2) {
+    // Display P3 wide gamut
+    oog = chroma > 0.93 && mx > 0.95;
+  }
+
+  if (warn && oog) {
+    c = mix(c, vec3(0.86, 0.18, 0.92), 0.55);
+  }
+  return c;
 }
 
 void main() {
@@ -1290,6 +1430,17 @@ void main() {
   }
 
   vec3 c = baseSample.rgb;
+  uint px = uint(max(0.0, floor(gl_FragCoord.x)));
+  uint py = uint(max(0.0, u_outMeta.y - 1.0 - floor(gl_FragCoord.y)));
+
+  // Stage 4.5a: True Linear Film Lab (CMY printer lights, print density, shoulder, RGB silver grain)
+  if (u_filmLabA.x > 0.5) {
+    c = applyFilmLab(c, px, py);
+  }
+  // Stage 4.5b: Modular Reorderable Effect Stack
+  if (u_fxCount > 0) {
+    c = applyEffectStack(c);
+  }
 
   // Stage 5a: Post-Crop Vignette (with Superellipse Roundness matching Rust!)
   float va = u_vignette.x / 100.0;
@@ -1319,8 +1470,6 @@ void main() {
     float rough = clamp(u_grain.z / 100.0, 0.0, 1.0);
     float resScale = u_grain.w;
     float midW = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-    uint px = uint(max(0.0, floor(gl_FragCoord.x)));
-    uint py = uint(max(0.0, u_outMeta.y - 1.0 - floor(gl_FragCoord.y)));
     float fineN = grainNoise(px, py, grainSize, resScale);
     float coarseN = grainNoise(px, py, grainSize * 2.35, resScale);
     float shapedN = (fineN * (1.0 - rough * 0.55) + coarseN * (rough * 0.75)) * (0.75 + rough * 0.50);
@@ -1329,6 +1478,9 @@ void main() {
   }
 
   c = clamp(c, 0.0, 1.0);
+
+  // ICC Soft Proofing + Out-of-Gamut Warning + HDR EDR Headroom
+  c = applySoftProof(c);
 
   // Highlight / Shadow Clipping Zebra Warning (Lightroom J key)
   if (u_outMeta.z > 0.5) {
@@ -1869,6 +2021,15 @@ export class WebGLPhotoEngine {
       throw new Error("WebGL2 unavailable");
     }
     this.gl = gl;
+    // Request Wide Color Display P3 drawing buffer when supported by macOS WebKit/Chromium
+    try {
+      const glExt = gl as WebGL2RenderingContext & { drawingBufferColorSpace?: string };
+      if ("drawingBufferColorSpace" in glExt) {
+        glExt.drawingBufferColorSpace = "display-p3";
+      }
+    } catch {
+      // fallback to sRGB silently
+    }
 
     const extColorFloat = gl.getExtension("EXT_color_buffer_float");
     const extColorHalf = gl.getExtension("EXT_color_buffer_half_float");
@@ -2267,6 +2428,26 @@ export class WebGLPhotoEngine {
     return readTarget.tex;
   }
 
+  public setWideGamut(enabled: boolean): void {
+    try {
+      const glExt = this.gl as WebGL2RenderingContext & { drawingBufferColorSpace?: string };
+      if ("drawingBufferColorSpace" in glExt) {
+        glExt.drawingBufferColorSpace = enabled ? "display-p3" : "srgb";
+      }
+    } catch {
+      // ignore unsupported browser color space
+    }
+  }
+
+  public getLastScopeFrame(): ScopeFrame | null {
+    if (!this.histPixels || this.histPixels.length === 0) return null;
+    return {
+      width: this.fboHist.w,
+      height: this.fboHist.h,
+      pixels: new Uint8Array(this.histPixels),
+    };
+  }
+
   public render(
     params: DevelopParams,
     compareMode: CompareMode,
@@ -2274,6 +2455,9 @@ export class WebGLPhotoEngine {
     showClipping: boolean,
     cropMode = false,
     overlayMask: LocalMask | null = null,
+    softProofMode: SoftProofMode = "off",
+    showGamutWarning = false,
+    hdrEdr = false,
   ): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
@@ -2948,6 +3132,75 @@ export class WebGLPhotoEngine {
       compareMode === "before" ? 1 : compareMode === "split-v" ? 2 : compareMode === "split-h" ? 3 : 0;
     gl.uniform1i(this.loc(this.finalProg, "u_compareMode"), cmpNum);
     gl.uniform1f(this.loc(this.finalProg, "u_splitPos"), splitPos);
+
+    // Stage 4.5a: True Linear Film Lab uniforms
+    const fl = params.film_lab;
+    gl.uniform4f(
+      this.loc(this.finalProg, "u_filmLabA"),
+      fl?.enabled ? 1.0 : 0.0,
+      fl?.cmy_cyan ?? 0,
+      fl?.cmy_magenta ?? 0,
+      fl?.cmy_yellow ?? 0,
+    );
+    gl.uniform4f(
+      this.loc(this.finalProg, "u_filmLabB"),
+      fl?.print_density ?? 0,
+      fl?.film_compression ?? 0,
+      fl?.optical_bloom ?? 0,
+      fl?.rgb_silver_grain ?? 0,
+    );
+
+    // Stage 4.5b: Modular Effect Stack uniforms (up to 6 active layers)
+    const activeFx = (params.effect_stack ?? [])
+      .filter((l) => l.enabled && l.opacity > 0.1 && l.intensity > 0.1)
+      .slice(0, 6);
+    const fxMeta = new Float32Array(24);
+    const fxKindId = (k: string): number => {
+      switch (k) {
+        case "bleach_bypass": return 0;
+        case "split_warmth": return 1;
+        case "matte_lift": return 2;
+        case "orton_dream": return 3;
+        case "film_halation": return 4;
+        default: return 5;
+      }
+    };
+    const fxBlendId = (m: EffectBlendMode): number => {
+      switch (m) {
+        case "multiply": return 1;
+        case "screen": return 2;
+        case "overlay": return 3;
+        case "soft_light": return 4;
+        default: return 0;
+      }
+    };
+    activeFx.forEach((l, i) => {
+      const o = i * 4;
+      fxMeta[o] = fxKindId(l.kind);
+      fxMeta[o + 1] = fxBlendId(l.blend_mode);
+      fxMeta[o + 2] = Math.max(0, Math.min(1, (l.opacity / 100) * (l.intensity / 100)));
+      fxMeta[o + 3] = 0;
+    });
+    gl.uniform1i(this.loc(this.finalProg, "u_fxCount"), activeFx.length);
+    gl.uniform4fv(this.loc(this.finalProg, "u_fxMeta"), fxMeta);
+
+    const proofId =
+      softProofMode === "srgb"
+        ? 1
+        : softProofMode === "display_p3"
+          ? 2
+          : softProofMode === "adobe_rgb"
+            ? 3
+            : softProofMode === "cmyk_print"
+              ? 4
+              : 0;
+    gl.uniform4f(
+      this.loc(this.finalProg, "u_softProof"),
+      proofId,
+      showGamutWarning ? 1.0 : 0.0,
+      hdrEdr ? 1.0 : 0.0,
+      0,
+    );
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }

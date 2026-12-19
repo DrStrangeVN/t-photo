@@ -2,6 +2,8 @@
 import React, { useState } from "react";
 import {
   Aperture,
+  ArrowDown,
+  ArrowUp,
   Brush,
   ChevronDown,
   ChevronRight,
@@ -10,6 +12,7 @@ import {
   Eraser,
   Eye,
   EyeOff,
+  Film,
   FlipHorizontal2,
   FlipVertical2,
   Layers,
@@ -25,6 +28,8 @@ import {
 import {
   type BuiltinLutInfo,
   type DevelopParams,
+  type EffectBlendMode,
+  type EffectLayer,
   type ExifMetadata,
   type FaceStudioAnalysis,
   type HslChannels,
@@ -32,18 +37,24 @@ import {
   type LocalMask,
   type MaskCombineOp,
   type PointColorSwatch,
+  type ScopeFrame,
+  type StudioLang,
+  defaultFilmLabParams,
   defaultOpticalLensBlur,
   defaultPortraitParams,
 } from "../types/photo";
 import type { LiveHistogram } from "../engine/webglPipeline";
-import { HistogramPanel } from "./HistogramPanel";
+import { ProScopesPanel } from "./ProScopesPanel";
 import { ToneCurveEditor } from "./ToneCurveEditor";
 import { ColorWheelsEditor } from "./ColorWheelsEditor";
+import { tr } from "../i18n";
 
 interface Props {
   params: DevelopParams;
   exif?: ExifMetadata;
   histogram: LiveHistogram;
+  scopeFrame?: ScopeFrame | null;
+  lang?: StudioLang;
   showClipping: boolean;
   onToggleClipping: () => void;
   onChange: (next: DevelopParams, label?: string) => void;
@@ -180,6 +191,8 @@ export const RightInspector: React.FC<Props> = ({
   params,
   exif,
   histogram,
+  scopeFrame = null,
+  lang = "vi",
   showClipping,
   onToggleClipping,
   onChange,
@@ -220,20 +233,75 @@ export const RightInspector: React.FC<Props> = ({
     detail: true,
     portrait: false,
     lensBlur: false,
+    filmLab: false,
+    effectStack: false,
     effects: false,
     calibration: false,
     masks: false,
     lut: false,
     crop: false,
   });
+  const [soloMode, setSoloMode] = useState(false);
   const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance">("hue");
   const [portraitBusy, setPortraitBusy] = useState(false);
   const [straightenBusy, setStraightenBusy] = useState(false);
   const [lensBlurBusy, setLensBlurBusy] = useState(false);
 
-  const toggle = (k: string) => setOpenSections((s) => ({ ...s, [k]: !s[k] }));
+  const toggle = (k: string) =>
+    setOpenSections((s) => {
+      const nextVal = !s[k];
+      if (soloMode && nextVal) {
+        const collapsed: Record<string, boolean> = {};
+        for (const key of Object.keys(s)) collapsed[key] = false;
+        collapsed[k] = true;
+        return collapsed;
+      }
+      return { ...s, [k]: nextVal };
+    });
   const portrait = params.portrait ?? defaultPortraitParams();
   const lensBlur = params.lens_blur ?? defaultOpticalLensBlur();
+  const filmLab = params.film_lab ?? defaultFilmLabParams();
+  const effectStack = params.effect_stack ?? [];
+
+  const updateFilmLab = (patch: Partial<typeof filmLab>, label?: string) => {
+    onChange({ ...params, film_lab: { ...filmLab, ...patch } }, label);
+  };
+
+  const addEffectLayer = (kind: EffectLayer["kind"], name: string, blend_mode: EffectBlendMode = "normal") => {
+    const layer: EffectLayer = {
+      id: `fx-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+      name,
+      kind,
+      enabled: true,
+      opacity: 75,
+      intensity: 80,
+      blend_mode,
+    };
+    onChange({ ...params, effect_stack: [...effectStack, layer] }, `Thêm Layer ${name}`);
+    setOpenSections((s) => ({ ...s, effectStack: true }));
+  };
+
+  const updateEffectLayer = (idx: number, patch: Partial<EffectLayer>) => {
+    const next = effectStack.map((l, i) => (i === idx ? { ...l, ...patch } : l));
+    onChange({ ...params, effect_stack: next });
+  };
+
+  const moveEffectLayer = (idx: number, dir: -1 | 1) => {
+    const target = idx + dir;
+    if (target < 0 || target >= effectStack.length) return;
+    const next = [...effectStack];
+    const tmp = next[idx];
+    next[idx] = next[target];
+    next[target] = tmp;
+    onChange({ ...params, effect_stack: next }, "Đổi thứ tự Effect Stack");
+  };
+
+  const removeEffectLayer = (idx: number) => {
+    onChange(
+      { ...params, effect_stack: effectStack.filter((_, i) => i !== idx) },
+      "Xoá Effect Layer",
+    );
+  };
 
   const updatePortrait = (patch: Partial<typeof portrait>, label?: string) => {
     onChange({ ...params, portrait: { ...portrait, ...patch } }, label);
@@ -322,11 +390,15 @@ export const RightInspector: React.FC<Props> = ({
       className="w-[304px] shrink-0 h-full flex flex-col border-l glass-panel overflow-hidden"
       style={{ borderColor: "var(--hairline)" }}
     >
-      <HistogramPanel
+      <ProScopesPanel
         histogram={histogram}
+        scopeFrame={scopeFrame}
         exif={exif}
+        params={params}
+        onChangeParams={(next) => onChange(next)}
         showClipping={showClipping}
         onToggleClipping={onToggleClipping}
+        lang={lang}
       />
 
       {/* 1-Click Pro Studio Bar */}
@@ -379,6 +451,18 @@ export const RightInspector: React.FC<Props> = ({
             title="Reset toàn bộ về ảnh gốc"
           >
             <RotateCcw className="w-3 h-3" /> Reset
+          </button>
+          <button
+            type="button"
+            onClick={() => setSoloMode((v) => !v)}
+            className="px-2 py-1 rounded-md text-[10px] font-medium cursor-pointer"
+            style={{
+              background: soloMode ? "var(--accent-soft)" : "var(--well-bg)",
+              color: soloMode ? "var(--accent-text)" : "var(--ink-2)",
+            }}
+            title={tr(lang, "inspector.soloTitle")}
+          >
+            {tr(lang, "inspector.soloMode")}
           </button>
         </div>
       </div>
@@ -1161,6 +1245,241 @@ export const RightInspector: React.FC<Props> = ({
               onChange({ ...params, effects: { ...params.effects, grain_roughness } })
             }
           />
+        </Section>
+
+        {/* 6b. TRUE LINEAR FILM LAB (CMY Printer Lights + Print Density + Shoulder + RGB Silver Grain) */}
+        <Section
+          title={tr(lang, "inspector.filmLab")}
+          badge={filmLab.enabled ? "CMY" : undefined}
+          open={openSections.filmLab}
+          onToggle={() => toggle("filmLab")}
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <button
+              type="button"
+              onClick={() => updateFilmLab({ enabled: !filmLab.enabled }, "Bật/tắt Linear Film Lab")}
+              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer"
+              style={{
+                background: filmLab.enabled ? "var(--accent-soft)" : "var(--control-bg)",
+                color: filmLab.enabled ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              <Film className="w-3 h-3" />
+              {filmLab.enabled ? "Đang bật Film Lab" : "Bật Film Lab"}
+            </button>
+            <button
+              type="button"
+              onClick={() => onChange({ ...params, film_lab: defaultFilmLabParams() }, "Reset Film Lab")}
+              className="px-2 py-1 rounded-md text-[10px] cursor-pointer"
+              style={{ background: "var(--well-bg)", color: "var(--ink-3)" }}
+            >
+              Reset
+            </button>
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {[
+              {
+                lbl: "Kodak 2383",
+                cfg: { enabled: true, cmy_cyan: 14, cmy_magenta: -6, cmy_yellow: 20, print_density: 24, film_compression: 55, optical_bloom: 32, rgb_silver_grain: 24 },
+              },
+              {
+                lbl: "Fuji 3513",
+                cfg: { enabled: true, cmy_cyan: 18, cmy_magenta: 8, cmy_yellow: -6, print_density: 18, film_compression: 45, optical_bloom: 22, rgb_silver_grain: 20 },
+              },
+              {
+                lbl: "Portra 400",
+                cfg: { enabled: true, cmy_cyan: -8, cmy_magenta: -4, cmy_yellow: 16, print_density: -6, film_compression: 62, optical_bloom: 28, rgb_silver_grain: 28 },
+              },
+              {
+                lbl: "CineStill 800T",
+                cfg: { enabled: true, cmy_cyan: 26, cmy_magenta: -12, cmy_yellow: -18, print_density: 16, film_compression: 48, optical_bloom: 58, rgb_silver_grain: 34 },
+              },
+            ].map((stock) => (
+              <button
+                key={stock.lbl}
+                type="button"
+                onClick={() => updateFilmLab(stock.cfg, `Film Stock ${stock.lbl}`)}
+                className="px-2 py-0.5 rounded text-[10px] cursor-pointer"
+                style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              >
+                {stock.lbl}
+              </button>
+            ))}
+          </div>
+          <SliderRow
+            label="Cyan Printer Light (-R)"
+            value={filmLab.cmy_cyan}
+            min={-100}
+            max={100}
+            dotColor="#06B6D4"
+            onChange={(cmy_cyan) => updateFilmLab({ enabled: true, cmy_cyan })}
+          />
+          <SliderRow
+            label="Magenta Printer Light (-G)"
+            value={filmLab.cmy_magenta}
+            min={-100}
+            max={100}
+            dotColor="#EC4899"
+            onChange={(cmy_magenta) => updateFilmLab({ enabled: true, cmy_magenta })}
+          />
+          <SliderRow
+            label="Yellow Printer Light (-B)"
+            value={filmLab.cmy_yellow}
+            min={-100}
+            max={100}
+            dotColor="#EAB308"
+            onChange={(cmy_yellow) => updateFilmLab({ enabled: true, cmy_yellow })}
+          />
+          <SliderRow
+            label="Print Density & D-Max"
+            value={filmLab.print_density}
+            min={-100}
+            max={100}
+            onChange={(print_density) => updateFilmLab({ enabled: true, print_density })}
+          />
+          <SliderRow
+            label="Film Highlight Roll-Off"
+            value={filmLab.film_compression}
+            min={0}
+            max={100}
+            onChange={(film_compression) => updateFilmLab({ enabled: true, film_compression })}
+          />
+          <SliderRow
+            label="Optical Specular Bloom"
+            value={filmLab.optical_bloom}
+            min={0}
+            max={100}
+            onChange={(optical_bloom) => updateFilmLab({ enabled: true, optical_bloom })}
+          />
+          <SliderRow
+            label="RGB Dye-Cloud Silver Grain"
+            value={filmLab.rgb_silver_grain}
+            min={0}
+            max={100}
+            onChange={(rgb_silver_grain) => updateFilmLab({ enabled: true, rgb_silver_grain })}
+          />
+        </Section>
+
+        {/* 6c. MODULAR REORDERABLE EFFECT STACK */}
+        <Section
+          title={tr(lang, "inspector.effectStack")}
+          badge={effectStack.length > 0 ? `${effectStack.length}` : undefined}
+          open={openSections.effectStack}
+          onToggle={() => toggle("effectStack")}
+        >
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                ["bleach_bypass", "Bleach Bypass", "overlay"],
+                ["split_warmth", "Split Warmth", "soft_light"],
+                ["matte_lift", "Matte Lift", "normal"],
+                ["orton_dream", "Orton Dream", "screen"],
+                ["film_halation", "Film Halation", "screen"],
+                ["clarity_punch", "Clarity Punch", "soft_light"],
+              ] as Array<[EffectLayer["kind"], string, EffectBlendMode]>
+            ).map(([k, lbl, defBlend]) => (
+              <button
+                key={k}
+                type="button"
+                onClick={() => addEffectLayer(k, lbl, defBlend)}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] cursor-pointer"
+                style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              >
+                <Plus className="w-2.5 h-2.5" /> {lbl}
+              </button>
+            ))}
+          </div>
+
+          {effectStack.length === 0 ? (
+            <p className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+              Thêm nhiều tầng hiệu ứng theo thứ tự tuỳ chỉnh với 5 chế độ hòa trộn (Blend Mode) — khớp 100% giữa WebGL2 GPU và Rust CPU.
+            </p>
+          ) : (
+            <div className="space-y-2 pt-1">
+              {effectStack.map((layer, idx) => (
+                <div
+                  key={layer.id}
+                  className="p-2 rounded-xl space-y-1.5 border"
+                  style={{ background: "var(--well-bg)", borderColor: "var(--hairline)" }}
+                >
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[11px] font-medium truncate" style={{ color: layer.enabled ? "var(--ink-1)" : "var(--ink-3)" }}>
+                      {idx + 1}. {layer.name}
+                    </span>
+                    <div className="flex items-center gap-0.5 shrink-0">
+                      <button
+                        type="button"
+                        disabled={idx === 0}
+                        onClick={() => moveEffectLayer(idx, -1)}
+                        className="p-0.5 cursor-pointer disabled:opacity-30"
+                        title="Đẩy lên"
+                      >
+                        <ArrowUp className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={idx === effectStack.length - 1}
+                        onClick={() => moveEffectLayer(idx, 1)}
+                        className="p-0.5 cursor-pointer disabled:opacity-30"
+                        title="Đẩy xuống"
+                      >
+                        <ArrowDown className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateEffectLayer(idx, { enabled: !layer.enabled })}
+                        className="p-0.5 cursor-pointer"
+                        title="Bật/tắt layer"
+                      >
+                        {layer.enabled ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3 opacity-50" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => removeEffectLayer(idx)}
+                        className="p-0.5 cursor-pointer text-red-400"
+                        title="Xoá layer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between gap-1.5">
+                    <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>Blend</span>
+                    <select
+                      value={layer.blend_mode}
+                      onChange={(e) => updateEffectLayer(idx, { blend_mode: e.target.value as EffectBlendMode })}
+                      className="px-1.5 py-0.5 rounded text-[10px] outline-none cursor-pointer"
+                      style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    >
+                      <option value="normal">Normal</option>
+                      <option value="multiply">Multiply</option>
+                      <option value="screen">Screen</option>
+                      <option value="overlay">Overlay</option>
+                      <option value="soft_light">Soft Light</option>
+                    </select>
+                  </div>
+                  <SliderRow
+                    label="Opacity"
+                    value={layer.opacity}
+                    min={0}
+                    max={100}
+                    defaultValue={75}
+                    unit="%"
+                    onChange={(opacity) => updateEffectLayer(idx, { opacity })}
+                  />
+                  <SliderRow
+                    label="Intensity"
+                    value={layer.intensity}
+                    min={0}
+                    max={100}
+                    defaultValue={80}
+                    unit="%"
+                    onChange={(intensity) => updateEffectLayer(idx, { intensity })}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
         </Section>
 
         {/* 7. LOCAL MASKS */}

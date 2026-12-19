@@ -1,6 +1,6 @@
 // language: TypeScript, file: src/components/PluginsLabView.tsx, target: React 19
 import React, { useMemo, useState } from "react";
-import { Palette, Plus, Sparkles, Wand2, Zap } from "lucide-react";
+import { Download, FolderInput, Palette, Plus, Sparkles, Wand2, Zap } from "lucide-react";
 import type { DevelopParams, PluginInfo } from "../types/photo";
 
 interface Props {
@@ -11,6 +11,8 @@ interface Props {
   onRunPlugin: (pluginId: string, intensity: number) => void;
   onRunColorMatch: (strength: number) => void;
   onInstallCustomPlugin: (name: string, category: string, badge: string, desc: string) => void;
+  onImportTplugin: () => void;
+  onExportTplugin: () => void;
 }
 
 export const PluginsLabView: React.FC<Props> = ({
@@ -20,6 +22,8 @@ export const PluginsLabView: React.FC<Props> = ({
   onRunPlugin,
   onRunColorMatch,
   onInstallCustomPlugin,
+  onImportTplugin,
+  onExportTplugin,
 }) => {
   const [category, setCategory] = useState<string>("Tất cả");
   const [intensity, setIntensity] = useState<number>(100);
@@ -73,6 +77,24 @@ export const PluginsLabView: React.FC<Props> = ({
               {intensity}%
             </span>
           </div>
+          <button
+            type="button"
+            onClick={onImportTplugin}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
+            style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+            title="Cài gói plugin mở rộng chuẩn T-Photo SDK (.tplugin)"
+          >
+            <FolderInput className="w-3.5 h-3.5" /> Nhập .tplugin
+          </button>
+          <button
+            type="button"
+            onClick={onExportTplugin}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-medium cursor-pointer"
+            style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+            title="Đóng gói Grade + Film Lab + Effect Stack thành file .tplugin SDK v1.0 để chia sẻ"
+          >
+            <Download className="w-3.5 h-3.5" /> Xuất .tplugin
+          </button>
           <button
             type="button"
             onClick={() => setShowBuilder((s) => !s)}

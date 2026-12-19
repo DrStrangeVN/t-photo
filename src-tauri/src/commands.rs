@@ -12,7 +12,10 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tphoto_ai::{
     apply_personal_style, cull_photo_paths, direct_photo_edit_with_vision, discover_llm_models,
@@ -24,14 +27,15 @@ use tphoto_engine::{
     analyze_faces_and_parts, analyze_image, builtin_luts, color_match_lab, compute_auto_enhance,
     detect_horizon_and_smart_crop, encode_jpeg_data_url, export_image, export_image_f32,
     generate_vision_raster_mask, inpaint_object_removal, is_supported_photo_path, load_image,
-    load_image_f32, probe_image_dimensions, process_image, process_image_f32,
-    rasterize_brush_strokes, read_exif, resize_fit, resolve_lut, AutoGeometrySuggestion,
-    BrushStroke, BuiltinLutInfo, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions,
-    FaceStudioAnalysis, ImageAnalysis, LocalMask, Lut3D, MaskCombineOp, PortraitParams,
+    load_image_f32, merge_focus_stack, merge_hdr_exposure_fusion, probe_image_dimensions,
+    process_image, process_image_f32, rasterize_brush_strokes, read_exif, resize_fit, resolve_lut,
+    stitch_panorama_horizontal, AutoGeometrySuggestion, BrushStroke, BuiltinLutInfo, DevelopParams,
+    ExportColorSpace, ExportFormat, ExportOptions, FaceStudioAnalysis, ImageAnalysis, LocalMask,
+    Lut3D, MaskCombineOp, PortraitParams,
 };
 use tphoto_plugins::{
-    apply_any_plugin, list_all_plugins, save_user_plugin, PluginApplyResult, PluginInfo,
-    UserPluginManifest,
+    apply_any_plugin, export_tplugin_bundle, import_tplugin_file, list_all_plugins,
+    save_user_plugin, PluginApplyResult, PluginInfo, TPluginBundle, UserPluginManifest,
 };
 use tphoto_presets::{
     builtin_presets, export_xmp_preset, load_lrtemplate_file, load_xmp_file,
@@ -738,6 +742,204 @@ pub fn run_color_match_export(
 pub fn install_custom_plugin(manifest: UserPluginManifest) -> Result<String, String> {
     let p = save_user_plugin(&manifest).map_err(|e| e.to_string())?;
     Ok(p.display().to_string())
+}
+
+#[tauri::command]
+pub fn import_tplugin_file_cmd(src_path: String) -> Result<TPluginBundle, String> {
+    import_tplugin_file(Path::new(&src_path)).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_tplugin_bundle_cmd(
+    bundle: TPluginBundle,
+    output_path: String,
+) -> Result<String, String> {
+    let p = export_tplugin_bundle(&bundle, Path::new(&output_path)).map_err(|e| e.to_string())?;
+    Ok(p.display().to_string())
+}
+
+fn load_catalog_images_for_merge(
+    photo_ids: &[String],
+    state: &Arc<AppState>,
+) -> Result<(Vec<image::RgbImage>, String), String> {
+    if photo_ids.len() < 2 {
+        return Err("Hãy chọn ít nhất 2 ảnh trong Thư viện để ghép.".to_string());
+    }
+    let photos: Vec<CatalogPhoto> = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for pid in photo_ids {
+            if let Some(p) = db.get_photo(pid)? {
+                out.push(p);
+            }
+        }
+        out
+    };
+    if photos.len() < 2 {
+        return Err("Không tìm thấy đủ ảnh nguồn trong Catalog.".to_string());
+    }
+    let stem = Path::new(&photos[0].filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("merged")
+        .to_string();
+    let mut imgs = Vec::with_capacity(photos.len());
+    for p in &photos {
+        let im = load_image(Path::new(resolve_disk_path(&p.path))).map_err(|e| e.to_string())?;
+        // Cap computational merge working edge at 2400px so 5x 40MP shots finish cleanly within seconds
+        imgs.push(resize_fit(&im, 2400));
+    }
+    Ok((imgs, stem))
+}
+
+fn save_merged_derivative(
+    img: &image::RgbImage,
+    stem: &str,
+    tag: &str,
+    state: &Arc<AppState>,
+) -> Result<CatalogPhoto, String> {
+    let out_dir = state.data_dir.join("merges");
+    fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+    let out_path = out_dir.join(format!(
+        "{stem}_{tag}_{}.png",
+        Utc::now().timestamp_millis()
+    ));
+    img.save(&out_path).map_err(|e| e.to_string())?;
+    import_single_path(state, &out_path)
+}
+
+#[tauri::command]
+pub fn merge_hdr_photos(
+    photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
+    let merged = merge_hdr_exposure_fusion(&imgs).map_err(|e| e.to_string())?;
+    save_merged_derivative(&merged, &stem, "HDR", &state)
+}
+
+#[tauri::command]
+pub fn stitch_panorama_photos(
+    photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
+    let merged = stitch_panorama_horizontal(&imgs).map_err(|e| e.to_string())?;
+    save_merged_derivative(&merged, &stem, "Pano", &state)
+}
+
+#[tauri::command]
+pub fn merge_focus_stack_photos(
+    photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let (imgs, stem) = load_catalog_images_for_merge(&photo_ids, &state)?;
+    let merged = merge_focus_stack(&imgs).map_err(|e| e.to_string())?;
+    save_merged_derivative(&merged, &stem, "FocusStack", &state)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TetherStatus {
+    pub active: bool,
+    pub folder: Option<String>,
+    pub imported_count: usize,
+}
+
+#[tauri::command]
+pub fn get_tether_status(state: State<'_, Arc<AppState>>) -> Result<TetherStatus, String> {
+    let t = state.tether.lock().map_err(|e| e.to_string())?;
+    Ok(TetherStatus {
+        active: t.stop_flag.is_some(),
+        folder: t.folder.clone(),
+        imported_count: t.imported_count,
+    })
+}
+
+/// Start live Tethered Shooting folder watch: auto-imports newly written camera shots and emits `tether-photo-imported`.
+#[tauri::command]
+pub fn start_tether_watch(
+    folder: String,
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+) -> Result<TetherStatus, String> {
+    let watch_dir = PathBuf::from(&folder);
+    if !watch_dir.is_dir() {
+        return Err(format!("Thư mục Tether không tồn tại: {folder}"));
+    }
+
+    // Stop any previous watcher cleanly
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut t = state.tether.lock().map_err(|e| e.to_string())?;
+        if let Some(prev) = t.stop_flag.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        t.folder = Some(folder.clone());
+        t.stop_flag = Some(stop_flag.clone());
+        t.imported_count = 0;
+    }
+
+    // Seed baseline set of existing files so only NEW camera shots trigger live tether import
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    if let Ok(entries) = fs::read_dir(&watch_dir) {
+        for e in entries.flatten() {
+            seen.insert(e.path());
+        }
+    }
+
+    let state_bg = state.inner().clone();
+    std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(750));
+            if stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(entries) = fs::read_dir(&watch_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if seen.contains(&p) || !p.is_file() || !is_supported_photo_path(&p) {
+                    continue;
+                }
+                // Wait briefly for camera/tether transfer to flush file size completely
+                let s1 = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                std::thread::sleep(std::time::Duration::from_millis(180));
+                let s2 = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                if s2 == 0 || s1 != s2 {
+                    continue;
+                }
+                seen.insert(p.clone());
+                if let Ok(photo) = import_single_path(&state_bg, &p) {
+                    if let Ok(mut t) = state_bg.tether.lock() {
+                        t.imported_count += 1;
+                    }
+                    let _ = app.emit("tether-photo-imported", &photo);
+                }
+            }
+        }
+    });
+
+    Ok(TetherStatus {
+        active: true,
+        folder: Some(folder),
+        imported_count: 0,
+    })
+}
+
+#[tauri::command]
+pub fn stop_tether_watch(state: State<'_, Arc<AppState>>) -> Result<TetherStatus, String> {
+    let mut t = state.tether.lock().map_err(|e| e.to_string())?;
+    if let Some(prev) = t.stop_flag.take() {
+        prev.store(true, Ordering::SeqCst);
+    }
+    let count = t.imported_count;
+    t.folder = None;
+    Ok(TetherStatus {
+        active: false,
+        folder: None,
+        imported_count: count,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

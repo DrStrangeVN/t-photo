@@ -3,6 +3,7 @@
 
 pub mod builtin;
 pub mod custom;
+pub mod sdk;
 
 #[cfg(test)]
 mod tests;
@@ -13,4 +14,8 @@ pub use builtin::{
 pub use custom::{
     apply_any_plugin, list_all_plugins, load_user_plugins_from_dir, save_user_plugin,
     user_plugins_dir, UserPluginManifest,
+};
+pub use sdk::{
+    export_tplugin_bundle, import_tplugin_file, list_installed_tplugins,
+    load_tplugin_bundles_from_dir, save_tplugin_bundle, TPluginBundle, TPluginSliderDef,
 };

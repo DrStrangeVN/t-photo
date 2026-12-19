@@ -14,12 +14,14 @@ import {
   RefreshCw,
   Send,
   ShieldCheck,
+  Sliders,
   Sparkles,
   Terminal,
   Trash2,
   Wand2,
 } from "lucide-react";
 import { api } from "../engine/tauriApi";
+import { MIDI_PARAM_SPECS, type MidiStateSnapshot, studioMidi } from "../engine/midiController";
 import type {
   AiEditSuggestion,
   ImageAnalysis,
@@ -96,6 +98,7 @@ export const AiMcpHubView: React.FC<Props> = ({
   const [styleStrength, setStyleStrength] = useState(100);
   const [styleBusy, setStyleBusy] = useState(false);
   const [styleMsg, setStyleMsg] = useState<string | null>(null);
+  const [midiState, setMidiState] = useState<MidiStateSnapshot>(() => studioMidi.getSnapshot());
 
   const refreshAiModels = async () => {
     try {
@@ -118,6 +121,7 @@ export const AiMcpHubView: React.FC<Props> = ({
   useEffect(() => {
     refreshAiModels();
     refreshStyleProfiles();
+    return studioMidi.subscribeState(setMidiState);
   }, []);
 
   const handleTrainStyle = async () => {
@@ -820,6 +824,65 @@ export const AiMcpHubView: React.FC<Props> = ({
                 </div>
               </>
             )}
+
+            {/* Hardware MIDI Controller (WebMIDI · Loupedeck / MIDI2LR / TourBox) */}
+            <div className="pt-3 border-t space-y-2.5" style={{ borderColor: "var(--hairline)" }}>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5" style={{ color: "var(--accent-text)" }} />
+                  Bàn điều khiển phần cứng (WebMIDI · Loupedeck / MIDI2LR)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => studioMidi.connect()}
+                  className="px-2.5 py-1 rounded-lg text-[10px] font-semibold cursor-pointer"
+                  style={{
+                    background: midiState.connected ? "rgba(34,197,94,0.18)" : "var(--accent-soft)",
+                    color: midiState.connected ? "#4ADE80" : "var(--accent-text)",
+                  }}
+                >
+                  {midiState.connected
+                    ? `Đã kết nối (${midiState.devices.length} thiết bị)`
+                    : "Kết nối MIDI"}
+                </button>
+              </div>
+              {midiState.error && (
+                <div className="text-[10px]" style={{ color: "var(--warn)" }}>
+                  {midiState.error}
+                </div>
+              )}
+              {midiState.lastEventText && (
+                <div className="text-[10px] font-mono-num" style={{ color: "var(--ok)" }}>
+                  Tín hiệu mới nhất: {midiState.lastEventText}
+                </div>
+              )}
+              <div className="grid grid-cols-3 gap-1.5">
+                {MIDI_PARAM_SPECS.map((spec) => {
+                  const isLearning = midiState.learningTarget === spec.key;
+                  return (
+                    <button
+                      key={spec.key}
+                      type="button"
+                      onClick={() => studioMidi.startLearn(isLearning ? null : spec.key)}
+                      className="flex items-center justify-between px-2 py-1 rounded-lg text-[10px] cursor-pointer"
+                      style={{
+                        background: isLearning ? "var(--accent-soft)" : "var(--well-bg)",
+                        color: isLearning ? "var(--accent-text)" : "var(--ink-2)",
+                      }}
+                      title="Bấm để bật MIDI Learn rồi vặn núm trên bàn điều khiển"
+                    >
+                      <span className="truncate">{spec.label}</span>
+                      <span className="font-mono-num ml-1">
+                        {isLearning ? "Learn…" : `CC${midiState.mappings[spec.key]}`}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+                Gán núm xoay trực tiếp bằng MIDI Learn (CC 1–9 mặc định; Note C3/D3/E3/F3 = Undo / Redo / Pick / Reject).
+              </p>
+            </div>
           </div>
         </div>
       </div>

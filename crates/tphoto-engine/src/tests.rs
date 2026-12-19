@@ -978,3 +978,243 @@ fn phase2_deband_portrait_lens_blur_and_patchmatch_object_removal() {
         "2-band portrait retouch must lift/blend dark skin blemish: before={blemish_before}, after={blemish_after}"
     );
 }
+
+#[test]
+fn phase4_film_lab_cmy_subtractive_and_effect_stack_blending() {
+    use crate::params::{EffectBlendMode, EffectLayer, FilmLabParams};
+
+    let neutral = RgbImage::from_pixel(32, 32, Rgb([145, 145, 145]));
+
+    // 1. Subtractive CMY printer lights: Cyan absorbs Red, Magenta absorbs Green, Yellow absorbs Blue
+    let cyan_p = DevelopParams {
+        film_lab: FilmLabParams {
+            enabled: true,
+            cmy_cyan: 60.0,
+            cmy_magenta: 0.0,
+            cmy_yellow: 0.0,
+            print_density: 0.0,
+            film_compression: 0.0,
+            optical_bloom: 0.0,
+            rgb_silver_grain: 0.0,
+        },
+        ..DevelopParams::default()
+    };
+    let cyan_out = process_image(&neutral, &cyan_p).expect("cyan printer light");
+    let cp = cyan_out.get_pixel(16, 16).0;
+    assert!(
+        cp[0] < cp[1] && cp[0] < cp[2],
+        "positive Cyan printer light must subtract Red channel: got {cp:?}"
+    );
+
+    let mag_p = DevelopParams {
+        film_lab: FilmLabParams {
+            enabled: true,
+            cmy_magenta: 60.0,
+            ..FilmLabParams::default()
+        },
+        ..DevelopParams::default()
+    };
+    let mag_out = process_image(&neutral, &mag_p).expect("magenta printer light");
+    let mp = mag_out.get_pixel(16, 16).0;
+    assert!(
+        mp[1] < mp[0] && mp[1] < mp[2],
+        "positive Magenta printer light must subtract Green channel: got {mp:?}"
+    );
+
+    let yel_p = DevelopParams {
+        film_lab: FilmLabParams {
+            enabled: true,
+            cmy_yellow: 60.0,
+            ..FilmLabParams::default()
+        },
+        ..DevelopParams::default()
+    };
+    let yel_out = process_image(&neutral, &yel_p).expect("yellow printer light");
+    let yp = yel_out.get_pixel(16, 16).0;
+    assert!(
+        yp[2] < yp[0] && yp[2] < yp[1],
+        "positive Yellow printer light must subtract Blue channel: got {yp:?}"
+    );
+
+    // 2. Print Density + Highlight Compression + Optical Bloom + RGB Silver Grain
+    let grad = gradient_test_image(48, 36);
+    let stock_p = DevelopParams {
+        film_lab: FilmLabParams {
+            enabled: true,
+            cmy_cyan: 12.0,
+            cmy_magenta: -8.0,
+            cmy_yellow: 18.0,
+            print_density: 28.0,
+            film_compression: 55.0,
+            optical_bloom: 40.0,
+            rgb_silver_grain: 35.0,
+        },
+        ..DevelopParams::default()
+    };
+    let stock_out = process_image(&grad, &stock_p).expect("film stock");
+    assert_eq!(stock_out.dimensions(), (48, 36));
+    assert_ne!(stock_out.as_raw(), grad.as_raw());
+
+    // 3. Modular Effect Stack respects enabled/opacity & blends all 6 creative effects
+    let fx_p = DevelopParams {
+        effect_stack: vec![
+            EffectLayer {
+                id: "fx-1".into(),
+                name: "Bleach Bypass".into(),
+                kind: "bleach_bypass".into(),
+                enabled: true,
+                opacity: 80.0,
+                intensity: 75.0,
+                blend_mode: EffectBlendMode::Overlay,
+            },
+            EffectLayer {
+                id: "fx-2".into(),
+                name: "Disabled Matte".into(),
+                kind: "matte_lift".into(),
+                enabled: false,
+                opacity: 100.0,
+                intensity: 100.0,
+                blend_mode: EffectBlendMode::Normal,
+            },
+            EffectLayer {
+                id: "fx-3".into(),
+                name: "Split Warmth".into(),
+                kind: "split_warmth".into(),
+                enabled: true,
+                opacity: 65.0,
+                intensity: 80.0,
+                blend_mode: EffectBlendMode::SoftLight,
+            },
+            EffectLayer {
+                id: "fx-4".into(),
+                name: "Orton Dream".into(),
+                kind: "orton_dream".into(),
+                enabled: true,
+                opacity: 50.0,
+                intensity: 60.0,
+                blend_mode: EffectBlendMode::Screen,
+            },
+            EffectLayer {
+                id: "fx-5".into(),
+                name: "Film Halation".into(),
+                kind: "film_halation".into(),
+                enabled: true,
+                opacity: 45.0,
+                intensity: 70.0,
+                blend_mode: EffectBlendMode::Normal,
+            },
+            EffectLayer {
+                id: "fx-6".into(),
+                name: "Clarity Punch".into(),
+                kind: "clarity_punch".into(),
+                enabled: true,
+                opacity: 40.0,
+                intensity: 85.0,
+                blend_mode: EffectBlendMode::Multiply,
+            },
+        ],
+        ..DevelopParams::default()
+    };
+    let fx_out = process_image(&grad, &fx_p).expect("effect stack");
+    assert_eq!(fx_out.dimensions(), (48, 36));
+    assert_ne!(fx_out.as_raw(), grad.as_raw());
+
+    // Disabled / zero-opacity layers must produce bit-identical identity output
+    let noop_p = DevelopParams {
+        effect_stack: vec![EffectLayer {
+            id: "off".into(),
+            name: "Off".into(),
+            kind: "matte_lift".into(),
+            enabled: false,
+            opacity: 100.0,
+            intensity: 100.0,
+            blend_mode: EffectBlendMode::Normal,
+        }],
+        ..DevelopParams::default()
+    };
+    let noop_out = process_image(&neutral, &noop_p).expect("noop stack");
+    assert_eq!(noop_out.as_raw(), neutral.as_raw());
+}
+
+#[test]
+fn phase4_computational_merge_hdr_focus_stack_and_panorama() {
+    use crate::merge::{merge_focus_stack, merge_hdr_exposure_fusion, stitch_panorama_horizontal};
+
+    // 1. HDR Exposure Fusion combines underexposed highlight frame + overexposed shadow frame
+    let dark = RgbImage::from_fn(48, 32, |x, _| {
+        if x < 24 {
+            Rgb([8, 10, 12]) // shadows crushed
+        } else {
+            Rgb([140, 155, 175]) // highlights well-exposed!
+        }
+    });
+    let mid = RgbImage::from_pixel(48, 32, Rgb([110, 118, 126]));
+    let bright = RgbImage::from_fn(48, 32, |x, _| {
+        if x < 24 {
+            Rgb([130, 138, 146]) // shadows well-exposed!
+        } else {
+            Rgb([254, 254, 255]) // highlights clipped
+        }
+    });
+    let hdr = merge_hdr_exposure_fusion(&[dark, mid, bright]).expect("hdr merge");
+    assert_eq!(hdr.dimensions(), (48, 32));
+    let left_px = hdr.get_pixel(8, 16).0;
+    let right_px = hdr.get_pixel(40, 16).0;
+    assert!(
+        left_px[0] > 75 && right_px[0] < 225,
+        "HDR fusion must preserve well-exposed shadows & highlights: left={left_px:?}, right={right_px:?}"
+    );
+
+    // 2. Focus Stack merges left-sharp + right-sharp frames into all-sharp composite
+    let left_sharp = RgbImage::from_fn(48, 32, |x, y| {
+        if x < 24 {
+            if ((x / 2) + (y / 2)) % 2 == 0 {
+                Rgb([230, 230, 230])
+            } else {
+                Rgb([25, 25, 25])
+            }
+        } else {
+            Rgb([128, 128, 128]) // blurry flat right
+        }
+    });
+    let right_sharp = RgbImage::from_fn(48, 32, |x, y| {
+        if x >= 24 {
+            if ((x / 2) + (y / 2)) % 2 == 0 {
+                Rgb([235, 235, 235])
+            } else {
+                Rgb([20, 20, 20])
+            }
+        } else {
+            Rgb([128, 128, 128]) // blurry flat left
+        }
+    });
+    let stacked = merge_focus_stack(&[left_sharp, right_sharp]).expect("focus stack");
+    assert_eq!(stacked.dimensions(), (48, 32));
+    let left_diff =
+        (stacked.get_pixel(6, 10).0[0] as i32 - stacked.get_pixel(8, 10).0[0] as i32).abs();
+    let right_diff =
+        (stacked.get_pixel(32, 10).0[0] as i32 - stacked.get_pixel(34, 10).0[0] as i32).abs();
+    assert!(
+        left_diff > 100 && right_diff > 100,
+        "Focus stack must keep crisp contrast on both halves: left_diff={left_diff}, right_diff={right_diff}"
+    );
+
+    // 3. Horizontal Panorama stitches two overlapping crops from a wide synthetic scene
+    let wide = RgbImage::from_fn(140, 48, |x, y| {
+        let wave = (((x as f32 * 0.22).sin() * 0.5 + 0.5) * 160.0) as u8;
+        let stripe = if (x % 14) < 4 { 40u8 } else { 0u8 };
+        let r = wave.saturating_add(stripe);
+        let g = ((y as f32 / 48.0) * 190.0) as u8;
+        let b = ((x as f32 / 140.0) * 210.0) as u8;
+        Rgb([r, g, b])
+    });
+    let f1 = image::imageops::crop_imm(&wide, 0, 0, 90, 48).to_image();
+    let f2 = image::imageops::crop_imm(&wide, 50, 0, 90, 48).to_image();
+    let pano = stitch_panorama_horizontal(&[f1, f2]).expect("panorama stitch");
+    assert!(
+        pano.width() > 110 && pano.width() <= 160,
+        "Panorama width should exceed single frame (90px) and approximate 140px, got {}",
+        pano.width()
+    );
+    assert_eq!(pano.height(), 48);
+}

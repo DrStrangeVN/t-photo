@@ -8,6 +8,7 @@ pub mod error;
 pub mod io;
 pub mod lut;
 pub mod macos_native;
+pub mod merge;
 pub mod params;
 pub mod pipeline;
 pub mod vision;
@@ -30,10 +31,12 @@ pub use io::{
 };
 pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, Lut3D};
 pub use macos_native::VisionFaceLandmarks;
+pub use merge::{merge_focus_stack, merge_hdr_exposure_fusion, stitch_panorama_horizontal};
 pub use params::{
     BrushStroke, CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint,
-    DetailParams, DevelopParams, EffectsParams, HealSpot, HslAdjustments, HslChannels, LocalMask,
-    MaskCombineOp, MaskShape, OpticalLensBlurParams, PointColorSwatch, PortraitParams, ToneCurve,
+    DetailParams, DevelopParams, EffectBlendMode, EffectLayer, EffectsParams, FilmLabParams,
+    HealSpot, HslAdjustments, HslChannels, LocalMask, MaskCombineOp, MaskShape,
+    OpticalLensBlurParams, PointColorSwatch, PortraitParams, ToneCurve,
 };
 pub use pipeline::{
     apply_geometry, process_image, process_image_f32, resize_fit, upscale_2x_crisp,

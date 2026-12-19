@@ -9,7 +9,7 @@ use catalog_db::CatalogDb;
 use image::RgbImage;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{atomic::AtomicBool, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -64,12 +64,19 @@ impl LruPreviewCache {
     }
 }
 
+pub struct TetherSession {
+    pub folder: Option<String>,
+    pub stop_flag: Option<Arc<AtomicBool>>,
+    pub imported_count: usize,
+}
+
 pub struct AppState {
     pub db: Mutex<CatalogDb>,
     pub preview_cache: Mutex<LruPreviewCache>,
     pub ai_models: Mutex<LocalAiModelManager>,
     pub active_photo_id: Mutex<Option<String>>,
     pub tray_status: Mutex<String>,
+    pub tether: Mutex<TetherSession>,
     pub data_dir: PathBuf,
     pub bridge_token: String,
 }
@@ -141,6 +148,11 @@ pub fn run() {
         ai_models: Mutex::new(LocalAiModelManager::new(models_dir)),
         active_photo_id: Mutex::new(None),
         tray_status: Mutex::new("initializing".to_string()),
+        tether: Mutex::new(TetherSession {
+            folder: None,
+            stop_flag: None,
+            imported_count: 0,
+        }),
         data_dir,
         bridge_token,
     });
@@ -304,6 +316,14 @@ pub fn run() {
             commands::run_plugin,
             commands::run_color_match_export,
             commands::install_custom_plugin,
+            commands::import_tplugin_file_cmd,
+            commands::export_tplugin_bundle_cmd,
+            commands::merge_hdr_photos,
+            commands::stitch_panorama_photos,
+            commands::merge_focus_stack_photos,
+            commands::start_tether_watch,
+            commands::stop_tether_watch,
+            commands::get_tether_status,
             commands::ai_direct_photo,
             commands::import_lrcat_catalog,
             commands::ai_cull_catalog_photos,

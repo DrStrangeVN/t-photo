@@ -2,6 +2,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  Camera,
   Check,
   CheckSquare,
   Columns2,
@@ -22,10 +23,19 @@ import {
   SlidersHorizontal,
   Sparkles,
   Star,
+  Sun,
   Trash2,
   X,
 } from "lucide-react";
-import type { CatalogCollection, CatalogPhoto, CullBatchReport, CullPhotoScore } from "../types/photo";
+import type {
+  CatalogCollection,
+  CatalogPhoto,
+  CullBatchReport,
+  CullPhotoScore,
+  StudioLang,
+  TetherStatus,
+} from "../types/photo";
+import { tr } from "../i18n";
 
 interface Props {
   photos: CatalogPhoto[];
@@ -54,6 +64,12 @@ interface Props {
   onSyncXmpSidecar: (id: string, direction: "read" | "write") => void;
   onSyncSelected: () => void;
   onBatchExport: () => void;
+  onMergeHdr: () => Promise<void>;
+  onStitchPanorama: () => Promise<void>;
+  onMergeFocusStack: () => Promise<void>;
+  tetherStatus: TetherStatus;
+  onToggleTether: () => Promise<void>;
+  lang: StudioLang;
 }
 
 const COLOR_DOTS: Record<string, string> = {
@@ -91,7 +107,14 @@ export const LibraryView: React.FC<Props> = ({
   onSyncXmpSidecar,
   onSyncSelected,
   onBatchExport,
+  onMergeHdr,
+  onStitchPanorama,
+  onMergeFocusStack,
+  tetherStatus,
+  onToggleTether,
+  lang,
 }) => {
+  const [mergeBusy, setMergeBusy] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [minStars, setMinStars] = useState(0);
   const [flagFilter, setFlagFilter] = useState<"all" | "pick" | "edited">("all");
@@ -425,6 +448,25 @@ export const LibraryView: React.FC<Props> = ({
             >
               <Database className="w-3.5 h-3.5" /> .lrcat
             </button>
+            <button
+              type="button"
+              onClick={onToggleTether}
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+              style={{
+                background: tetherStatus.active ? "rgba(34, 197, 94, 0.18)" : "var(--control-bg)",
+                color: tetherStatus.active ? "#4ADE80" : "var(--ink-1)",
+              }}
+              title={
+                tetherStatus.active
+                  ? `Đang theo dõi Tether: ${tetherStatus.watch_dir} (${tetherStatus.imported_count} ảnh) — bấm để dừng`
+                  : "Tethered Shooting: theo dõi thư mục máy ảnh (Canon/Sony/Nikon/Fuji) và tự mở ảnh ngay khi bấm chụp"
+              }
+            >
+              <Camera className="w-3.5 h-3.5" />
+              {tetherStatus.active
+                ? `${tr(lang, "lib.tetherStop")} (${tetherStatus.imported_count})`
+                : tr(lang, "lib.tetherStart")}
+            </button>
           </div>
         </div>
 
@@ -489,14 +531,67 @@ export const LibraryView: React.FC<Props> = ({
                 Chọn tất cả ({filtered.length})
               </button>
               {selectedIds.length >= 2 && (
-                <button
-                  type="button"
-                  onClick={onStackSelected}
-                  className="flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer"
-                  style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
-                >
-                  <Layers className="w-3.5 h-3.5" /> Gộp Stack
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={onStackSelected}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                  >
+                    <Layers className="w-3.5 h-3.5" /> Gộp Stack
+                  </button>
+                  <button
+                    type="button"
+                    disabled={mergeBusy !== null}
+                    onClick={async () => {
+                      setMergeBusy("hdr");
+                      try {
+                        await onMergeHdr();
+                      } finally {
+                        setMergeBusy(null);
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer disabled:opacity-45"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    title="Ghép HDR Exposure Fusion (Mertens) giữ trọn chi tiết vùng sáng và vùng tối"
+                  >
+                    <Sun className="w-3.5 h-3.5" /> {mergeBusy === "hdr" ? "Đang ghép..." : tr(lang, "lib.hdrMerge")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={mergeBusy !== null}
+                    onClick={async () => {
+                      setMergeBusy("pano");
+                      try {
+                        await onStitchPanorama();
+                      } finally {
+                        setMergeBusy(null);
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer disabled:opacity-45"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    title="Ghép ảnh toàn cảnh Panorama ngang tự động khớp overlap NCC + làm mềm đường nối"
+                  >
+                    <Columns2 className="w-3.5 h-3.5" /> {mergeBusy === "pano" ? "Đang ghép..." : tr(lang, "lib.panorama")}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={mergeBusy !== null}
+                    onClick={async () => {
+                      setMergeBusy("focus");
+                      try {
+                        await onMergeFocusStack();
+                      } finally {
+                        setMergeBusy(null);
+                      }
+                    }}
+                    className="flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer disabled:opacity-45"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    title="Focus Stacking macro/sản phẩm: chọn vùng nét nhất theo Laplacian sharpness map"
+                  >
+                    <Sparkles className="w-3.5 h-3.5" /> {mergeBusy === "focus" ? "Đang ghép..." : tr(lang, "lib.focusStack")}
+                  </button>
+                </>
               )}
               <button
                 type="button"

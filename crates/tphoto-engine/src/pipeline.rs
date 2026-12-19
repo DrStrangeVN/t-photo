@@ -8,7 +8,10 @@ use crate::color::{
 use crate::error::{EngineError, Result};
 use crate::io::RgbF32Image;
 use crate::lut::{resolve_lut, Lut3D};
-use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskCombineOp, MaskShape};
+use crate::params::{
+    CropTransform, DevelopParams, EffectBlendMode, EffectLayer, FilmLabParams, HealSpot, LocalMask,
+    MaskCombineOp, MaskShape,
+};
 use crate::vision::{decode_alpha_rle_b64, rasterize_brush_strokes};
 use image::{imageops::FilterType, Rgb, RgbImage};
 use rayon::prelude::*;
@@ -852,6 +855,158 @@ fn apply_geometry_f32(
     })
 }
 
+#[inline]
+fn apply_film_lab_pixel(p: [f32; 3], fl: &FilmLabParams, x: u32, y: u32) -> [f32; 3] {
+    if !fl.enabled {
+        return p;
+    }
+    let mut r = p[0].clamp(0.0, 1.0).powf(2.2);
+    let mut g = p[1].clamp(0.0, 1.0).powf(2.2);
+    let mut b = p[2].clamp(0.0, 1.0).powf(2.2);
+
+    // Subtractive CMY printer lights (Cyan absorbs Red, Magenta absorbs Green, Yellow absorbs Blue)
+    let c_gain = (1.0 - (fl.cmy_cyan / 100.0) * 0.45).clamp(0.35, 1.85);
+    let m_gain = (1.0 - (fl.cmy_magenta / 100.0) * 0.45).clamp(0.35, 1.85);
+    let y_gain = (1.0 - (fl.cmy_yellow / 100.0) * 0.45).clamp(0.35, 1.85);
+    r *= c_gain;
+    g *= m_gain;
+    b *= y_gain;
+
+    // Photochemical Print Density & D-Max paper shoulder
+    if fl.print_density.abs() > 1e-4 {
+        let dens_gain = 2.0f32.powf((fl.print_density / 100.0) * 0.72);
+        let dmax_gamma = 1.0 + (fl.print_density.max(0.0) / 100.0) * 0.28;
+        r = (r * dens_gain).max(0.0).powf(dmax_gamma);
+        g = (g * dens_gain).max(0.0).powf(dmax_gamma);
+        b = (b * dens_gain).max(0.0).powf(dmax_gamma);
+    }
+
+    // Film Highlight Compression (smooth linear-light shoulder roll-off)
+    if fl.film_compression > 1e-4 {
+        let k = (fl.film_compression / 100.0) * 1.45;
+        let roll = |v: f32| (v * (1.0 + k * 0.32)) / (1.0 + v * k);
+        r = roll(r);
+        g = roll(g);
+        b = roll(b);
+    }
+
+    // Optical specular bloom lift in linear highlights
+    if fl.optical_bloom > 1e-4 {
+        let bl = fl.optical_bloom / 100.0;
+        let lum = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 2.0);
+        let hi = ((lum - 0.35) / 0.65).clamp(0.0, 1.0);
+        let glow = hi * hi * bl * 0.22;
+        r += glow * 1.08;
+        g += glow * 0.96;
+        b += glow * 0.84;
+    }
+
+    let mut sr = r.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    let mut sg = g.clamp(0.0, 1.0).powf(1.0 / 2.2);
+    let mut sb = b.clamp(0.0, 1.0).powf(1.0 / 2.2);
+
+    // Photochemical RGB dye-cloud silver grain (channel-independent midtone clusters)
+    if fl.rgb_silver_grain > 1e-4 {
+        let amt = (fl.rgb_silver_grain / 100.0) * 0.095;
+        let lum = luminance(sr, sg, sb);
+        let mid_w = 0.35 + 0.65 * (1.0 - (2.0 * lum - 1.0).powi(2));
+        let nr = grain_noise(x, y, 22.0, 1.0);
+        let ng = grain_noise(x.wrapping_add(19), y.wrapping_add(37), 22.0, 1.0);
+        let nb = grain_noise(x.wrapping_add(53), y.wrapping_add(11), 22.0, 1.0);
+        sr = (sr + nr * amt * mid_w).clamp(0.0, 1.0);
+        sg = (sg + ng * amt * mid_w).clamp(0.0, 1.0);
+        sb = (sb + nb * amt * mid_w).clamp(0.0, 1.0);
+    }
+
+    [sr, sg, sb]
+}
+
+#[inline]
+fn blend_channel(base: f32, over: f32, mode: EffectBlendMode) -> f32 {
+    match mode {
+        EffectBlendMode::Normal => over,
+        EffectBlendMode::Multiply => base * over,
+        EffectBlendMode::Screen => 1.0 - (1.0 - base) * (1.0 - over),
+        EffectBlendMode::Overlay => {
+            if base < 0.5 {
+                2.0 * base * over
+            } else {
+                1.0 - 2.0 * (1.0 - base) * (1.0 - over)
+            }
+        }
+        EffectBlendMode::SoftLight => (1.0 - 2.0 * over) * base * base + 2.0 * over * base,
+    }
+}
+
+#[inline]
+fn apply_effect_layer_pixel(p: [f32; 3], layer: &EffectLayer) -> [f32; 3] {
+    if !layer.enabled || layer.opacity <= 0.1 || layer.intensity <= 0.1 {
+        return p;
+    }
+    let alpha = ((layer.opacity / 100.0) * (layer.intensity / 100.0)).clamp(0.0, 1.0);
+    let lum = luminance(p[0], p[1], p[2]);
+    let effect_rgb: [f32; 3] = match layer.kind.as_str() {
+        "bleach_bypass" => {
+            let c = |v: f32| ((v - 0.5) * 1.38 + 0.5).clamp(0.0, 1.0);
+            [
+                c(p[0] * 0.38 + lum * 0.62),
+                c(p[1] * 0.38 + lum * 0.62),
+                c(p[2] * 0.38 + lum * 0.62),
+            ]
+        }
+        "split_warmth" => {
+            let hi = lum.powf(1.2);
+            let sh = (1.0 - lum).powf(1.2);
+            [
+                (p[0] + hi * 0.14 - sh * 0.06).clamp(0.0, 1.0),
+                (p[1] + hi * 0.05 + sh * 0.01).clamp(0.0, 1.0),
+                (p[2] - hi * 0.10 + sh * 0.11).clamp(0.0, 1.0),
+            ]
+        }
+        "matte_lift" => [
+            (0.07 + p[0] * 0.87).clamp(0.0, 1.0),
+            (0.065 + p[1] * 0.87).clamp(0.0, 1.0),
+            (0.075 + p[2] * 0.86).clamp(0.0, 1.0),
+        ],
+        "orton_dream" => {
+            let lift = |v: f32| (1.0 - (1.0 - v) * (1.0 - v * 0.65)).clamp(0.0, 1.0);
+            [lift(p[0]), lift(p[1]), lift(p[2])]
+        }
+        "film_halation" => {
+            let hi = ((lum - 0.62) / 0.38).clamp(0.0, 1.0);
+            [
+                (p[0] + hi * 0.28).clamp(0.0, 1.0),
+                (p[1] + hi * 0.11).clamp(0.0, 1.0),
+                (p[2] + hi * 0.03).clamp(0.0, 1.0),
+            ]
+        }
+        _ => {
+            let scurve = |v: f32| {
+                let s = v * v * (3.0 - 2.0 * v);
+                (v * 0.55 + s * 0.45).clamp(0.0, 1.0)
+            };
+            let sr = scurve(p[0]);
+            let sg = scurve(p[1]);
+            let sb = scurve(p[2]);
+            let sl = luminance(sr, sg, sb);
+            [
+                (sl + (sr - sl) * 1.15).clamp(0.0, 1.0),
+                (sl + (sg - sl) * 1.15).clamp(0.0, 1.0),
+                (sl + (sb - sl) * 1.15).clamp(0.0, 1.0),
+            ]
+        }
+    };
+
+    let br = blend_channel(p[0], effect_rgb[0], layer.blend_mode);
+    let bg = blend_channel(p[1], effect_rgb[1], layer.blend_mode);
+    let bb = blend_channel(p[2], effect_rgb[2], layer.blend_mode);
+    [
+        (p[0] * (1.0 - alpha) + br * alpha).clamp(0.0, 1.0),
+        (p[1] * (1.0 - alpha) + bg * alpha).clamp(0.0, 1.0),
+        (p[2] * (1.0 - alpha) + bb * alpha).clamp(0.0, 1.0),
+    ]
+}
+
 /// Process a full `RgbImage` through T-Photo's multi-threaded f32 Lightroom Develop pipeline.
 pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage> {
     let cropped = apply_geometry_with_lens(img, &params.crop, params.effects.lens_distortion)?;
@@ -1289,6 +1444,29 @@ fn run_develop_stages_f32(
                 }
             });
         }
+    }
+
+    // Stage 4.5: True Linear Film Lab (CMY Printer Lights + Print Density + Highlight Compression + RGB Silver Grain)
+    // and Modular Non-Destructive Effect Stack
+    let has_film_lab = params.film_lab.enabled;
+    let active_effects: Vec<&EffectLayer> = params
+        .effect_stack
+        .iter()
+        .filter(|e| e.enabled && e.opacity > 0.1 && e.intensity > 0.1)
+        .collect();
+    if has_film_lab || !active_effects.is_empty() {
+        work.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+            for (x, slot) in row.iter_mut().enumerate().take(width) {
+                let mut p = *slot;
+                if has_film_lab {
+                    p = apply_film_lab_pixel(p, &params.film_lab, x as u32, y as u32);
+                }
+                for layer in &active_effects {
+                    p = apply_effect_layer_pixel(p, layer);
+                }
+                *slot = p;
+            }
+        });
     }
 
     // Stage 5: Post-Crop Vignette (with Roundness) + Resolution-Normalized Film Grain (with Roughness) + Encode u8 RGB

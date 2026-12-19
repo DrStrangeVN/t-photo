@@ -649,6 +649,104 @@ impl Default for HealSpot {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilmLabParams {
+    pub enabled: bool,
+    /// Subtractive Cyan printer light (-100..=100, absorbs Red in linear optical density)
+    pub cmy_cyan: f32,
+    /// Subtractive Magenta printer light (-100..=100, absorbs Green in linear optical density)
+    pub cmy_magenta: f32,
+    /// Subtractive Yellow printer light (-100..=100, absorbs Blue in linear optical density)
+    pub cmy_yellow: f32,
+    /// Print density & D-max paper shoulder (-100..=100)
+    pub print_density: f32,
+    /// Smooth linear-light film highlight compression roll-off (0..=100)
+    pub film_compression: f32,
+    /// Optical specular highlight bloom (0..=100)
+    pub optical_bloom: f32,
+    /// Photochemical RGB dye-cloud silver grain (0..=100)
+    pub rgb_silver_grain: f32,
+}
+
+impl Default for FilmLabParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            cmy_cyan: 0.0,
+            cmy_magenta: 0.0,
+            cmy_yellow: 0.0,
+            print_density: 0.0,
+            film_compression: 0.0,
+            optical_bloom: 0.0,
+            rgb_silver_grain: 0.0,
+        }
+    }
+}
+
+impl FilmLabParams {
+    pub fn scale(&self, f: f32) -> Self {
+        Self {
+            enabled: self.enabled && f > 0.01,
+            cmy_cyan: (self.cmy_cyan * f).clamp(-100.0, 100.0),
+            cmy_magenta: (self.cmy_magenta * f).clamp(-100.0, 100.0),
+            cmy_yellow: (self.cmy_yellow * f).clamp(-100.0, 100.0),
+            print_density: (self.print_density * f).clamp(-100.0, 100.0),
+            film_compression: (self.film_compression * f).clamp(0.0, 100.0),
+            optical_bloom: (self.optical_bloom * f).clamp(0.0, 100.0),
+            rgb_silver_grain: (self.rgb_silver_grain * f).clamp(0.0, 100.0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectBlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    SoftLight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectLayer {
+    pub id: String,
+    pub name: String,
+    /// `"bleach_bypass"` | `"split_warmth"` | `"matte_lift"` | `"orton_dream"` | `"film_halation"` | `"clarity_punch"`
+    pub kind: String,
+    pub enabled: bool,
+    /// Layer opacity (0..=100)
+    pub opacity: f32,
+    /// Effect intensity (0..=100)
+    pub intensity: f32,
+    pub blend_mode: EffectBlendMode,
+}
+
+impl Default for EffectLayer {
+    fn default() -> Self {
+        Self {
+            id: "fx-1".to_string(),
+            name: "Effect Layer".to_string(),
+            kind: "bleach_bypass".to_string(),
+            enabled: true,
+            opacity: 60.0,
+            intensity: 75.0,
+            blend_mode: EffectBlendMode::Normal,
+        }
+    }
+}
+
+impl EffectLayer {
+    pub fn scale(&self, f: f32) -> Self {
+        let mut c = self.clone();
+        c.opacity = (self.opacity * f).clamp(0.0, 100.0);
+        c
+    }
+}
+
 /// Complete non-destructive Lightroom PV11+ Develop parameter graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -703,6 +801,10 @@ pub struct DevelopParams {
     // Phase 2 Apple Silicon Local AI Studio (Optical Lens Blur Bokeh + Evoto-Class AI Portrait Studio)
     pub lens_blur: OpticalLensBlurParams,
     pub portrait: PortraitParams,
+
+    // Phase 4 True Linear Photochemical Film Lab + Modular Non-Destructive Effect Stack
+    pub film_lab: FilmLabParams,
+    pub effect_stack: Vec<EffectLayer>,
 }
 
 impl Default for DevelopParams {
@@ -739,6 +841,8 @@ impl Default for DevelopParams {
             lens_profile_name: None,
             lens_blur: OpticalLensBlurParams::default(),
             portrait: PortraitParams::default(),
+            film_lab: FilmLabParams::default(),
+            effect_stack: Vec::new(),
         }
     }
 }
@@ -828,6 +932,8 @@ impl DevelopParams {
             lens_profile_name: self.lens_profile_name.clone(),
             lens_blur: self.lens_blur.scale(f),
             portrait: self.portrait.scale(f),
+            film_lab: self.film_lab.scale(f),
+            effect_stack: self.effect_stack.iter().map(|e| e.scale(f)).collect(),
         }
     }
 

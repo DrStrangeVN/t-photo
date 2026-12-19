@@ -29,7 +29,11 @@ import type {
   HealSpot,
   LocalMask,
   LutTexturePayload,
+  ScopeFrame,
+  SoftProofMode,
+  StudioLang,
 } from "../types/photo";
+import { tr } from "../i18n";
 import {
   type LiveHistogram,
   WebGLPhotoEngine,
@@ -61,6 +65,15 @@ interface Props {
   backdrop: CanvasBackdrop;
   onBackdropChange: (b: CanvasBackdrop) => void;
   onHistogramUpdate: (h: LiveHistogram) => void;
+  onScopeFrameUpdate?: (frame: ScopeFrame) => void;
+  softProofMode?: SoftProofMode;
+  onSoftProofModeChange?: (m: SoftProofMode) => void;
+  showGamutWarning?: boolean;
+  onToggleGamutWarning?: () => void;
+  hdrEdr?: boolean;
+  onToggleHdrEdr?: () => void;
+  onStraightenDelta?: (deltaDeg: number) => void;
+  lang?: StudioLang;
   onCropRectChange: (left: number, top: number, right: number, bottom: number, commit?: boolean) => void;
   hoverPresetName: string | null;
   activeMask: LocalMask | null;
@@ -112,6 +125,15 @@ export const ViewportCanvas: React.FC<Props> = ({
   backdrop,
   onBackdropChange,
   onHistogramUpdate,
+  onScopeFrameUpdate,
+  softProofMode = "off",
+  onSoftProofModeChange,
+  showGamutWarning = false,
+  onToggleGamutWarning,
+  hdrEdr = false,
+  onToggleHdrEdr,
+  onStraightenDelta,
+  lang = "vi",
   onCropRectChange,
   hoverPresetName,
   activeMask,
@@ -257,8 +279,13 @@ export const ViewportCanvas: React.FC<Props> = ({
           showClipping,
           cropMode,
           showMaskOverlay ? activeMask : null,
+          softProofMode,
+          showGamutWarning,
+          hdrEdr,
         );
         onHistogramUpdate(engineRef.current.sampleHistogram());
+        const sf = engineRef.current.getLastScopeFrame();
+        if (sf && onScopeFrameUpdate) onScopeFrameUpdate(sf);
       }
       setImageLoadedSeq((s) => s + 1);
     };
@@ -285,6 +312,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       uploadedImgRef.current = img;
     }
     engine.setLut3D(lutTexture);
+    engine.setWideGamut(hdrEdr || softProofMode === "display_p3" || softProofMode === "off");
     engine.render(
       params,
       compareMode,
@@ -292,6 +320,9 @@ export const ViewportCanvas: React.FC<Props> = ({
       showClipping,
       cropMode,
       showMaskOverlay ? activeMask : null,
+      softProofMode,
+      showGamutWarning,
+      hdrEdr,
     );
 
     if (histTimerRef.current !== null) {
@@ -300,6 +331,8 @@ export const ViewportCanvas: React.FC<Props> = ({
     histTimerRef.current = window.setTimeout(() => {
       if (engineRef.current && imgRef.current) {
         onHistogramUpdate(engineRef.current.sampleHistogram());
+        const sf = engineRef.current.getLastScopeFrame();
+        if (sf && onScopeFrameUpdate) onScopeFrameUpdate(sf);
       }
     }, 60);
   }, [
@@ -313,11 +346,61 @@ export const ViewportCanvas: React.FC<Props> = ({
     lutTexture,
     showMaskOverlay,
     activeMask,
+    softProofMode,
+    showGamutWarning,
+    hdrEdr,
     onHistogramUpdate,
+    onScopeFrameUpdate,
   ]);
 
+  // macOS Trackpad Native Pinch-to-Zoom & 2-Finger Rotate Gestures (WKWebView / Safari)
+  const gestureRef = useRef<{ baseZoom: number; lastRot: number }>({ baseZoom: 1, lastRot: 0 });
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const onGestureStart = (ev: Event) => {
+      ev.preventDefault();
+      const ge = ev as Event & { rotation?: number };
+      gestureRef.current = { baseZoom: zoom, lastRot: ge.rotation ?? 0 };
+    };
+    const onGestureChange = (ev: Event) => {
+      ev.preventDefault();
+      const ge = ev as Event & { scale?: number; rotation?: number };
+      if (typeof ge.scale === "number" && ge.scale > 0.05) {
+        setZoom(Math.max(0.25, Math.min(6, Number((gestureRef.current.baseZoom * ge.scale).toFixed(3)))));
+      }
+      if (typeof ge.rotation === "number" && onStraightenDelta) {
+        const dRot = ge.rotation - gestureRef.current.lastRot;
+        if (Math.abs(dRot) >= 0.4) {
+          gestureRef.current.lastRot = ge.rotation;
+          onStraightenDelta(Number((dRot * 0.5).toFixed(2)));
+        }
+      }
+    };
+    el.addEventListener("gesturestart", onGestureStart, { passive: false });
+    el.addEventListener("gesturechange", onGestureChange, { passive: false });
+    return () => {
+      el.removeEventListener("gesturestart", onGestureStart);
+      el.removeEventListener("gesturechange", onGestureChange);
+    };
+  }, [zoom, onStraightenDelta]);
+
   const handleWheel = (e: React.WheelEvent) => {
-    if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
+    // Shift + Trackpad scroll = Smooth Straighten Rotation (precision 0.25° steps)
+    if (e.shiftKey && onStraightenDelta && Math.abs(e.deltaY) > 0) {
+      e.preventDefault();
+      const delta = e.deltaY > 0 ? 0.25 : -0.25;
+      onStraightenDelta(delta);
+      return;
+    }
+    if (e.ctrlKey) {
+      // macOS Trackpad Pinch-to-Zoom delivers ctrlKey wheel events with fine deltaY
+      e.preventDefault();
+      const factor = Math.exp(-e.deltaY * 0.01);
+      setZoom((z) => Math.max(0.25, Math.min(6, Number((z * factor).toFixed(3)))));
+      return;
+    }
+    if (e.metaKey || Math.abs(e.deltaY) > 0) {
       e.preventDefault();
       const factor = e.deltaY < 0 ? 1.1 : 0.91;
       setZoom((z) => Math.max(0.25, Math.min(6, Number((z * factor).toFixed(3)))));
@@ -1735,6 +1818,58 @@ export const ViewportCanvas: React.FC<Props> = ({
         >
           <Maximize2 className="w-3.5 h-3.5" />
         </button>
+
+        <div className="w-px h-4 mx-1" style={{ background: "var(--hairline-strong)" }} />
+
+        {/* ICC Soft Proofing + Out-of-Gamut + Wide Display P3 / HDR EDR */}
+        {onSoftProofModeChange && (
+          <div className="flex items-center gap-1">
+            <select
+              value={softProofMode}
+              onChange={(e) => onSoftProofModeChange(e.target.value as SoftProofMode)}
+              title="ICC Soft Proofing (Giả lập không gian màu sRGB / Display P3 / AdobeRGB / In ấn CMYK)"
+              className="px-1.5 py-0.5 rounded-full text-[10px] font-mono-num outline-none cursor-pointer"
+              style={{
+                background: softProofMode !== "off" ? "var(--accent-soft)" : "var(--control-bg)",
+                color: softProofMode !== "off" ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              <option value="off">{tr(lang, "viewport.proofOff")}</option>
+              <option value="srgb">Proof: sRGB</option>
+              <option value="display_p3">Proof: P3</option>
+              <option value="adobe_rgb">Proof: AdobeRGB</option>
+              <option value="cmyk_print">Proof: CMYK Print</option>
+            </select>
+            {softProofMode !== "off" && onToggleGamutWarning && (
+              <button
+                type="button"
+                onClick={onToggleGamutWarning}
+                title="Cảnh báo màu vượt gam (Out-of-Gamut Overlay)"
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-mono-num cursor-pointer"
+                style={{
+                  background: showGamutWarning ? "rgba(217,70,239,0.28)" : "var(--control-bg)",
+                  color: showGamutWarning ? "#F0ABFC" : "var(--ink-2)",
+                }}
+              >
+                {tr(lang, "viewport.gamutWarn")}
+              </button>
+            )}
+            {onToggleHdrEdr && (
+              <button
+                type="button"
+                onClick={onToggleHdrEdr}
+                title="Bật Display P3 Wide Gamut + HDR EDR Headroom trên màn hình Apple XDR"
+                className="px-1.5 py-0.5 rounded-full text-[10px] font-mono-num cursor-pointer"
+                style={{
+                  background: hdrEdr ? "var(--accent-soft)" : "var(--control-bg)",
+                  color: hdrEdr ? "var(--accent-text)" : "var(--ink-2)",
+                }}
+              >
+                {tr(lang, "viewport.edr")}
+              </button>
+            )}
+          </div>
+        )}
 
         <div className="w-px h-4 mx-1" style={{ background: "var(--hairline-strong)" }} />
 
