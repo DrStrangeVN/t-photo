@@ -29,6 +29,9 @@ import type {
   LrcatImportResult,
   LutTexturePayload,
   McpHubInfo,
+  MuseRemoteMcpPermission,
+  MuseRemoteMcpStatus,
+  MuseRemoteMcpTokenResult,
   PhotoPreset,
   PhotoSnapshot,
   PluginApplyResult,
@@ -256,6 +259,19 @@ export const api = {
     invoke<BatchExportResult>("batch_export_photos", { req }),
 
   getMcpHubInfo: () => invoke<McpHubInfo>("get_mcp_hub_info"),
+  getMuseRemoteMcpStatus: () => invoke<MuseRemoteMcpStatus>("get_muse_remote_mcp_status"),
+  updateMuseRemoteMcpConfig: (cfg: {
+    enabled?: boolean;
+    permission?: MuseRemoteMcpPermission;
+    port?: number;
+  }) =>
+    invoke<MuseRemoteMcpStatus>("update_muse_remote_mcp_config", {
+      enabled: cfg.enabled ?? null,
+      permission: cfg.permission ?? null,
+      port: cfg.port ?? null,
+    }),
+  revealMuseRemoteMcpToken: () => invoke<MuseRemoteMcpTokenResult>("reveal_muse_remote_mcp_token"),
+  rotateMuseRemoteMcpToken: () => invoke<MuseRemoteMcpTokenResult>("rotate_muse_remote_mcp_token"),
   getAppSetting: (key: string) => invoke<string | null>("get_app_setting", { key }),
   setAppSetting: (key: string, value: string) =>
     invoke<void>("set_app_setting", { key, value }),

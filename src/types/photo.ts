@@ -729,6 +729,37 @@ export interface McpHubInfo {
   logs: McpLogEntry[];
 }
 
+export type MuseRemoteMcpPermission = "read_only" | "safe_control" | "full";
+
+export interface MuseRemoteMcpStatus {
+  slug: string;
+  enabled: boolean;
+  running: boolean;
+  port: number;
+  configured_port: number;
+  env_port_override: boolean;
+  listen_addr: string;
+  permission: MuseRemoteMcpPermission;
+  allowed_tool_count: number;
+  total_tool_count: number;
+  allowed_tools: string[];
+  token_hint: string;
+  token_storage: string;
+  tailscale_host: string | null;
+  local_mcp_url: string;
+  muse_mcp_url: string;
+  remote_url: string;
+  serve_command: string;
+  error: string | null;
+}
+
+export interface MuseRemoteMcpTokenResult {
+  token: string;
+  hint: string;
+  storage: string;
+  rotated: boolean;
+}
+
 export type StudioMode = "library" | "develop" | "plugins" | "ai-mcp";
 export type CompareMode = "off" | "before" | "split-v" | "split-h";
 export type CanvasBackdrop = "dark" | "gray" | "black" | "light";

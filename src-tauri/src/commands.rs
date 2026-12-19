@@ -2043,6 +2043,39 @@ pub fn get_mcp_hub_info(state: State<'_, Arc<AppState>>) -> Result<McpHubInfo, S
 }
 
 #[tauri::command]
+pub fn get_muse_remote_mcp_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpStatus, String> {
+    Ok(state.muse_remote_mcp.status())
+}
+
+#[tauri::command]
+pub fn update_muse_remote_mcp_config(
+    enabled: Option<bool>,
+    permission: Option<String>,
+    port: Option<u16>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpStatus, String> {
+    state
+        .muse_remote_mcp
+        .update_config(enabled, permission.as_deref(), port)
+}
+
+#[tauri::command]
+pub fn reveal_muse_remote_mcp_token(
+    state: State<'_, Arc<AppState>>,
+) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpTokenResult, String> {
+    state.muse_remote_mcp.reveal_token()
+}
+
+#[tauri::command]
+pub fn rotate_muse_remote_mcp_token(
+    state: State<'_, Arc<AppState>>,
+) -> Result<tphoto_mcp::remote_mcp::MuseRemoteMcpTokenResult, String> {
+    state.muse_remote_mcp.rotate_token()
+}
+
+#[tauri::command]
 pub fn get_app_setting(
     key: String,
     state: State<'_, Arc<AppState>>,

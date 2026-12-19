@@ -4519,11 +4519,14 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
+ "tiny_http",
  "tphoto-ai",
  "tphoto-engine",
  "tphoto-plugins",
  "tphoto-presets",
  "ureq",
+ "uuid",
 ]
 
 [[package]]

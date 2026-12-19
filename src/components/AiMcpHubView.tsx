@@ -30,6 +30,8 @@ import type {
   LlmTestResult,
   LocalAiMemoryStatus,
   McpHubInfo,
+  MuseRemoteMcpPermission,
+  MuseRemoteMcpStatus,
   StyleProfileSummary,
 } from "../types/photo";
 
@@ -99,6 +101,83 @@ export const AiMcpHubView: React.FC<Props> = ({
   const [styleBusy, setStyleBusy] = useState(false);
   const [styleMsg, setStyleMsg] = useState<string | null>(null);
   const [midiState, setMidiState] = useState<MidiStateSnapshot>(() => studioMidi.getSnapshot());
+  const [museStatus, setMuseStatus] = useState<MuseRemoteMcpStatus | null>(null);
+  const [museBusy, setMuseBusy] = useState(false);
+  const [museRevealedToken, setMuseRevealedToken] = useState<string | null>(null);
+  const [museCopiedKey, setMuseCopiedKey] = useState<string | null>(null);
+  const [museErr, setMuseErr] = useState<string | null>(null);
+
+  const refreshMuseStatus = async () => {
+    try {
+      const st = await api.getMuseRemoteMcpStatus();
+      setMuseStatus(st);
+      setMuseErr(null);
+    } catch (err) {
+      setMuseErr(String(err));
+    }
+  };
+
+  const handleMuseToggle = async (enabled: boolean) => {
+    setMuseBusy(true);
+    setMuseErr(null);
+    try {
+      const st = await api.updateMuseRemoteMcpConfig({ enabled });
+      setMuseStatus(st);
+    } catch (err) {
+      setMuseErr(String(err));
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const handleMusePerm = async (permission: MuseRemoteMcpPermission) => {
+    setMuseBusy(true);
+    setMuseErr(null);
+    try {
+      const st = await api.updateMuseRemoteMcpConfig({ permission });
+      setMuseStatus(st);
+    } catch (err) {
+      setMuseErr(String(err));
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const handleMuseRevealToken = async () => {
+    if (museRevealedToken) {
+      setMuseRevealedToken(null);
+      return;
+    }
+    setMuseBusy(true);
+    try {
+      const res = await api.revealMuseRemoteMcpToken();
+      setMuseRevealedToken(res.token);
+    } catch (err) {
+      setMuseErr(String(err));
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const handleMuseRotateToken = async () => {
+    setMuseBusy(true);
+    setMuseErr(null);
+    try {
+      const res = await api.rotateMuseRemoteMcpToken();
+      setMuseRevealedToken(res.token);
+      await refreshMuseStatus();
+    } catch (err) {
+      setMuseErr(String(err));
+    } finally {
+      setMuseBusy(false);
+    }
+  };
+
+  const copyMuseText = (key: string, text: string) => {
+    navigator.clipboard.writeText(text).catch(() => {});
+    setMuseCopiedKey(key);
+    window.setTimeout(() => setMuseCopiedKey(null), 1600);
+  };
 
   const refreshAiModels = async () => {
     try {
@@ -121,6 +200,7 @@ export const AiMcpHubView: React.FC<Props> = ({
   useEffect(() => {
     refreshAiModels();
     refreshStyleProfiles();
+    refreshMuseStatus();
     return studioMidi.subscribeState(setMidiState);
   }, []);
 
@@ -721,6 +801,165 @@ export const AiMcpHubView: React.FC<Props> = ({
 
         {/* RIGHT COLUMN: NATIVE RUST MCP 2.0 SERVER HUB (30 TOOLS + LIVE BRIDGE) */}
         <div className="space-y-4">
+          {/* MUSE REMOTE MCP CONTROL CARD (Tailscale / Loopback Streamable HTTP) */}
+          <div className="glass-card p-5 space-y-3.5" style={{ border: "1px solid var(--hairline)" }}>
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-4 h-4" style={{ color: "var(--accent-text)" }} />
+                <h2 className="text-sm font-semibold">Muse Remote MCP (Tailscale Streamable HTTP)</h2>
+              </div>
+              <div className="flex items-center gap-2">
+                <span
+                  className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-mono-num whitespace-nowrap shrink-0"
+                  style={{
+                    background:
+                      museStatus?.enabled && museStatus?.running
+                        ? "rgba(52, 211, 153, 0.16)"
+                        : "var(--control-bg)",
+                    color:
+                      museStatus?.enabled && museStatus?.running ? "var(--ok)" : "var(--ink-2)",
+                  }}
+                >
+                  <span
+                    className="w-1.5 h-1.5 rounded-full"
+                    style={{
+                      background:
+                        museStatus?.enabled && museStatus?.running ? "var(--ok)" : "var(--ink-3)",
+                    }}
+                  />
+                  {museStatus?.enabled ? `Enabled · :${museStatus.port}` : `Off · :${museStatus?.port ?? 54834}`}
+                </span>
+                <label className="flex items-center gap-1.5 text-xs font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    disabled={museBusy || !museStatus}
+                    checked={museStatus?.enabled ?? false}
+                    onChange={(e) => handleMuseToggle(e.target.checked)}
+                  />
+                  Remote
+                </label>
+              </div>
+            </div>
+
+            <p className="text-xs leading-relaxed" style={{ color: "var(--ink-2)" }}>
+              Điểm cuối Streamable HTTP riêng trên loopback (<code>127.0.0.1:{museStatus?.port ?? 54834}/muse/mcp</code>) bảo vệ bằng Host/Origin allowlist, Bearer token 256-bit (<code>0600</code>) và phân quyền 3 mức.
+            </p>
+
+            {museStatus && (
+              <div className="space-y-3">
+                {/* 3-tier Permission Selector */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span style={{ color: "var(--ink-2)" }}>Mức phân quyền Remote</span>
+                    <span className="font-mono-num" style={{ color: "var(--ink-3)" }}>
+                      {museStatus.allowed_tool_count}/{museStatus.total_tool_count} tools
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {(
+                      [
+                        ["read_only", "Read Only"],
+                        ["safe_control", "Safe Control"],
+                        ["full", "Full Access"],
+                      ] as const
+                    ).map(([tier, label]) => {
+                      const active = museStatus.permission === tier;
+                      return (
+                        <button
+                          key={tier}
+                          type="button"
+                          disabled={museBusy}
+                          onClick={() => handleMusePerm(tier)}
+                          className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium cursor-pointer"
+                          style={{
+                            background: active ? "var(--accent)" : "var(--well-bg)",
+                            color: active ? "#FFFFFF" : "var(--ink-2)",
+                          }}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* 256-bit Bearer Token Controls */}
+                <div className="p-3 rounded-xl space-y-2" style={{ background: "var(--well-bg)" }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium" style={{ color: "var(--ink-2)" }}>
+                      Bearer Token ({museStatus.token_storage})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={museBusy}
+                        onClick={handleMuseRevealToken}
+                        className="px-2 py-1 rounded-lg text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                        style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                      >
+                        <Eye className="w-3 h-3" />
+                        {museRevealedToken ? "Ẩn" : "Hiện"}
+                      </button>
+                      {museRevealedToken && (
+                        <button
+                          type="button"
+                          onClick={() => copyMuseText("token", museRevealedToken)}
+                          className="px-2 py-1 rounded-lg text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                          style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                        >
+                          {museCopiedKey === "token" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                          {museCopiedKey === "token" ? "Đã copy" : "Copy"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={museBusy}
+                        onClick={handleMuseRotateToken}
+                        className="px-2 py-1 rounded-lg text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                        style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                      >
+                        <RefreshCw className="w-3 h-3" /> Rotate
+                      </button>
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-mono-num break-all select-text" style={{ color: "var(--ink-1)" }}>
+                    {museRevealedToken ?? museStatus.token_hint}
+                  </div>
+                </div>
+
+                {/* Endpoint & Tailscale Serve Command */}
+                <div className="p-3 rounded-xl space-y-1.5" style={{ background: "var(--well-bg)" }}>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium" style={{ color: "var(--ink-2)" }}>
+                      Tailscale Serve Command
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => copyMuseText("serve", museStatus.serve_command)}
+                      className="px-2 py-0.5 rounded-lg text-[10px] font-medium flex items-center gap-1 cursor-pointer"
+                      style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                    >
+                      {museCopiedKey === "serve" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                      {museCopiedKey === "serve" ? "Đã copy" : "Copy"}
+                    </button>
+                  </div>
+                  <div className="text-[10px] font-mono-num break-all select-text" style={{ color: "var(--ink-1)" }}>
+                    {museStatus.serve_command}
+                  </div>
+                  <div className="text-[10px] font-mono-num" style={{ color: "var(--ink-3)" }}>
+                    Remote URL: {museStatus.remote_url}
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {(museErr || museStatus?.error) && (
+              <div className="text-[11px] font-mono-num" style={{ color: "var(--err)" }}>
+                {museErr ?? museStatus?.error}
+              </div>
+            )}
+          </div>
+
           <div className="glass-card p-5 space-y-3.5" style={{ border: "1px solid var(--hairline)" }}>
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">

@@ -84,6 +84,8 @@ pub struct AppState {
     pub tether: Mutex<TetherSession>,
     pub data_dir: PathBuf,
     pub bridge_token: String,
+    pub muse_remote_mcp: Arc<tphoto_mcp::remote_mcp::MuseRemoteMcpState>,
+    pub muse_remote_mcp_server: Mutex<Option<tphoto_mcp::remote_mcp::MuseRemoteMcpServer>>,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -146,6 +148,9 @@ pub fn run() {
     };
 
     let bridge_token = bridge::load_or_create_bridge_token(&data_dir);
+    let muse_remote_mcp = Arc::new(tphoto_mcp::remote_mcp::MuseRemoteMcpState::load(
+        data_dir.clone(),
+    ));
     let models_dir = data_dir.join("models");
     let state = Arc::new(AppState {
         db: Mutex::new(db),
@@ -160,6 +165,8 @@ pub fn run() {
         }),
         data_dir,
         bridge_token,
+        muse_remote_mcp,
+        muse_remote_mcp_server: Mutex::new(None),
     });
 
     let app_result = tauri::Builder::default()
@@ -293,6 +300,21 @@ pub fn run() {
             // Launch local loopback live MCP bridge (127.0.0.1:37421)
             bridge::spawn_mcp_bridge(app.handle().clone(), state.clone());
 
+            // Launch loopback-only Streamable HTTP Muse Remote MCP server (127.0.0.1:54834 / TPHOTO_MCP_PORT)
+            match tphoto_mcp::remote_mcp::MuseRemoteMcpServer::start(
+                Arc::clone(&state.muse_remote_mcp),
+                None,
+            ) {
+                Ok(srv) => {
+                    if let Ok(mut guard) = state.muse_remote_mcp_server.lock() {
+                        *guard = Some(srv);
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[T-Photo Muse Remote MCP] {err}");
+                }
+            }
+
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -371,6 +393,10 @@ pub fn run() {
             commands::acquire_local_ai_model,
             commands::unload_local_ai_models,
             commands::get_mcp_hub_info,
+            commands::get_muse_remote_mcp_status,
+            commands::update_muse_remote_mcp_config,
+            commands::reveal_muse_remote_mcp_token,
+            commands::rotate_muse_remote_mcp_token,
             commands::get_app_setting,
             commands::set_app_setting,
             commands::sync_appearance_across_windows,

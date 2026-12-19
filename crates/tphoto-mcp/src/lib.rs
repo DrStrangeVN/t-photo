@@ -1,6 +1,7 @@
 // language: Rust, file: crates/tphoto-mcp/src/lib.rs, target: macOS aarch64
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod remote_mcp;
 pub mod tools;
 pub mod tools_v2;
 
@@ -12,58 +13,88 @@ use serde_json::{json, Value};
 /// Handle a single MCP JSON-RPC 2.0 request and return an optional JSON-RPC response.
 /// Notifications (without `id`) return `None`.
 pub fn handle_mcp_request(req: &Value) -> Option<Value> {
+    handle_mcp_request_with_permission(req, None).map(|(_, body)| body)
+}
+
+/// Handle a single MCP JSON-RPC 2.0 request with optional remote permission tier gating.
+/// Returns `None` for notifications (HTTP 202), or `Some((http_status, json_rpc_body))`.
+pub fn handle_mcp_request_with_permission(
+    req: &Value,
+    remote_perm: Option<remote_mcp::RemoteMcpPermission>,
+) -> Option<(u16, Value)> {
     let id = req.get("id").cloned();
     let method = req["method"].as_str().unwrap_or("");
 
-    // Notifications without id receive no reply per JSON-RPC 2.0
-    if id.is_none() && method.starts_with("notifications/") {
+    // Notifications without id (or notifications/*) receive no JSON-RPC reply
+    if id.is_none() || method.starts_with("notifications/") {
         return None;
     }
 
     let req_id = id.unwrap_or(Value::Null);
 
-    let response = match method {
-        "initialize" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {
-                    "tools": { "listChanged": false },
-                    "resources": { "subscribe": false, "listChanged": false }
-                },
-                "serverInfo": {
-                    "name": "t-photo-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
+    let (status, response) = match method {
+        "initialize" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "resources": { "subscribe": false, "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "t-photo-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }),
+        ),
+        "ping" => (200, json!({ "jsonrpc": "2.0", "id": req_id, "result": {} })),
+        "tools/list" => {
+            let mut defs = tools::tool_definitions();
+            if let Some(perm) = remote_perm {
+                if let Some(arr) = defs.as_array_mut() {
+                    arr.retain(|t| {
+                        t.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| remote_mcp::is_tool_allowed_for_remote(n, perm))
+                    });
                 }
             }
-        }),
-        "ping" => json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }),
-        "tools/list" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "tools": tools::tool_definitions()
-            }
-        }),
-        "resources/list" => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": {
-                "resources": [
-                    {
-                        "uri": "tphoto://presets/catalog",
-                        "name": "T-Photo 96 Pro Presets Catalog",
-                        "mimeType": "application/json"
-                    },
-                    {
-                        "uri": "tphoto://plugins/catalog",
-                        "name": "T-Photo 18 One-Click Plugins Catalog",
-                        "mimeType": "application/json"
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": defs
                     }
-                ]
-            }
-        }),
+                }),
+            )
+        }
+        "resources/list" => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "resources": [
+                        {
+                            "uri": "tphoto://presets/catalog",
+                            "name": "T-Photo 96 Pro Presets Catalog",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uri": "tphoto://plugins/catalog",
+                            "name": "T-Photo 18 One-Click Plugins Catalog",
+                            "mimeType": "application/json"
+                        }
+                    ]
+                }
+            }),
+        ),
         "resources/read" => {
             let uri = req["params"]["uri"].as_str().unwrap_or("");
             let content = match uri {
@@ -76,28 +107,52 @@ pub fn handle_mcp_request(req: &Value) -> Option<Value> {
                         .unwrap_or_else(|_| "[]".to_string())
                 }
                 _ => {
-                    return Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "error": { "code": -32602, "message": format!("Unknown resource URI: {uri}") }
-                    }));
+                    return Some((
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": { "code": -32602, "message": format!("Unknown resource URI: {uri}") }
+                        }),
+                    ));
                 }
             };
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "contents": [{ "uri": uri, "mimeType": "application/json", "text": content }]
-                }
-            })
+            (
+                200,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "contents": [{ "uri": uri, "mimeType": "application/json", "text": content }]
+                    }
+                }),
+            )
         }
         "tools/call" => {
             let tool_name = req["params"]["name"].as_str().unwrap_or("");
+            if let Some(perm) = remote_perm {
+                if !remote_mcp::is_tool_allowed_for_remote(tool_name, perm) {
+                    return Some((
+                        403,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32003,
+                                "message": format!(
+                                    "Tool '{tool_name}' is not allowed under Muse Remote MCP permission tier '{}'",
+                                    perm.as_str()
+                                )
+                            }
+                        }),
+                    ));
+                }
+            }
             let args = req["params"]
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            match tools::call_tool(tool_name, &args) {
+            let body = match tools::call_tool(tool_name, &args) {
                 Ok(mut val) => {
                     let mut content = Vec::new();
                     if let Some(obj) = val.as_object_mut() {
@@ -136,17 +191,21 @@ pub fn handle_mcp_request(req: &Value) -> Option<Value> {
                         "isError": true
                     }
                 }),
-            }
+            };
+            (200, body)
         }
-        _ => json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {
-                "code": -32601,
-                "message": format!("Method not found: {method}")
-            }
-        }),
+        _ => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": format!("Method not found: {method}")
+                }
+            }),
+        ),
     };
 
-    Some(response)
+    Some((status, response))
 }
