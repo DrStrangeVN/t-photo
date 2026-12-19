@@ -17,8 +17,9 @@ use tphoto_ai::{
 };
 use tphoto_engine::{
     analyze_image, builtin_luts, color_match_lab, compute_auto_enhance, encode_jpeg_data_url,
-    export_image, is_supported_photo_path, load_image, process_image, read_exif, resize_fit,
-    resolve_lut, BuiltinLutInfo, DevelopParams, ExportFormat, ExportOptions, ImageAnalysis, Lut3D,
+    export_image, is_supported_photo_path, load_image, probe_image_dimensions, process_image,
+    read_exif, resize_fit, resolve_lut, BuiltinLutInfo, DevelopParams, ExportFormat, ExportOptions,
+    ImageAnalysis, Lut3D,
 };
 use tphoto_plugins::{
     apply_any_plugin, list_all_plugins, save_user_plugin, PluginApplyResult, PluginInfo,
@@ -42,8 +43,10 @@ pub struct LutTexturePayload {
     pub id: String,
     pub title: String,
     pub size: usize,
-    /// Flattened RGB f32 triples (size^3 * 3) for instant WebGL2 3D/2D LUT shader upload!
+    /// Flattened RGB u8 triples (size^3 * 3) kept for compatibility.
     pub rgb_u8: Vec<u8>,
+    /// High-precision floating-point RGB triples (size^3 * 3) for WebGL2 RGB16F 3D LUTs!
+    pub rgb_f32: Vec<f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,35 +77,71 @@ pub struct McpHubInfo {
     pub logs: Vec<McpLogEntry>,
 }
 
+/// Shared LRU preview loader so Preview, Analyze, Auto-Enhance, Plugin, AI Director, and Bridge
+/// never repeatedly decode full-resolution files from disk.
+pub fn load_cached_preview(
+    state: &AppState,
+    photo_id: &str,
+    path: &str,
+    max_edge: u32,
+) -> Result<image::RgbImage, String> {
+    let cached = state
+        .preview_cache
+        .lock()
+        .ok()
+        .and_then(|mut c| c.get(photo_id));
+    let base = if let Some(img) = cached {
+        img
+    } else {
+        let full = load_image(Path::new(path)).map_err(|e| e.to_string())?;
+        let working = resize_fit(&full, 2048);
+        if let Ok(mut cache) = state.preview_cache.lock() {
+            cache.insert(photo_id.to_string(), working.clone());
+        }
+        working
+    };
+    Ok(resize_fit(&base, max_edge))
+}
+
 fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, String> {
     if !path.exists() || !path.is_file() {
         return Err(format!("File not found: {}", path.display()));
     }
-    let img = load_image(path).map_err(|e| e.to_string())?;
-    let exif = read_exif(path, img.width(), img.height());
+
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = canonical.display().to_string();
+
+    // Check SQLite O(1) indexed path BEFORE doing any pixel or header decode!
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        if let Some(found) = db.get_photo_by_path(&path_str)? {
+            return Ok(found);
+        }
+    }
+
+    // Fast header-only dimension probe; fall back to full decode only if header lacks dimensions
+    let (width, height, maybe_preview) = if let Some((w, h)) = probe_image_dimensions(&canonical) {
+        (w, h, None)
+    } else {
+        let img = load_image(&canonical).map_err(|e| e.to_string())?;
+        let w = img.width();
+        let h = img.height();
+        (w, h, Some(resize_fit(&img, 2048)))
+    };
+
+    let exif = read_exif(&canonical, width, height);
     let filename = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Untitled")
         .to_string();
 
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path_str = canonical.display().to_string();
-
-    // Check if already in catalog to keep existing edits
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    if let Ok(existing) = db.list_photos() {
-        if let Some(found) = existing.into_iter().find(|p| p.path == path_str) {
-            return Ok(found);
-        }
-    }
-
     let photo = CatalogPhoto {
         id: uuid::Uuid::new_v4().to_string(),
         path: path_str,
         filename,
-        width: img.width(),
-        height: img.height(),
+        width,
+        height,
         file_size: exif.file_size_bytes,
         format_label: exif.format_label.clone(),
         rating: 0,
@@ -113,11 +152,15 @@ fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, Str
         exif,
         imported_at: Utc::now().to_rfc3339(),
     };
-    db.upsert_photo(&photo)?;
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.upsert_photo(&photo)?;
+    }
 
-    // Cache downscaled preview copy for instant loading
-    if let Ok(mut cache) = state.preview_cache.lock() {
-        cache.insert(photo.id.clone(), resize_fit(&img, 1800));
+    if let Some(prev) = maybe_preview {
+        if let Ok(mut cache) = state.preview_cache.lock() {
+            cache.insert(photo.id.clone(), prev);
+        }
     }
 
     Ok(photo)
@@ -189,33 +232,30 @@ pub fn get_photo_preview(
     state: State<'_, Arc<AppState>>,
 ) -> Result<PreviewPayload, String> {
     let target_edge = max_edge.unwrap_or(1600).clamp(160, 2600);
-
-    // Try memory cache first for sub-5ms Develop switching
-    let cached_img = {
-        let cache = state.preview_cache.lock().map_err(|e| e.to_string())?;
-        cache.get(&photo_id).cloned()
-    };
-
-    let source_img = if let Some(img) = cached_img {
-        img
-    } else {
-        let photo = {
-            let db = state.db.lock().map_err(|e| e.to_string())?;
-            db.get_photo(&photo_id)?
-                .ok_or_else(|| format!("Photo not found: {photo_id}"))?
-        };
-        let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-        let working = resize_fit(&full, 1800);
-        if let Ok(mut cache) = state.preview_cache.lock() {
-            if cache.len() > 24 {
-                cache.clear();
-            }
-            cache.insert(photo_id.clone(), working.clone());
+    let photo_path = {
+        let cached = state
+            .preview_cache
+            .lock()
+            .ok()
+            .and_then(|mut c| c.get(&photo_id));
+        if let Some(img) = cached {
+            let resized = resize_fit(&img, target_edge);
+            let quality = if target_edge <= 480 { 82 } else { 91 };
+            let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
+            return Ok(PreviewPayload {
+                photo_id,
+                data_url,
+                width: resized.width(),
+                height: resized.height(),
+            });
         }
-        working
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+            .path
     };
 
-    let resized = resize_fit(&source_img, target_edge);
+    let resized = load_cached_preview(&state, &photo_id, &photo_path, target_edge)?;
     let quality = if target_edge <= 480 { 82 } else { 91 };
     let data_url = encode_jpeg_data_url(&resized, quality).map_err(|e| e.to_string())?;
     Ok(PreviewPayload {
@@ -238,8 +278,12 @@ pub fn render_processed_preview(
         db.get_photo(&photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
-    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-    let working = resize_fit(&full, max_edge.unwrap_or(1400).clamp(240, 2400));
+    let working = load_cached_preview(
+        &state,
+        &photo_id,
+        &photo.path,
+        max_edge.unwrap_or(1400).clamp(240, 2400),
+    )?;
     let rendered = process_image(&working, &params).map_err(|e| e.to_string())?;
     let data_url = encode_jpeg_data_url(&rendered, 92).map_err(|e| e.to_string())?;
     Ok(PreviewPayload {
@@ -320,8 +364,7 @@ pub fn analyze_catalog_photo(
         db.get_photo(&photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
-    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-    let sample = resize_fit(&full, 720);
+    let sample = load_cached_preview(&state, &photo_id, &photo.path, 720)?;
     let target = if let Some(p) = params {
         process_image(&sample, &p).map_err(|e| e.to_string())?
     } else {
@@ -340,8 +383,7 @@ pub fn compute_photo_auto_enhance(
         db.get_photo(&photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
-    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-    let sample = resize_fit(&full, 720);
+    let sample = load_cached_preview(&state, &photo_id, &photo.path, 720)?;
     let analysis = analyze_image(&sample);
     let mut auto = compute_auto_enhance(&analysis);
     auto.crop = photo.develop.crop;
@@ -513,16 +555,24 @@ pub fn list_builtin_luts() -> Vec<BuiltinLutInfo> {
 pub fn load_lut_texture(lut_id: String) -> Result<LutTexturePayload, String> {
     let lut = resolve_lut(&lut_id).map_err(|e| e.to_string())?;
     let mut rgb_u8 = Vec::with_capacity(lut.data.len() * 3);
+    let mut rgb_f32 = Vec::with_capacity(lut.data.len() * 3);
     for px in &lut.data {
-        rgb_u8.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-        rgb_u8.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-        rgb_u8.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        let r = px[0].clamp(0.0, 1.0);
+        let g = px[1].clamp(0.0, 1.0);
+        let b = px[2].clamp(0.0, 1.0);
+        rgb_u8.push((r * 255.0).round() as u8);
+        rgb_u8.push((g * 255.0).round() as u8);
+        rgb_u8.push((b * 255.0).round() as u8);
+        rgb_f32.push(r);
+        rgb_f32.push(g);
+        rgb_f32.push(b);
     }
     Ok(LutTexturePayload {
         id: lut_id,
         title: lut.title,
         size: lut.size,
         rgb_u8,
+        rgb_f32,
     })
 }
 
@@ -557,12 +607,13 @@ pub fn run_plugin(
     intensity: f32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<PluginApplyResult, String> {
-    let img_opt = {
+    let photo_path = {
         let db = state.db.lock().map_err(|e| e.to_string())?;
-        db.get_photo(&photo_id)?
-            .and_then(|p| load_image(Path::new(&p.path)).ok())
-            .map(|i| resize_fit(&i, 720))
+        db.get_photo(&photo_id)?.map(|p| p.path)
     };
+    let img_opt = photo_path
+        .as_deref()
+        .and_then(|p| load_cached_preview(&state, &photo_id, p, 720).ok());
     apply_any_plugin(&plugin_id, &base_params, img_opt.as_ref(), intensity)
         .map_err(|e| e.to_string())
 }
@@ -617,8 +668,8 @@ pub fn ai_direct_photo(
             db.get_photo(&pid)?
         };
         photo
-            .and_then(|p| load_image(Path::new(&p.path)).ok())
-            .map(|i| analyze_image(&resize_fit(&i, 640)))
+            .and_then(|p| load_cached_preview(&state, &p.id, &p.path, 640).ok())
+            .map(|i| analyze_image(&i))
     } else {
         None
     };
@@ -797,6 +848,25 @@ pub fn get_mcp_hub_info(state: State<'_, Arc<AppState>>) -> Result<McpHubInfo, S
         tools: tphoto_mcp::tools::tool_definitions(),
         logs,
     })
+}
+
+#[tauri::command]
+pub fn get_app_setting(
+    key: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Option<String>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.get_meta(&key)
+}
+
+#[tauri::command]
+pub fn set_app_setting(
+    key: String,
+    value: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.set_meta(&key, &value)
 }
 
 #[tauri::command]

@@ -141,6 +141,29 @@ impl CatalogDb {
         Ok(())
     }
 
+    fn row_to_catalog_photo(row: &rusqlite::Row<'_>) -> rusqlite::Result<CatalogPhoto> {
+        let dev_str: String = row.get(11)?;
+        let exif_str: String = row.get(12)?;
+        let develop = serde_json::from_str(&dev_str).unwrap_or_default();
+        let exif = serde_json::from_str(&exif_str).unwrap_or_default();
+        Ok(CatalogPhoto {
+            id: row.get(0)?,
+            path: row.get(1)?,
+            filename: row.get(2)?,
+            width: row.get::<_, i64>(3)? as u32,
+            height: row.get::<_, i64>(4)? as u32,
+            file_size: row.get::<_, i64>(5)? as u64,
+            format_label: row.get(6)?,
+            rating: row.get::<_, i64>(7)? as u8,
+            flag: row.get(8)?,
+            color_label: row.get(9)?,
+            edited: row.get::<_, i64>(10)? != 0,
+            develop,
+            exif,
+            imported_at: row.get(13)?,
+        })
+    }
+
     pub fn list_photos(&self) -> Result<Vec<CatalogPhoto>, String> {
         let mut stmt = self
             .conn
@@ -151,42 +174,54 @@ impl CatalogDb {
             .map_err(|e| e.to_string())?;
 
         let rows = stmt
-            .query_map([], |row| {
-                let dev_str: String = row.get(11)?;
-                let exif_str: String = row.get(12)?;
-                let develop = serde_json::from_str(&dev_str).unwrap_or_default();
-                let exif = serde_json::from_str(&exif_str).unwrap_or_default();
-                Ok(CatalogPhoto {
-                    id: row.get(0)?,
-                    path: row.get(1)?,
-                    filename: row.get(2)?,
-                    width: row.get::<_, i64>(3)? as u32,
-                    height: row.get::<_, i64>(4)? as u32,
-                    file_size: row.get::<_, i64>(5)? as u64,
-                    format_label: row.get(6)?,
-                    rating: row.get::<_, i64>(7)? as u8,
-                    flag: row.get(8)?,
-                    color_label: row.get(9)?,
-                    edited: row.get::<_, i64>(10)? != 0,
-                    develop,
-                    exif,
-                    imported_at: row.get(13)?,
-                })
-            })
+            .query_map([], Self::row_to_catalog_photo)
             .map_err(|e| e.to_string())?;
 
-        let mut out = Vec::new();
-        for item in rows.flatten() {
-            if Path::new(&item.path).exists() {
-                out.push(item);
-            }
-        }
-        Ok(out)
+        Ok(rows.flatten().collect())
     }
 
     pub fn get_photo(&self, photo_id: &str) -> Result<Option<CatalogPhoto>, String> {
-        let all = self.list_photos()?;
-        Ok(all.into_iter().find(|p| p.id == photo_id))
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at
+                 FROM photos WHERE id = ?1 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![photo_id], Self::row_to_catalog_photo)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(Ok(photo)) => Ok(Some(photo)),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_photo_by_path(&self, path: &str) -> Result<Option<CatalogPhoto>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at
+                 FROM photos WHERE path = ?1 LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt
+            .query_map(params![path], Self::row_to_catalog_photo)
+            .map_err(|e| e.to_string())?;
+        match rows.next() {
+            Some(Ok(photo)) => Ok(Some(photo)),
+            Some(Err(e)) => Err(e.to_string()),
+            None => Ok(None),
+        }
+    }
+
+    pub fn count_photos(&self) -> Result<usize, String> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM photos", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        Ok(count.max(0) as usize)
     }
 
     pub fn update_develop(&self, photo_id: &str, develop: &DevelopParams) -> Result<(), String> {

@@ -188,16 +188,23 @@ const MainStudioApp: React.FC = () => {
       .catch(() => setLutTexture(null));
   }, [displayedParams.lut_id]);
 
-  // Load thumbnails incrementally for catalog photos
+  // Load thumbnails with a bounded concurrency pool (max 4 in-flight) so large catalogs never thrash IPC
   const loadThumbnails = useCallback(async (list: CatalogPhoto[]) => {
-    for (const p of list) {
-      api
-        .getPhotoPreview(p.id, 420)
-        .then((res) => {
+    const queue = [...list];
+    const concurrency = Math.min(4, queue.length);
+    const workers = Array.from({ length: concurrency }, async () => {
+      while (queue.length > 0) {
+        const p = queue.shift();
+        if (!p) break;
+        try {
+          const res = await api.getPhotoPreview(p.id, 420);
           setThumbnails((prev) => ({ ...prev, [p.id]: res.data_url }));
-        })
-        .catch(() => {});
-    }
+        } catch {
+          // Ignore unreadable item
+        }
+      }
+    });
+    await Promise.all(workers);
   }, []);
 
   // Open a photo in Develop studio
@@ -251,16 +258,52 @@ const MainStudioApp: React.FC = () => {
     }
   }, []);
 
-  // Initial Studio Boot: Catalog + 152 Built-in Presets + 12 Studio LUTs + 24 Plugins + MCP Hub + Live agy-forge + Local Adobe/ON1 LUTs
+  // Initial Studio Boot: Restore persisted settings + Catalog + Presets + LUTs + Plugins + MCP Hub + Live agy-forge
   useEffect(() => {
     const boot = async () => {
-      const [cat, pr, luts, plugs, mcp] = await Promise.all([
+      const [cat, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance] = await Promise.all([
         api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
         api.listAllPresets().catch(() => [] as PhotoPreset[]),
         api.listBuiltinLuts().catch(() => [] as BuiltinLutInfo[]),
         api.listPlugins().catch(() => [] as PluginInfo[]),
         api.getMcpHubInfo().catch(() => null),
+        api.getAppSetting("llm_config").catch(() => null),
+        api.getAppSetting("upscale2x_photos").catch(() => null),
+        api.getAppSetting("studio_appearance").catch(() => null),
       ]);
+      if (savedAppearance) {
+        try {
+          const parsed = JSON.parse(savedAppearance) as { theme?: "dark" | "light"; glassLevel?: number };
+          if (parsed.theme === "dark" || parsed.theme === "light") setTheme(parsed.theme);
+          if (typeof parsed.glassLevel === "number") setGlassLevel(parsed.glassLevel);
+          if (parsed.theme && typeof parsed.glassLevel === "number") {
+            api.syncAppearanceAcrossWindows(parsed.theme, parsed.glassLevel).catch(() => {});
+          }
+        } catch {
+          // ignore malformed setting
+        }
+      }
+      if (savedUpscale) {
+        try {
+          setUpscale2xPhotos(JSON.parse(savedUpscale) as Record<string, boolean>);
+        } catch {
+          // ignore
+        }
+      }
+      let initialEndpoint = "http://127.0.0.1:24180/v1/chat/completions";
+      let initialApiKey = "";
+      let autoEnable = true;
+      if (savedLlm) {
+        try {
+          const parsed = JSON.parse(savedLlm) as LlmConfig;
+          setLlmCfg(parsed);
+          initialEndpoint = parsed.endpoint_url || initialEndpoint;
+          initialApiKey = parsed.api_key || "";
+          autoEnable = parsed.enabled;
+        } catch {
+          // ignore
+        }
+      }
       setPhotos(cat);
       setPresets(pr);
       setBuiltinLuts(luts);
@@ -271,7 +314,7 @@ const MainStudioApp: React.FC = () => {
         openPhoto(cat[0]);
       }
       // Auto-discover local agy-forge (127.0.0.1:24180/v1/models) and enable live LLM Bridge seamlessly when online
-      discoverLlm("http://127.0.0.1:24180/v1/chat/completions", "", true);
+      discoverLlm(initialEndpoint, initialApiKey, autoEnable);
       // Discover local Photoshop (.cube/.3dl/.look) & ON1 (.cube) LUTs without re-parsing XMP presets
       api
         .listLocalLuts()
@@ -443,7 +486,11 @@ const MainStudioApp: React.FC = () => {
       const res = await api.runPlugin(activePhotoId, pluginId, params, intensity);
       commitParams(res.params, `Plugin: ${res.plugin_name}`);
       if (res.upscale_2x_requested) {
-        setUpscale2xPhotos((prev) => ({ ...prev, [activePhotoId]: true }));
+        setUpscale2xPhotos((prev) => {
+          const updated = { ...prev, [activePhotoId]: true };
+          api.setAppSetting("upscale2x_photos", JSON.stringify(updated)).catch(() => {});
+          return updated;
+        });
       }
       setMode("develop");
       notify(res.summary);
@@ -575,7 +622,11 @@ const MainStudioApp: React.FC = () => {
           prev.map((p) => (p.id === photo_id ? { ...p, develop: nextParams, edited: true } : p)),
         );
         if (upscale_2x_requested) {
-          setUpscale2xPhotos((prev) => ({ ...prev, [photo_id]: true }));
+          setUpscale2xPhotos((prev) => {
+            const updated = { ...prev, [photo_id]: true };
+            api.setAppSetting("upscale2x_photos", JSON.stringify(updated)).catch(() => {});
+            return updated;
+          });
         }
         if (eventHandlersRef.current.activePhotoId === photo_id) {
           setParams(nextParams);
@@ -766,11 +817,13 @@ const MainStudioApp: React.FC = () => {
         onToggleTheme={() => {
           const next = theme === "dark" ? "light" : "dark";
           setTheme(next);
+          api.setAppSetting("studio_appearance", JSON.stringify({ theme: next, glassLevel })).catch(() => {});
           api.syncAppearanceAcrossWindows(next, glassLevel).catch(() => {});
         }}
         glassLevel={glassLevel}
         onGlassChange={(g) => {
           setGlassLevel(g);
+          api.setAppSetting("studio_appearance", JSON.stringify({ theme, glassLevel: g })).catch(() => {});
           api.syncAppearanceAcrossWindows(theme, g).catch(() => {});
         }}
         canUndo={historyIndex > 0}
@@ -995,7 +1048,11 @@ const MainStudioApp: React.FC = () => {
                   setActivePresetRaw(null);
                   setSelectedMaskId(null);
                   if (activePhotoId) {
-                    setUpscale2xPhotos((prev) => ({ ...prev, [activePhotoId]: false }));
+                    setUpscale2xPhotos((prev) => {
+                      const updated = { ...prev, [activePhotoId]: false };
+                      api.setAppSetting("upscale2x_photos", JSON.stringify(updated)).catch(() => {});
+                      return updated;
+                    });
                   }
                   commitParams(defaultDevelopParams(), "Reset toàn bộ");
                   notify("Đã đưa ảnh về thông số gốc.");
@@ -1093,7 +1150,10 @@ const MainStudioApp: React.FC = () => {
             }
           }}
           llmCfg={llmCfg}
-          onLlmCfgChange={setLlmCfg}
+          onLlmCfgChange={(nextCfg) => {
+            setLlmCfg(nextCfg);
+            api.setAppSetting("llm_config", JSON.stringify(nextCfg)).catch(() => {});
+          }}
           llmDiscovery={llmDiscovery}
           onRefreshModels={() => discoverLlm(llmCfg.endpoint_url, llmCfg.api_key, false)}
           onRunAiPrompt={handleRunAiPrompt}

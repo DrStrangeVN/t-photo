@@ -1,12 +1,15 @@
-// language: TypeScript, file: src/engine/webglPipeline.ts, target: WebGL2 Multi-Pass FBO GPU Develop Engine
+// language: TypeScript, file: src/engine/webglPipeline.ts, target: WebGL2 Multi-Pass FBO GPU Develop Engine (Full Stage 1-5 Parity)
 import type {
   CompareMode,
   CropTransform,
   CurvePoint,
   DevelopParams,
+  LocalMask,
   LutTexturePayload,
   ToneCurve,
 } from "../types/photo";
+
+const MASK_BATCH_SIZE = 8;
 
 const VERT_SRC = `#version 300 es
 precision highp float;
@@ -26,7 +29,7 @@ void main() {
 }
 `;
 
-// Shared GLSL helpers for geometry + masks + color space
+// Shared GLSL helpers for geometry + unlimited masks + color space
 const SHARED_GLSL = `
 float luma(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
@@ -98,7 +101,7 @@ vec2 mapUvShared(vec2 uv, vec4 cropRect, vec4 geom, int rot90, int flipH, int fl
   return mapped;
 }
 
-float evalMaskWeightShared(int idx, vec2 uv, vec3 col, vec4 maskMeta[6], vec4 maskGeom[6]) {
+float evalMaskWeightShared(int idx, vec2 uv, vec3 col, vec4 maskMeta[${MASK_BATCH_SIZE}], vec4 maskGeom[${MASK_BATCH_SIZE}]) {
   int kind = int(maskMeta[idx].x + 0.5);
   vec4 g = maskGeom[idx];
   float raw = 0.0;
@@ -142,7 +145,7 @@ float evalMaskWeightShared(int idx, vec2 uv, vec3 col, vec4 maskMeta[6], vec4 ma
 }
 `;
 
-// PASS 1: Single-evaluation pixel-wise Develop Grade + Local Masks Tone/Color -> FBO A
+// STAGE 1a: Geometry + Spot Healing + Global Color Grade (Tone Curve, HSL, Grading, Calibration, 3D LUT)
 const BASE_FRAG_SRC = `#version 300 es
 precision highp float;
 precision highp int;
@@ -151,8 +154,8 @@ in vec2 v_uv;
 out vec4 outColor;
 
 uniform sampler2D u_image;
-uniform sampler2D u_curveLut; // 256x1 RGBA
-uniform sampler3D u_lut3d;
+uniform sampler2D u_curveLut; // 256x1 RGBA16F
+uniform sampler3D u_lut3d;    // RGB16F or RGB8 3D LUT
 uniform float u_hasLut;
 uniform float u_lutSize;
 uniform float u_lutIntensity;
@@ -183,12 +186,6 @@ uniform vec4 u_cgGlobal;      // hue, sat, lum, 0
 
 uniform vec4 u_cal1;          // shadowTint, redHue, redSat, greenHue
 uniform vec4 u_cal2;          // greenSat, blueHue, blueSat, 0
-
-uniform int u_maskCount;
-uniform vec4 u_maskMeta[6];
-uniform vec4 u_maskGeom[6];
-uniform vec4 u_maskTone[6];
-uniform vec4 u_maskColor[6];
 
 uniform int u_healCount;
 uniform float u_outAspect;
@@ -280,7 +277,7 @@ vec3 gradeColor(vec3 col) {
     c = clamp(cal, 0.0, 1.0);
   }
 
-  // 7. Tone Curve LUT with exact texel-center coordinate (matches Rust 256-entry LUT!)
+  // 7. Tone Curve LUT (RGBA16F, exact texel-center coordinate matching Rust 256-entry LUT!)
   vec3 cm = vec3(
     texture(u_curveLut, vec2((c.r * 255.0 + 0.5) / 256.0, 0.5)).a,
     texture(u_curveLut, vec2((c.g * 255.0 + 0.5) / 256.0, 0.5)).a,
@@ -442,40 +439,126 @@ void main() {
     srcCol = applyHealSpots(effectUv, srcCol);
   }
   vec3 c = gradeColor(srcCol);
+  outColor = vec4(c, 1.0);
+}
+`;
 
-  // Local Adjustment Masks (Tone & Color, identical order to Rust Stage 1)
-  for (int i = 0; i < 6; i++) {
+// STAGE 1b: Unlimited Local Mask Tone/Color Pass (batches of 8 masks ping-ponged sequentially!)
+const MASK_TONE_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 v_uv;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform vec4 u_effectCropRect;
+uniform float u_inCropMode;
+
+uniform int u_maskCount;
+uniform vec4 u_maskMeta[${MASK_BATCH_SIZE}];
+uniform vec4 u_maskGeom[${MASK_BATCH_SIZE}];
+uniform vec4 u_maskTone[${MASK_BATCH_SIZE}];
+uniform vec4 u_maskColor[${MASK_BATCH_SIZE}];
+
+${SHARED_GLSL}
+
+void main() {
+  vec4 sample0 = texture(u_src, v_fboUv);
+  if (sample0.a < 0.5) {
+    outColor = sample0;
+    return;
+  }
+  vec3 c = sample0.rgb;
+  vec2 effectUv = u_inCropMode > 0.5
+    ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
+    : v_uv;
+
+  for (int i = 0; i < ${MASK_BATCH_SIZE}; i++) {
     if (i >= u_maskCount) break;
     float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
     if (mw <= 1e-4) continue;
     vec3 mc = c;
     float mt = u_maskColor[i].x / 100.0;
     float mti = u_maskColor[i].y / 100.0;
-    mc.r *= 1.0 + mt * 0.25 + mti * 0.06;
-    mc.g *= 1.0 - mti * 0.14;
-    mc.b *= 1.0 - mt * 0.25 + mti * 0.06;
-    mc = clamp(mc * exp2(u_maskTone[i].x), 0.0, 1.0);
-    float ml = luma(mc);
-    float md = (u_maskTone[i].w / 100.0) * 0.32 * pow(1.0 - ml, 2.2)
-             + (u_maskTone[i].z / 100.0) * 0.32 * pow(ml, 2.0);
-    mc = clamp(mc + md, 0.0, 1.0);
-    mc = clamp((mc - 0.5) * (1.0 + (u_maskTone[i].y / 100.0) * 0.65) + 0.5, 0.0, 1.0);
+    if (abs(mt) > 1e-6 || abs(mti) > 1e-6) {
+      mc.r *= 1.0 + mt * 0.25 + mti * 0.06;
+      mc.g *= 1.0 - mti * 0.14;
+      mc.b *= 1.0 - mt * 0.25 + mti * 0.06;
+    }
+    if (abs(u_maskTone[i].x) > 1e-4) {
+      mc *= exp2(u_maskTone[i].x);
+    }
+    mc = clamp(mc, 0.0, 1.0);
+    if (abs(u_maskTone[i].z) > 1e-4 || abs(u_maskTone[i].w) > 1e-4) {
+      float ml = luma(mc);
+      float md = (u_maskTone[i].w / 100.0) * 0.32 * pow(1.0 - ml, 2.2)
+               + (u_maskTone[i].z / 100.0) * 0.32 * pow(ml, 2.0);
+      mc = clamp(mc + md, 0.0, 1.0);
+    }
+    if (abs(u_maskTone[i].y) > 1e-4) {
+      mc = clamp((mc - 0.5) * (1.0 + (u_maskTone[i].y / 100.0) * 0.65) + 0.5, 0.0, 1.0);
+    }
     float mdh = u_maskColor[i].w / 100.0;
     if (abs(mdh) > 1e-4) {
       float mmin = min(min(mc.r, mc.g), mc.b);
       float mt2 = clamp(1.0 - mdh * 0.45 * mmin, 0.35, 1.0);
       mc = clamp((mc - 0.9 * (1.0 - mt2)) / mt2, 0.0, 1.0);
     }
-    float ms = 1.0 + u_maskColor[i].z / 100.0;
-    mc = clamp(mix(vec3(luma(mc)), mc, ms), 0.0, 1.0);
+    if (abs(u_maskColor[i].z) > 1e-4) {
+      float ms = 1.0 + u_maskColor[i].z / 100.0;
+      mc = clamp(mix(vec3(luma(mc)), mc, ms), 0.0, 1.0);
+    }
     c = mix(c, mc, mw);
   }
 
-  outColor = vec4(c, 1.0);
+  outColor = vec4(clamp(c, 0.0, 1.0), sample0.a);
 }
 `;
 
-// PASS 2: Separable 9-Tap True Gaussian Blur (Horizontal or Vertical) — ZERO ghosting!
+// Unlimited Mask Detail Accumulator (Clarity when u_channelMode=0, Sharpness when u_channelMode=1)
+const MASK_DETAIL_ACCUM_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 v_uv;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_curColor;
+uniform sampler2D u_prevAccum;
+uniform float u_hasPrev;
+uniform int u_channelMode; // 0 = clarity, 1 = sharpness
+uniform vec4 u_effectCropRect;
+uniform float u_inCropMode;
+
+uniform int u_maskCount;
+uniform vec4 u_maskMeta[${MASK_BATCH_SIZE}];
+uniform vec4 u_maskGeom[${MASK_BATCH_SIZE}];
+uniform vec4 u_maskDetail[${MASK_BATCH_SIZE}]; // (clarity, sharpness, 0, 0)
+
+${SHARED_GLSL}
+
+void main() {
+  vec3 c = texture(u_curColor, v_fboUv).rgb;
+  float acc = u_hasPrev > 0.5 ? texture(u_prevAccum, v_fboUv).r : 0.0;
+  vec2 effectUv = u_inCropMode > 0.5
+    ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
+    : v_uv;
+
+  for (int i = 0; i < ${MASK_BATCH_SIZE}; i++) {
+    if (i >= u_maskCount) break;
+    float amt = u_channelMode == 0 ? u_maskDetail[i].x : u_maskDetail[i].y;
+    if (abs(amt) <= 1e-3) continue;
+    float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
+    float gain = u_channelMode == 0 ? 0.55 : 0.65;
+    acc += (amt / 100.0) * gain * mw;
+  }
+
+  outColor = vec4(acc, 0.0, 0.0, 1.0);
+}
+`;
+
+// Separable 9-Tap True Gaussian Blur (Horizontal or Vertical) — exact mathematical match to Rust `separable_gaussian_blur`!
 const BLUR_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 v_fboUv;
@@ -496,71 +579,229 @@ void main() {
 }
 `;
 
-// PASS 3: 35mm Optical Halation Highlight Extractor (exact Rust luma > 0.72 crimson/amber scatter)
+// STAGE 2: Chromatic Aberration Defringe + Color/Luminance Bilateral Denoise + Portrait Skin Smooth
+const STAGE2_DETAIL_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_blur;
+uniform vec4 u_stage2; // noiseLuma, noiseColor, skinSmooth, chromaticFix (all 0..1)
+
+${SHARED_GLSL}
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 c = s.rgb;
+  vec3 bp = texture(u_blur, v_fboUv).rgb;
+  float lOrig = luma(c);
+  float lBlur = luma(bp);
+  float edge = abs(lOrig - lBlur);
+  float edgePreserve = exp(-edge * edge / 0.008);
+
+  if (u_stage2.w > 1e-4) {
+    float edgeGate = clamp((edge - 0.025) / 0.06, 0.0, 1.0);
+    float purple = max(min(c.r, c.b) - c.g, 0.0);
+    float green = max(c.g - max(c.r, c.b), 0.0);
+    float fringe = clamp((purple + green) * 4.0, 0.0, 1.0) * edgeGate * u_stage2.w;
+    if (fringe > 1e-4) {
+      vec3 targetCol = clamp(vec3(lOrig) + (bp - vec3(lBlur)) * 0.45, 0.0, 1.0);
+      c = mix(c, targetCol, fringe * 0.92);
+      lOrig = luma(c);
+    }
+  }
+
+  if (u_stage2.y > 1e-4) {
+    float w = u_stage2.y * 0.85;
+    c = clamp(c + ((bp - vec3(lBlur)) - (c - vec3(lOrig))) * w, 0.0, 1.0);
+  }
+
+  if (u_stage2.x > 1e-4) {
+    c = mix(c, bp, u_stage2.x * 0.72 * edgePreserve);
+  }
+
+  if (u_stage2.z > 1e-4) {
+    vec3 shsl = rgb2hsl(c);
+    bool isSkin = (shsl.x <= 46.0 || shsl.x >= 345.0)
+      && shsl.y >= 0.12 && shsl.y <= 0.72
+      && shsl.z >= 0.25 && shsl.z <= 0.90;
+    if (isSkin) {
+      c = mix(c, bp, u_stage2.z * 0.65 * edgePreserve);
+    }
+  }
+
+  outColor = vec4(clamp(c, 0.0, 1.0), s.a);
+}
+`;
+
+// STAGE 3a: Global + Unlimited Local Mask Clarity
+const STAGE3A_CLARITY_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_lowBlur;
+uniform sampler2D u_maskAccum;
+uniform float u_globalClarity; // (clarity / 100.0) * 0.62
+uniform float u_hasMaskAccum;
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 c = s.rgb;
+  float totalClarity = u_globalClarity + (u_hasMaskAccum > 0.5 ? texture(u_maskAccum, v_fboUv).r : 0.0);
+  if (abs(totalClarity) > 1e-4) {
+    vec3 low = texture(u_lowBlur, v_fboUv).rgb;
+    float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+    float midMask = 1.0 - pow(2.0 * l - 1.0, 2.0);
+    float gain = totalClarity * (0.35 + 0.65 * midMask);
+    c = clamp(c + (c - low) * gain, 0.0, 1.0);
+  }
+  outColor = vec4(c, s.a);
+}
+`;
+
+// STAGE 3b: Texture + Edge-Masked Unsharp Mask Sharpening + Unlimited Local Mask Sharpness
+const STAGE3B_SHARPEN_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_fineBlur;
+uniform sampler2D u_maskAccum;
+uniform vec4 u_sharpParams; // texAmt, shAmt, maskThresh, hasMaskAccum
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 c = s.rgb;
+  vec3 fine = texture(u_fineBlur, v_fboUv).rgb;
+  float lDiff = abs(dot(c, vec3(0.2126, 0.7152, 0.0722)) - dot(fine, vec3(0.2126, 0.7152, 0.0722)));
+  float edgeGate = lDiff > u_sharpParams.z ? 1.0 : 0.0;
+  float total = u_sharpParams.x + u_sharpParams.y * edgeGate
+    + (u_sharpParams.w > 0.5 ? texture(u_maskAccum, v_fboUv).r : 0.0);
+  if (abs(total) > 1e-4) {
+    c = clamp(c + (c - fine) * total, 0.0, 1.0);
+  }
+  outColor = vec4(c, s.a);
+}
+`;
+
+// STAGE 4a Highlight Extractor: 35mm Optical Halation (exact Rust luma > 0.72 crimson/amber scatter)
 const HALATION_THRESH_FRAG_SRC = `#version 300 es
 precision highp float;
 in vec2 v_fboUv;
 out vec4 outColor;
 
-uniform sampler2D u_graded;
+uniform sampler2D u_src;
 
 void main() {
-  vec3 c = texture(u_graded, v_fboUv).rgb;
+  vec3 c = texture(u_src, v_fboUv).rgb;
   float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
   float k = clamp((l - 0.72) / 0.28, 0.0, 1.0);
   outColor = vec4(c.r * k, c.g * k * 0.42, c.b * k * 0.12, 1.0);
 }
 `;
 
-// PASS 4: Final Studio Composite (Bilateral Denoise, Skin Smooth, Separable Clarity, Unsharp Mask,
-//         Local Mask Clarity/Sharpness, 35mm Halation, Orton Glow, Vignette, Film Grain, Compare, Clipping)
-const COMPOSITE_FRAG_SRC = `#version 300 es
+// STAGE 4a Composite: Screen-Blend Optical Halation
+const STAGE4A_HALATION_FRAG_SRC = `#version 300 es
 precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_bloom;
+uniform float u_halScale; // (halation / 100.0) * 0.75
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 c = s.rgb;
+  vec3 bloom = clamp(texture(u_bloom, v_fboUv).rgb * u_halScale, 0.0, 0.9);
+  c = clamp(1.0 - (1.0 - c) * (1.0 - bloom), 0.0, 1.0);
+  outColor = vec4(c, s.a);
+}
+`;
+
+// STAGE 4b Composite: Orton Dream Glow
+const STAGE4B_ORTON_FRAG_SRC = `#version 300 es
+precision highp float;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_bloom;
+uniform float u_ortScale; // (orton_glow / 100.0) * 0.55
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 c = s.rgb;
+  vec3 bp = texture(u_bloom, v_fboUv).rgb;
+  vec3 scr = 1.0 - (1.0 - c) * (1.0 - bp);
+  c = clamp(c * (1.0 - u_ortScale * 0.35) + scr * u_ortScale * 0.55, 0.0, 1.0);
+  outColor = vec4(c, s.a);
+}
+`;
+
+// STAGE 5: Final Screen Output (Vignette w/ Roundness + Bit-Exact Resolution-Normalized Uint Film Grain + Compare + Clipping)
+const FINAL_STAGE5_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
 in vec2 v_uv;
 in vec2 v_fboUv;
 out vec4 outColor;
 
 uniform sampler2D u_image;
-uniform sampler2D u_graded;
-uniform sampler2D u_fineBlur;
-uniform sampler2D u_wideBlur;
-uniform sampler2D u_halationBlur;
+uniform sampler2D u_finalSrc;
 
 uniform vec4 u_cropRect;
-uniform vec4 u_effectCropRect;
-uniform float u_inCropMode;
 uniform vec4 u_geom;
 uniform int u_rot90;
 uniform int u_flipH;
 uniform int u_flipV;
 uniform float u_rotAspect;
 
-uniform vec4 u_presence;      // texture, clarity, dehaze, vibrance
-uniform vec4 u_detail;        // noiseLuma, noiseColor, skinSmooth, sharpenMask
-uniform vec4 u_detail2;       // sharpenDetail, chromaticFix, vignetteRoundness, grainRoughness
-uniform vec4 u_sharpen;       // sharpenAmount, hasFine, hasWide, hasHalation
-uniform vec4 u_effects;       // vignetteAmt, vignetteMid, vignetteFeather, grainAmt
-uniform vec4 u_optics;        // grainSize, halation, ortonGlow, showClipping
-
-uniform int u_maskCount;
-uniform vec4 u_maskMeta[6];
-uniform vec4 u_maskGeom[6];
-uniform vec4 u_maskDetail[6]; // clarity, sharpness, 0, 0
-
-uniform int u_compareMode;    // 0=off, 1=before, 2=split-v, 3=split-h
+uniform vec4 u_vignette; // amount, midpoint, roundness, feather
+uniform vec4 u_grain;    // amount, size, roughness, resScale
+uniform vec4 u_outMeta;  // outW, outH, showClipping, 0
+uniform int u_compareMode; // 0=off, 1=before, 2=split-v, 3=split-h
 uniform float u_splitPos;
 
 ${SHARED_GLSL}
 
-float hashNoise(vec2 p) {
-  vec3 p3 = fract(vec3(p.xyx) * 0.1031);
-  p3 += dot(p3, p3.yzx + 33.33);
-  return fract((p3.x + p3.y) * p3.z) * 2.0 - 1.0;
+// Bit-exact 32-bit uint hash matching Rust \`grain_noise\` in crates/tphoto-engine/src/pipeline.rs!
+float grainNoise(uint x, uint y, float size, float resScale) {
+  float scale = max((0.35 + (size / 100.0) * 1.8) * resScale, 0.25);
+  uint gx = uint(floor(float(x) / scale));
+  uint gy = uint(floor(float(y) / scale));
+  uint n = (gx * 374761393u) ^ (gy * 668265263u);
+  n = (n ^ (n >> 13u)) * 1274126177u;
+  float u = float((n ^ (n >> 16u)) & 65535u) / 65535.0;
+  return (u - 0.5) * 2.0;
 }
 
 void main() {
-  // Check out-of-bounds matte from geometry warp
-  vec4 baseSample = texture(u_graded, v_fboUv);
+  vec4 baseSample = texture(u_finalSrc, v_fboUv);
   if (baseSample.a < 0.5) {
     outColor = vec4(0.06, 0.07, 0.09, 1.0);
     return;
@@ -576,138 +817,48 @@ void main() {
   }
 
   vec3 c = baseSample.rgb;
-  vec2 effectUv = u_inCropMode > 0.5
-    ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
-    : v_uv;
-
-  // Stage 2: Chromatic Aberration Defringe + Edge-Preserving Bilateral Denoise & Portrait Skin Smooth
-  if (u_sharpen.y > 0.5 && (u_detail.x > 0.5 || u_detail.y > 0.5 || u_detail.z > 0.5 || u_detail2.y > 0.5)) {
-    vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
-    float lOrig = luma(c);
-    float lBlur = luma(fineBlur);
-    float edge = abs(lOrig - lBlur);
-    float edgeW = exp(-edge * edge / 0.008);
-
-    if (u_detail2.y > 0.5) {
-      float cf = clamp(u_detail2.y / 100.0, 0.0, 1.0);
-      float edgeGate = clamp((edge - 0.025) / 0.06, 0.0, 1.0);
-      float purple = max(min(c.r, c.b) - c.g, 0.0);
-      float green = max(c.g - max(c.r, c.b), 0.0);
-      float fringe = clamp((purple + green) * 4.0, 0.0, 1.0) * edgeGate * cf;
-      if (fringe > 1e-4) {
-        vec3 targetCol = clamp(vec3(lOrig) + (fineBlur - vec3(lBlur)) * 0.45, 0.0, 1.0);
-        c = mix(c, targetCol, fringe * 0.92);
-        lOrig = luma(c);
-      }
-    }
-
-    if (u_detail.y > 0.5) {
-      float nc = (u_detail.y / 100.0) * 0.85;
-      c = clamp(c + ((fineBlur - lBlur) - (c - lOrig)) * nc, 0.0, 1.0);
-    }
-    if (u_detail.x > 0.5) {
-      c = mix(c, fineBlur, (u_detail.x / 100.0) * 0.72 * edgeW);
-    }
-    if (u_detail.z > 0.5) {
-      vec3 shsl = rgb2hsl(c);
-      bool isSkin = (shsl.x <= 46.0 || shsl.x >= 345.0)
-        && shsl.y >= 0.12 && shsl.y <= 0.72
-        && shsl.z >= 0.25 && shsl.z <= 0.90;
-      if (isSkin) {
-        vec3 skinRef = u_sharpen.z > 0.5 ? mix(fineBlur, texture(u_wideBlur, v_fboUv).rgb, 0.35) : fineBlur;
-        c = mix(c, skinRef, (u_detail.z / 100.0) * 0.65 * edgeW);
-      }
-    }
-  }
-
-  // Stage 3a: Global + Local Mask Clarity (from smooth separable wideBlur)
-  if (u_sharpen.z > 0.5) {
-    float totalClarity = (u_presence.y / 100.0) * 0.62;
-    for (int i = 0; i < 6; i++) {
-      if (i >= u_maskCount) break;
-      if (abs(u_maskDetail[i].x) > 0.5) {
-        float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
-        totalClarity += (u_maskDetail[i].x / 100.0) * 0.55 * mw;
-      }
-    }
-    if (abs(totalClarity) > 1e-4) {
-      vec3 wideBlur = texture(u_wideBlur, v_fboUv).rgb;
-      float midM = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-      float gain = totalClarity * (0.35 + 0.65 * midM);
-      c = clamp(c + (c - wideBlur) * gain, 0.0, 1.0);
-    }
-  }
-
-  // Stage 3b: Texture + Edge-Masked Unsharp Mask Sharpening (with Detail Factor) + Local Mask Sharpness
-  if (u_sharpen.y > 0.5) {
-    vec3 fineBlur = texture(u_fineBlur, v_fboUv).rgb;
-    float edge = abs(luma(c) - luma(fineBlur));
-    float maskThresh = (u_detail.w / 100.0) * 0.08;
-    float edgeGate = edge > maskThresh ? 1.0 : 0.0;
-    float detailFactor = 0.65 + clamp(u_detail2.x / 100.0, 0.0, 1.0) * 0.70;
-    float shTotal = (u_presence.x / 100.0) * 0.45 + (u_sharpen.x / 100.0) * detailFactor * edgeGate;
-    for (int i = 0; i < 6; i++) {
-      if (i >= u_maskCount) break;
-      if (abs(u_maskDetail[i].y) > 0.5) {
-        float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
-        shTotal += (u_maskDetail[i].y / 100.0) * 0.65 * mw;
-      }
-    }
-    if (abs(shTotal) > 1e-4) {
-      c = clamp(c + (c - fineBlur) * shTotal, 0.0, 1.0);
-    }
-  }
-
-  // Stage 4a: 35mm Optical Halation (true separable Gaussian highlight bloom — matches Rust!)
-  if (u_sharpen.w > 0.5 && u_optics.y > 0.5) {
-    vec3 bloom = texture(u_halationBlur, v_fboUv).rgb * (u_optics.y / 100.0) * 0.75;
-    c = clamp(1.0 - (1.0 - c) * (1.0 - clamp(bloom, 0.0, 0.9)), 0.0, 1.0);
-  }
-
-  // Stage 4b: Orton Dream Glow (true separable wide Gaussian bloom — matches Rust!)
-  if (u_sharpen.z > 0.5 && u_optics.z > 0.5) {
-    vec3 wideBlur = texture(u_wideBlur, v_fboUv).rgb;
-    float s = (u_optics.z / 100.0) * 0.55;
-    vec3 scr = 1.0 - (1.0 - c) * (1.0 - wideBlur);
-    c = clamp(c * (1.0 - s * 0.35) + scr * s * 0.55, 0.0, 1.0);
-  }
 
   // Stage 5a: Post-Crop Vignette (with Superellipse Roundness matching Rust!)
-  if (abs(u_effects.x) > 0.5) {
+  float va = u_vignette.x / 100.0;
+  if (abs(va) > 1e-4) {
     vec2 vn = v_uv * 2.0 - 1.0;
-    float vigRound = clamp(u_detail2.z / 100.0, -1.0, 1.0);
+    float vigRound = clamp(u_vignette.z / 100.0, -1.0, 1.0);
     float dist;
     if (abs(vigRound) <= 1e-4) {
-      dist = length(vn) / 1.4142135;
+      dist = length(vn) / 1.41421356;
     } else {
       float pExp = vigRound < 0.0 ? (2.0 + (-vigRound) * 4.0) : (2.0 - vigRound * 0.75);
       float lp = pow(pow(max(abs(vn.x), 1e-5), pExp) + pow(max(abs(vn.y), 1e-5), pExp), 1.0 / pExp);
-      dist = lp / 1.4142135;
+      dist = lp / 1.41421356;
     }
-    float start = clamp(u_effects.y / 100.0, 0.05, 1.0) * 0.72;
-    float feather = clamp(u_effects.z / 100.0, 0.1, 1.0);
+    float start = clamp(u_vignette.y / 100.0, 0.05, 1.0) * 0.72;
+    float feather = max(clamp(u_vignette.w / 100.0, 0.05, 1.0), 0.1);
     float t = clamp((dist - start) / feather, 0.0, 1.0);
     float falloff = t * t * (3.0 - 2.0 * t);
-    float va = u_effects.x / 100.0;
     if (va < 0.0) c *= (1.0 + va * 0.85 * falloff);
     else c += (1.0 - c) * (va * 0.65 * falloff);
   }
 
-  // Stage 5b: Photographic Film Grain (with Dual-Scale Roughness matching Rust!)
-  if (u_effects.w > 0.5) {
-    float scaleFine = max(0.35 + (u_optics.x / 100.0) * 1.8, 0.25);
-    float scaleCoarse = max(0.35 + ((u_optics.x * 2.35) / 100.0) * 1.8, 0.25);
-    float rough = clamp(u_detail2.w / 100.0, 0.0, 1.0);
+  // Stage 5b: Resolution-Normalized Film Grain (bit-exact uint hash matching Rust!)
+  float grainAmt = u_grain.x / 100.0;
+  if (grainAmt > 1e-4) {
+    float grainSize = u_grain.y;
+    float rough = clamp(u_grain.z / 100.0, 0.0, 1.0);
+    float resScale = u_grain.w;
     float midW = 1.0 - pow(2.0 * luma(c) - 1.0, 2.0);
-    float fineN = hashNoise(floor(gl_FragCoord.xy / scaleFine));
-    float coarseN = hashNoise(floor(gl_FragCoord.xy / scaleCoarse));
+    uint px = uint(max(0.0, floor(gl_FragCoord.x)));
+    uint py = uint(max(0.0, u_outMeta.y - 1.0 - floor(gl_FragCoord.y)));
+    float fineN = grainNoise(px, py, grainSize, resScale);
+    float coarseN = grainNoise(px, py, grainSize * 2.35, resScale);
     float shapedN = (fineN * (1.0 - rough * 0.55) + coarseN * (rough * 0.75)) * (0.75 + rough * 0.50);
-    float n = shapedN * (u_effects.w / 100.0) * 0.14 * (0.35 + 0.65 * midW);
-    c = clamp(c + n, 0.0, 1.0);
+    float n = shapedN * grainAmt * 0.14 * (0.35 + 0.65 * midW);
+    c += n;
   }
 
+  c = clamp(c, 0.0, 1.0);
+
   // Highlight / Shadow Clipping Zebra Warning (Lightroom J key)
-  if (u_optics.w > 0.5) {
+  if (u_outMeta.z > 0.5) {
     if (c.r >= 0.992 || c.g >= 0.992 || c.b >= 0.992) {
       c = vec3(1.0, 0.18, 0.24);
     } else if (c.r <= 0.008 && c.g <= 0.008 && c.b <= 0.008) {
@@ -715,7 +866,7 @@ void main() {
     }
   }
 
-  outColor = vec4(clamp(c, 0.0, 1.0), 1.0);
+  outColor = vec4(c, 1.0);
 }
 `;
 
@@ -816,17 +967,17 @@ export function compileEffectiveChannelLut(
   return out;
 }
 
-function buildPackedCurveTextureData(curve: ToneCurve): Uint8Array {
+function buildPackedCurveTextureFloat(curve: ToneCurve): Float32Array {
   const rgb = compileEffectiveChannelLut(curve, "rgb");
   const red = compileCurveChannel(curve.red);
   const green = compileCurveChannel(curve.green);
   const blue = compileCurveChannel(curve.blue);
-  const data = new Uint8Array(256 * 4);
+  const data = new Float32Array(256 * 4);
   for (let i = 0; i < 256; i++) {
-    data[i * 4] = Math.round(red[i] * 255);
-    data[i * 4 + 1] = Math.round(green[i] * 255);
-    data[i * 4 + 2] = Math.round(blue[i] * 255);
-    data[i * 4 + 3] = Math.round(rgb[i] * 255);
+    data[i * 4] = red[i];
+    data[i * 4 + 1] = green[i];
+    data[i * 4 + 2] = blue[i];
+    data[i * 4 + 3] = rgb[i];
   }
   return data;
 }
@@ -931,14 +1082,95 @@ interface FboTarget {
   tex: WebGLTexture;
   w: number;
   h: number;
+  floatFormat: boolean;
+}
+
+function packMaskBatch(batch: LocalMask[]): {
+  meta: Float32Array;
+  geom: Float32Array;
+  tone: Float32Array;
+  color: Float32Array;
+  detail: Float32Array;
+} {
+  const n = MASK_BATCH_SIZE * 4;
+  const meta = new Float32Array(n);
+  const geom = new Float32Array(n);
+  const tone = new Float32Array(n);
+  const color = new Float32Array(n);
+  const detail = new Float32Array(n);
+
+  batch.forEach((m, i) => {
+    const o = i * 4;
+    let kind = 0;
+    let paramA = 50;
+    if (m.shape.type === "linear_gradient") {
+      kind = 0;
+      geom[o] = m.shape.start_x;
+      geom[o + 1] = m.shape.start_y;
+      geom[o + 2] = m.shape.end_x;
+      geom[o + 3] = m.shape.end_y;
+    } else if (m.shape.type === "radial_gradient") {
+      kind = 1;
+      paramA = m.shape.feather;
+      geom[o] = m.shape.center_x;
+      geom[o + 1] = m.shape.center_y;
+      geom[o + 2] = m.shape.radius_x;
+      geom[o + 3] = m.shape.radius_y;
+    } else if (m.shape.type === "luminance_range") {
+      kind = 2;
+      geom[o] = m.shape.min_luma;
+      geom[o + 1] = m.shape.max_luma;
+      geom[o + 2] = m.shape.smoothness;
+    } else if (m.shape.type === "color_range") {
+      kind = 3;
+      geom[o] = m.shape.target_hue;
+      geom[o + 1] = m.shape.hue_range;
+      geom[o + 2] = m.shape.min_sat;
+    } else if (m.shape.type === "sky_auto") {
+      kind = 4;
+      geom[o] = m.shape.horizon_y;
+      geom[o + 1] = m.shape.feather;
+    } else if (m.shape.type === "subject_radial") {
+      kind = 5;
+      geom[o] = m.shape.center_x;
+      geom[o + 1] = m.shape.center_y;
+      geom[o + 2] = m.shape.radius;
+      geom[o + 3] = m.shape.feather;
+    }
+    meta[o] = kind;
+    meta[o + 1] = m.inverted ? 1 : 0;
+    meta[o + 2] = m.opacity;
+    meta[o + 3] = paramA;
+    tone[o] = m.exposure;
+    tone[o + 1] = m.contrast;
+    tone[o + 2] = m.highlights;
+    tone[o + 3] = m.shadows;
+    color[o] = m.temp;
+    color[o + 1] = m.tint;
+    color[o + 2] = m.saturation;
+    color[o + 3] = m.dehaze;
+    detail[o] = m.clarity;
+    detail[o + 1] = m.sharpness;
+  });
+
+  return { meta, geom, tone, color, detail };
 }
 
 export class WebGLPhotoEngine {
   private gl: WebGL2RenderingContext;
+  private supportsFloatFbo: boolean;
+
   private baseProg: WebGLProgram;
+  private maskToneProg: WebGLProgram;
+  private maskAccumProg: WebGLProgram;
   private blurProg: WebGLProgram;
+  private stage2Prog: WebGLProgram;
+  private stage3aProg: WebGLProgram;
+  private stage3bProg: WebGLProgram;
   private halThreshProg: WebGLProgram;
-  private compositeProg: WebGLProgram;
+  private stage4aProg: WebGLProgram;
+  private stage4bProg: WebGLProgram;
+  private finalProg: WebGLProgram;
 
   private imgTex: WebGLTexture;
   private curveTex: WebGLTexture;
@@ -949,14 +1181,16 @@ export class WebGLPhotoEngine {
   private imgWidth = 1;
   private imgHeight = 1;
 
-  // Multi-pass FBO targets (full-res graded, full-res fine blur ping-pong, half-res wide/halation ping-pong)
-  private fboGraded: FboTarget;
-  private fboFineA: FboTarget;
-  private fboFineB: FboTarget;
-  private fboWideA: FboTarget;
-  private fboWideB: FboTarget;
-  private fboHalA: FboTarget;
-  private fboHalB: FboTarget;
+  // High-precision RGBA16F (fallback RGBA8) sequential stage ping-pong FBOs
+  private fboStateA: FboTarget;
+  private fboStateB: FboTarget;
+  private fboBlurA: FboTarget;
+  private fboBlurB: FboTarget;
+  private fboMaskA: FboTarget;
+  private fboMaskB: FboTarget;
+  // Tiny 128x128 RGBA8 FBO for instant <0.2ms histogram sampling (eliminates full-res readPixels stalls!)
+  private fboHist: FboTarget;
+  private histPixels = new Uint8Array(128 * 128 * 4);
 
   // Offscreen 2D canvas copy of the ungraded source photo for exact Lightroom WB Eyedropper sampling
   private srcSampleCanvas: HTMLCanvasElement;
@@ -978,10 +1212,21 @@ export class WebGLPhotoEngine {
     }
     this.gl = gl;
 
+    const extColorFloat = gl.getExtension("EXT_color_buffer_float");
+    const extColorHalf = gl.getExtension("EXT_color_buffer_half_float");
+    this.supportsFloatFbo = Boolean(extColorFloat || extColorHalf);
+
     this.baseProg = this.linkProgram(VERT_SRC, BASE_FRAG_SRC);
+    this.maskToneProg = this.linkProgram(VERT_SRC, MASK_TONE_FRAG_SRC);
+    this.maskAccumProg = this.linkProgram(VERT_SRC, MASK_DETAIL_ACCUM_FRAG_SRC);
     this.blurProg = this.linkProgram(VERT_SRC, BLUR_FRAG_SRC);
+    this.stage2Prog = this.linkProgram(VERT_SRC, STAGE2_DETAIL_FRAG_SRC);
+    this.stage3aProg = this.linkProgram(VERT_SRC, STAGE3A_CLARITY_FRAG_SRC);
+    this.stage3bProg = this.linkProgram(VERT_SRC, STAGE3B_SHARPEN_FRAG_SRC);
     this.halThreshProg = this.linkProgram(VERT_SRC, HALATION_THRESH_FRAG_SRC);
-    this.compositeProg = this.linkProgram(VERT_SRC, COMPOSITE_FRAG_SRC);
+    this.stage4aProg = this.linkProgram(VERT_SRC, STAGE4A_HALATION_FRAG_SRC);
+    this.stage4bProg = this.linkProgram(VERT_SRC, STAGE4B_ORTON_FRAG_SRC);
+    this.finalProg = this.linkProgram(VERT_SRC, FINAL_STAGE5_FRAG_SRC);
 
     this.imgTex = this.createTex2D(gl.LINEAR);
     this.curveTex = this.createTex2D(gl.LINEAR);
@@ -995,20 +1240,20 @@ export class WebGLPhotoEngine {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-    const idData = new Uint8Array([
-      0, 0, 0, 255, 0, 0, 0, 255, 0, 255, 255, 0,
-      0, 0, 255, 255, 0, 255, 0, 255, 255, 255, 255, 255,
+    const idData = new Float32Array([
+      0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0,
+      0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
     ]);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB8, 2, 2, 2, 0, gl.RGB, gl.UNSIGNED_BYTE, idData);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, 2, 2, 2, 0, gl.RGB, gl.FLOAT, idData);
 
-    this.fboGraded = this.createFbo(4, 4);
-    this.fboFineA = this.createFbo(4, 4);
-    this.fboFineB = this.createFbo(4, 4);
-    this.fboWideA = this.createFbo(4, 4);
-    this.fboWideB = this.createFbo(4, 4);
-    this.fboHalA = this.createFbo(4, 4);
-    this.fboHalB = this.createFbo(4, 4);
+    this.fboStateA = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboStateB = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboBlurA = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboBlurB = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboMaskA = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboMaskB = this.createFbo(4, 4, this.supportsFloatFbo);
+    this.fboHist = this.createFbo(128, 128, false);
 
     this.srcSampleCanvas = document.createElement("canvas");
     this.srcSampleCtx = this.srcSampleCanvas.getContext("2d", { willReadFrequently: true });
@@ -1055,28 +1300,49 @@ export class WebGLPhotoEngine {
     return tex;
   }
 
-  private createFbo(w: number, h: number): FboTarget {
+  private allocFboStorage(tex: WebGLTexture, w: number, h: number, useFloat: boolean): void {
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (useFloat) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+    } else {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    }
+  }
+
+  private createFbo(w: number, h: number, preferFloat: boolean): FboTarget {
     const gl = this.gl;
     const tex = this.createTex2D(gl.LINEAR);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    let floatFormat = preferFloat;
+    this.allocFboStorage(tex, w, h, floatFormat);
     const fbo = gl.createFramebuffer();
     if (!fbo) throw new Error("FBO alloc failed");
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (floatFormat && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      floatFormat = false;
+      this.supportsFloatFbo = false;
+      this.allocFboStorage(tex, w, h, false);
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    return { fbo, tex, w, h };
+    return { fbo, tex, w, h, floatFormat };
   }
 
   private resizeFboIfNeeded(target: FboTarget, w: number, h: number): void {
     const nw = Math.max(2, Math.round(w));
     const nh = Math.max(2, Math.round(h));
     if (target.w === nw && target.h === nh) return;
-    const gl = this.gl;
-    gl.bindTexture(gl.TEXTURE_2D, target.tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, nw, nh, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    this.allocFboStorage(target.tex, nw, nh, target.floatFormat);
     target.w = nw;
     target.h = nh;
+  }
+
+  private unbindTexUnits(): void {
+    const gl = this.gl;
+    for (let unit = 0; unit <= 4; unit++) {
+      gl.activeTexture(gl.TEXTURE0 + unit);
+      gl.bindTexture(gl.TEXTURE_2D, null);
+    }
   }
 
   private loc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
@@ -1149,21 +1415,38 @@ export class WebGLPhotoEngine {
       this.hasLut = true;
       return;
     }
-    const bytes = new Uint8Array(payload.rgb_u8);
     gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage3D(
-      gl.TEXTURE_3D,
-      0,
-      gl.RGB8,
-      payload.size,
-      payload.size,
-      payload.size,
-      0,
-      gl.RGB,
-      gl.UNSIGNED_BYTE,
-      bytes,
-    );
+    const expectedLen = payload.size * payload.size * payload.size * 3;
+    if (payload.rgb_f32 && payload.rgb_f32.length === expectedLen) {
+      const floats = new Float32Array(payload.rgb_f32);
+      gl.texImage3D(
+        gl.TEXTURE_3D,
+        0,
+        gl.RGB16F,
+        payload.size,
+        payload.size,
+        payload.size,
+        0,
+        gl.RGB,
+        gl.FLOAT,
+        floats,
+      );
+    } else {
+      const bytes = new Uint8Array(payload.rgb_u8);
+      gl.texImage3D(
+        gl.TEXTURE_3D,
+        0,
+        gl.RGB8,
+        payload.size,
+        payload.size,
+        payload.size,
+        0,
+        gl.RGB,
+        gl.UNSIGNED_BYTE,
+        bytes,
+      );
+    }
     this.hasLut = true;
     this.lutSize = payload.size;
     this.loadedLutId = payload.id;
@@ -1181,9 +1464,10 @@ export class WebGLPhotoEngine {
     gl.viewport(0, 0, ping.w, ping.h);
 
     let currentSrc = srcTex;
+    const stepScale = Math.max(0.5, radiusPx / 4.0);
     for (let p = 0; p < passes; p++) {
-      const stepScale = Math.max(0.5, radiusPx / 4.0);
       // Horizontal: currentSrc -> ping
+      this.unbindTexUnits();
       gl.bindFramebuffer(gl.FRAMEBUFFER, ping.fbo);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, currentSrc);
@@ -1192,6 +1476,7 @@ export class WebGLPhotoEngine {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       // Vertical: ping -> pong
+      this.unbindTexUnits();
       gl.bindFramebuffer(gl.FRAMEBUFFER, pong.fbo);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, ping.tex);
@@ -1200,6 +1485,63 @@ export class WebGLPhotoEngine {
 
       currentSrc = pong.tex;
     }
+  }
+
+  private accumulateMaskDetail(
+    curColorTex: WebGLTexture,
+    masks: LocalMask[],
+    channelMode: 0 | 1,
+    effL: number,
+    effT: number,
+    effR: number,
+    effB: number,
+    cropMode: boolean,
+    outW: number,
+    outH: number,
+  ): WebGLTexture {
+    const gl = this.gl;
+    this.resizeFboIfNeeded(this.fboMaskA, outW, outH);
+    this.resizeFboIfNeeded(this.fboMaskB, outW, outH);
+
+    let readTarget = this.fboMaskB;
+    let writeTarget = this.fboMaskA;
+    let hasPrev = false;
+
+    gl.useProgram(this.maskAccumProg);
+    gl.viewport(0, 0, outW, outH);
+    gl.uniform1i(this.loc(this.maskAccumProg, "u_channelMode"), channelMode);
+    gl.uniform4f(this.loc(this.maskAccumProg, "u_effectCropRect"), effL, effT, effR, effB);
+    gl.uniform1f(this.loc(this.maskAccumProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+
+    for (let offset = 0; offset < masks.length; offset += MASK_BATCH_SIZE) {
+      const batch = masks.slice(offset, offset + MASK_BATCH_SIZE);
+      const packed = packMaskBatch(batch);
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, writeTarget.fbo);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, curColorTex);
+      gl.uniform1i(this.loc(this.maskAccumProg, "u_curColor"), 0);
+
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, hasPrev ? readTarget.tex : curColorTex);
+      gl.uniform1i(this.loc(this.maskAccumProg, "u_prevAccum"), 1);
+      gl.uniform1f(this.loc(this.maskAccumProg, "u_hasPrev"), hasPrev ? 1.0 : 0.0);
+
+      gl.uniform1i(this.loc(this.maskAccumProg, "u_maskCount"), batch.length);
+      gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskMeta"), packed.meta);
+      gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskGeom"), packed.geom);
+      gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskDetail"), packed.detail);
+
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+      const tmp = readTarget;
+      readTarget = writeTarget;
+      writeTarget = tmp;
+      hasPrev = true;
+    }
+
+    return readTarget.tex;
   }
 
   public render(
@@ -1220,108 +1562,39 @@ export class WebGLPhotoEngine {
     }
     const outW = canvas.width;
     const outH = canvas.height;
+    const minDim = Math.min(outW, outH);
     const rotAspect = dims.rotW / Math.max(1, dims.rotH);
 
-    // Resize FBOs only when dimensions change
-    this.resizeFboIfNeeded(this.fboGraded, outW, outH);
-    const activeMasks = params.masks.filter((m) => m.enabled).slice(0, 6);
-    const hasMaskClarity = activeMasks.some((m) => Math.abs(m.clarity) > 0.5);
-    const hasMaskSharpness = activeMasks.some((m) => Math.abs(m.sharpness) > 0.5);
+    // Resize working state FBOs only when dimensions change
+    this.resizeFboIfNeeded(this.fboStateA, outW, outH);
+    this.resizeFboIfNeeded(this.fboStateB, outW, outH);
 
-    const needFine =
-      Math.abs(params.texture) > 0.5 ||
-      params.detail.sharpen_amount > 0.5 ||
-      params.detail.noise_luminance > 0.5 ||
-      params.detail.noise_color > 0.5 ||
-      params.detail.skin_smooth > 0.5 ||
-      params.effects.chromatic_fix > 0.5 ||
-      hasMaskSharpness;
-    const needWide =
-      Math.abs(params.clarity) > 0.5 ||
-      params.effects.orton_glow > 0.5 ||
-      params.detail.skin_smooth > 0.5 ||
-      hasMaskClarity;
-    const needHalation = params.effects.halation > 0.5;
+    // ALL active masks (unlimited — no 6-mask cap!)
+    const activeMasks = params.masks.filter((m) => m.enabled);
+    const clarityMasks = activeMasks.filter((m) => Math.abs(m.clarity) > 1e-3);
+    const sharpnessMasks = activeMasks.filter((m) => Math.abs(m.sharpness) > 1e-3);
 
-    if (needFine) {
-      this.resizeFboIfNeeded(this.fboFineA, outW, outH);
-      this.resizeFboIfNeeded(this.fboFineB, outW, outH);
-    }
-    const halfW = Math.max(4, Math.round(outW * 0.5));
-    const halfH = Math.max(4, Math.round(outH * 0.5));
-    if (needWide) {
-      this.resizeFboIfNeeded(this.fboWideA, halfW, halfH);
-      this.resizeFboIfNeeded(this.fboWideB, halfW, halfH);
-    }
-    if (needHalation) {
-      this.resizeFboIfNeeded(this.fboHalA, halfW, halfH);
-      this.resizeFboIfNeeded(this.fboHalB, halfW, halfH);
+    const needStage2 =
+      params.detail.noise_luminance > 1e-3 ||
+      params.detail.noise_color > 1e-3 ||
+      params.detail.skin_smooth > 1e-3 ||
+      params.effects.chromatic_fix > 1e-3;
+    const needClarity = Math.abs(params.clarity) > 1e-3 || clarityMasks.length > 0;
+    const needTexture = Math.abs(params.texture) > 1e-3;
+    const needSharpen = params.detail.sharpen_amount > 1e-3 || sharpnessMasks.length > 0;
+    const needStage3b = needTexture || needSharpen;
+    const needHalation = params.effects.halation > 1e-3;
+    const needOrton = params.effects.orton_glow > 1e-3;
+
+    if (needStage2 || needClarity || needStage3b || needHalation || needOrton) {
+      this.resizeFboIfNeeded(this.fboBlurA, outW, outH);
+      this.resizeFboIfNeeded(this.fboBlurB, outW, outH);
     }
 
-    // Upload 256x1 Tone Curve LUT texture
-    const curveBytes = buildPackedCurveTextureData(params.tone_curve);
+    // Upload high-precision RGBA16F 256x1 Tone Curve LUT texture
+    const curveFloats = buildPackedCurveTextureFloat(params.tone_curve);
     gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, curveBytes);
-
-    // Pack shared mask arrays once
-    const meta = new Float32Array(24);
-    const geom = new Float32Array(24);
-    const tone = new Float32Array(24);
-    const color = new Float32Array(24);
-    const detail = new Float32Array(24);
-    activeMasks.forEach((m, i) => {
-      const o = i * 4;
-      let kind = 0;
-      let paramA = 50;
-      if (m.shape.type === "linear_gradient") {
-        kind = 0;
-        geom[o] = m.shape.start_x;
-        geom[o + 1] = m.shape.start_y;
-        geom[o + 2] = m.shape.end_x;
-        geom[o + 3] = m.shape.end_y;
-      } else if (m.shape.type === "radial_gradient") {
-        kind = 1;
-        paramA = m.shape.feather;
-        geom[o] = m.shape.center_x;
-        geom[o + 1] = m.shape.center_y;
-        geom[o + 2] = m.shape.radius_x;
-        geom[o + 3] = m.shape.radius_y;
-      } else if (m.shape.type === "luminance_range") {
-        kind = 2;
-        geom[o] = m.shape.min_luma;
-        geom[o + 1] = m.shape.max_luma;
-        geom[o + 2] = m.shape.smoothness;
-      } else if (m.shape.type === "color_range") {
-        kind = 3;
-        geom[o] = m.shape.target_hue;
-        geom[o + 1] = m.shape.hue_range;
-        geom[o + 2] = m.shape.min_sat;
-      } else if (m.shape.type === "sky_auto") {
-        kind = 4;
-        geom[o] = m.shape.horizon_y;
-        geom[o + 1] = m.shape.feather;
-      } else if (m.shape.type === "subject_radial") {
-        kind = 5;
-        geom[o] = m.shape.center_x;
-        geom[o + 1] = m.shape.center_y;
-        geom[o + 2] = m.shape.radius;
-        geom[o + 3] = m.shape.feather;
-      }
-      meta[o] = kind;
-      meta[o + 1] = m.inverted ? 1 : 0;
-      meta[o + 2] = m.opacity;
-      meta[o + 3] = paramA;
-      tone[o] = m.exposure;
-      tone[o + 1] = m.contrast;
-      tone[o + 2] = m.highlights;
-      tone[o + 3] = m.shadows;
-      color[o] = m.temp;
-      color[o + 1] = m.tint;
-      color[o + 2] = m.saturation;
-      color[o + 3] = m.dehaze;
-      detail[o] = m.clarity;
-      detail[o + 1] = m.sharpness;
-    });
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, 256, 1, 0, gl.RGBA, gl.FLOAT, curveFloats);
 
     const cropL = cropMode ? 0 : params.crop.left;
     const cropT = cropMode ? 0 : params.crop.top;
@@ -1335,14 +1608,17 @@ export class WebGLPhotoEngine {
     const healAspect = croppedDims.width / Math.max(1, croppedDims.height);
     const straightenRad = (params.crop.straighten * Math.PI) / 180;
 
-    // Clear sampler bindings 1..4 from any previous frame so ANGLE/Metal never sees FBO feedback hazards
-    for (let unit = 1; unit <= 4; unit++) {
-      gl.activeTexture(gl.TEXTURE0 + unit);
-      gl.bindTexture(gl.TEXTURE_2D, null);
-    }
+    let cur = this.fboStateA;
+    let next = this.fboStateB;
+    const swap = () => {
+      const t = cur;
+      cur = next;
+      next = t;
+    };
 
-    // ─── PASS 1: Base Color Grade + Local Mask Tone/Color -> fboGraded ───
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboGraded.fbo);
+    // ─── STAGE 1a: Base Global Color Grade + Spot Healing -> cur ───
+    this.unbindTexUnits();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, cur.fbo);
     gl.viewport(0, 0, outW, outH);
     gl.useProgram(this.baseProg);
 
@@ -1423,12 +1699,6 @@ export class WebGLPhotoEngine {
     gl.uniform4f(this.loc(this.baseProg, "u_cal1"), cal.shadow_tint, cal.red_hue, cal.red_saturation, cal.green_hue);
     gl.uniform4f(this.loc(this.baseProg, "u_cal2"), cal.green_saturation, cal.blue_hue, cal.blue_saturation, 0);
 
-    gl.uniform1i(this.loc(this.baseProg, "u_maskCount"), activeMasks.length);
-    gl.uniform4fv(this.loc(this.baseProg, "u_maskMeta"), meta);
-    gl.uniform4fv(this.loc(this.baseProg, "u_maskGeom"), geom);
-    gl.uniform4fv(this.loc(this.baseProg, "u_maskTone"), tone);
-    gl.uniform4fv(this.loc(this.baseProg, "u_maskColor"), color);
-
     const activeHeals = (params.heal_spots ?? []).slice(0, 16);
     const healPos = new Float32Array(64);
     const healMeta = new Float32Array(64);
@@ -1447,132 +1717,255 @@ export class WebGLPhotoEngine {
     gl.uniform1f(this.loc(this.baseProg, "u_outAspect"), healAspect);
     gl.uniform4fv(this.loc(this.baseProg, "u_healPos"), healPos);
     gl.uniform4fv(this.loc(this.baseProg, "u_healMeta"), healMeta);
-
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // ─── PASS 2: Fine Separable Gaussian Blur (Sharpen/Texture/Denoise/Skin/Defringe) ───
-    if (needFine) {
-      const fineRad = Math.max(0.9, Math.min(5.5, params.detail.sharpen_radius * 1.8));
-      this.runSeparableBlur(this.fboGraded.tex, this.fboFineA, this.fboFineB, fineRad, 1);
+    // ─── STAGE 1b: Unlimited Local Mask Tone/Color (batches of 8) ───
+    if (activeMasks.length > 0) {
+      gl.useProgram(this.maskToneProg);
+      gl.viewport(0, 0, outW, outH);
+      gl.uniform4f(this.loc(this.maskToneProg, "u_effectCropRect"), effL, effT, effR, effB);
+      gl.uniform1f(this.loc(this.maskToneProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+
+      for (let offset = 0; offset < activeMasks.length; offset += MASK_BATCH_SIZE) {
+        const batch = activeMasks.slice(offset, offset + MASK_BATCH_SIZE);
+        const packed = packMaskBatch(batch);
+
+        this.unbindTexUnits();
+        gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+        gl.uniform1i(this.loc(this.maskToneProg, "u_src"), 0);
+        gl.uniform1i(this.loc(this.maskToneProg, "u_maskCount"), batch.length);
+        gl.uniform4fv(this.loc(this.maskToneProg, "u_maskMeta"), packed.meta);
+        gl.uniform4fv(this.loc(this.maskToneProg, "u_maskGeom"), packed.geom);
+        gl.uniform4fv(this.loc(this.maskToneProg, "u_maskTone"), packed.tone);
+        gl.uniform4fv(this.loc(this.maskToneProg, "u_maskColor"), packed.color);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        swap();
+      }
     }
 
-    // ─── PASS 3: Wide Separable Gaussian Blur (Clarity / Orton / Skin Wide) ───
-    if (needWide) {
-      const wideRad = Math.max(3.5, Math.min(16, Math.min(outW, outH) * 0.012));
-      this.runSeparableBlur(this.fboGraded.tex, this.fboWideA, this.fboWideB, wideRad, 2);
+    // ─── STAGE 2: Edge-Preserving Denoise, Portrait Skin Smooth & Chromatic Defringe ───
+    if (needStage2) {
+      const smoothR = Math.max(1.0, Math.min(12.0, minDim * 0.004));
+      this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, smoothR, 1);
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.stage2Prog);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.stage2Prog, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.stage2Prog, "u_blur"), 1);
+      gl.uniform4f(
+        this.loc(this.stage2Prog, "u_stage2"),
+        Math.max(0, Math.min(1, params.detail.noise_luminance / 100.0)),
+        Math.max(0, Math.min(1, params.detail.noise_color / 100.0)),
+        Math.max(0, Math.min(1, params.detail.skin_smooth / 100.0)),
+        Math.max(0, Math.min(1, params.effects.chromatic_fix / 100.0)),
+      );
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
     }
 
-    // ─── PASS 4: 35mm Halation Threshold + Wide Separable Gaussian Bloom ───
+    // ─── STAGE 3a: Global + Unlimited Local Mask Clarity ───
+    if (needClarity) {
+      const clarityR = Math.max(2.5, Math.min(48.0, minDim * 0.014));
+      this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, clarityR, 2);
+
+      let maskClarityTex = cur.tex;
+      const hasMaskClar = clarityMasks.length > 0;
+      if (hasMaskClar) {
+        maskClarityTex = this.accumulateMaskDetail(
+          cur.tex,
+          clarityMasks,
+          0,
+          effL,
+          effT,
+          effR,
+          effB,
+          cropMode,
+          outW,
+          outH,
+        );
+      }
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.stage3aProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.stage3aProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.stage3aProg, "u_lowBlur"), 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, maskClarityTex);
+      gl.uniform1i(this.loc(this.stage3aProg, "u_maskAccum"), 2);
+      gl.uniform1f(this.loc(this.stage3aProg, "u_globalClarity"), (params.clarity / 100.0) * 0.62);
+      gl.uniform1f(this.loc(this.stage3aProg, "u_hasMaskAccum"), hasMaskClar ? 1.0 : 0.0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
+    // ─── STAGE 3b: Texture + Edge-Masked Unsharp Mask + Unlimited Local Mask Sharpness ───
+    if (needStage3b) {
+      const shRad = Math.max(0.5, Math.min(3.0, params.detail.sharpen_radius));
+      const scaleRad = Math.max(0.75, Math.min(4.0, minDim / 900.0));
+      const fineR = Math.max(0.8, Math.min(14.0, shRad * 1.6 * scaleRad));
+      this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, fineR, 1);
+
+      let maskSharpTex = cur.tex;
+      const hasMaskSharp = sharpnessMasks.length > 0;
+      if (hasMaskSharp) {
+        maskSharpTex = this.accumulateMaskDetail(
+          cur.tex,
+          sharpnessMasks,
+          1,
+          effL,
+          effT,
+          effR,
+          effB,
+          cropMode,
+          outW,
+          outH,
+        );
+      }
+
+      const texAmt = (params.texture / 100.0) * 0.45;
+      const detailFactor = 0.65 + Math.max(0, Math.min(1, params.detail.sharpen_detail / 100.0)) * 0.70;
+      const shAmt = (params.detail.sharpen_amount / 100.0) * detailFactor;
+      const maskThresh = (params.detail.sharpen_masking / 100.0) * 0.08;
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.stage3bProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.stage3bProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.stage3bProg, "u_fineBlur"), 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, maskSharpTex);
+      gl.uniform1i(this.loc(this.stage3bProg, "u_maskAccum"), 2);
+      gl.uniform4f(
+        this.loc(this.stage3bProg, "u_sharpParams"),
+        texAmt,
+        shAmt,
+        maskThresh,
+        hasMaskSharp ? 1.0 : 0.0,
+      );
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
+    // ─── STAGE 4a: 35mm Optical Halation ───
+    const glowR = Math.max(3.0, Math.min(56.0, minDim * 0.016));
     if (needHalation) {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHalB.fbo);
-      gl.viewport(0, 0, this.fboHalB.w, this.fboHalB.h);
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboBlurB.fbo);
+      gl.viewport(0, 0, outW, outH);
       gl.useProgram(this.halThreshProg);
       gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.fboGraded.tex);
-      gl.uniform1i(this.loc(this.halThreshProg, "u_graded"), 0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.halThreshProg, "u_src"), 0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-      const halRad = Math.max(4.5, Math.min(20, Math.min(outW, outH) * 0.015));
-      this.runSeparableBlur(this.fboHalB.tex, this.fboHalA, this.fboHalB, halRad, 2);
+      this.runSeparableBlur(this.fboBlurB.tex, this.fboBlurA, this.fboBlurB, glowR, 2);
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.stage4aProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.stage4aProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.stage4aProg, "u_bloom"), 1);
+      gl.uniform1f(this.loc(this.stage4aProg, "u_halScale"), (params.effects.halation / 100.0) * 0.75);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
     }
 
-    // ─── PASS 5: Final Composite to Screen Canvas ───
+    // ─── STAGE 4b: Orton Dream Glow ───
+    if (needOrton) {
+      this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, glowR, 2);
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.stage4bProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.stage4bProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.stage4bProg, "u_bloom"), 1);
+      gl.uniform1f(this.loc(this.stage4bProg, "u_ortScale"), (params.effects.orton_glow / 100.0) * 0.55);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
+    // ─── STAGE 5: Final Composite to Screen Canvas ───
+    this.unbindTexUnits();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, outW, outH);
-    gl.useProgram(this.compositeProg);
+    gl.useProgram(this.finalProg);
 
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
-    gl.uniform1i(this.loc(this.compositeProg, "u_image"), 0);
+    gl.uniform1i(this.loc(this.finalProg, "u_image"), 0);
 
     gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.fboGraded.tex);
-    gl.uniform1i(this.loc(this.compositeProg, "u_graded"), 1);
+    gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+    gl.uniform1i(this.loc(this.finalProg, "u_finalSrc"), 1);
 
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, needFine ? this.fboFineB.tex : this.fboGraded.tex);
-    gl.uniform1i(this.loc(this.compositeProg, "u_fineBlur"), 2);
-
-    gl.activeTexture(gl.TEXTURE3);
-    gl.bindTexture(gl.TEXTURE_2D, needWide ? this.fboWideB.tex : this.fboGraded.tex);
-    gl.uniform1i(this.loc(this.compositeProg, "u_wideBlur"), 3);
-
-    gl.activeTexture(gl.TEXTURE4);
-    gl.bindTexture(gl.TEXTURE_2D, needHalation ? this.fboHalB.tex : this.fboGraded.tex);
-    gl.uniform1i(this.loc(this.compositeProg, "u_halationBlur"), 4);
-
-    gl.uniform4f(this.loc(this.compositeProg, "u_cropRect"), cropL, cropT, cropR, cropB);
-    gl.uniform4f(this.loc(this.compositeProg, "u_effectCropRect"), effL, effT, effR, effB);
-    gl.uniform1f(this.loc(this.compositeProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+    gl.uniform4f(this.loc(this.finalProg, "u_cropRect"), cropL, cropT, cropR, cropB);
     gl.uniform4f(
-      this.loc(this.compositeProg, "u_geom"),
+      this.loc(this.finalProg, "u_geom"),
       straightenRad,
       params.crop.perspective_v,
       params.crop.perspective_h,
       0,
     );
-    gl.uniform1i(this.loc(this.compositeProg, "u_rot90"), params.crop.rotate_90);
-    gl.uniform1i(this.loc(this.compositeProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);
-    gl.uniform1i(this.loc(this.compositeProg, "u_flipV"), params.crop.flip_vertical ? 1 : 0);
-    gl.uniform1f(this.loc(this.compositeProg, "u_rotAspect"), rotAspect);
+    gl.uniform1i(this.loc(this.finalProg, "u_rot90"), params.crop.rotate_90);
+    gl.uniform1i(this.loc(this.finalProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);
+    gl.uniform1i(this.loc(this.finalProg, "u_flipV"), params.crop.flip_vertical ? 1 : 0);
+    gl.uniform1f(this.loc(this.finalProg, "u_rotAspect"), rotAspect);
 
     gl.uniform4f(
-      this.loc(this.compositeProg, "u_presence"),
-      params.texture,
-      params.clarity,
-      params.dehaze,
-      params.vibrance,
-    );
-    gl.uniform4f(
-      this.loc(this.compositeProg, "u_detail"),
-      params.detail.noise_luminance,
-      params.detail.noise_color,
-      params.detail.skin_smooth,
-      params.detail.sharpen_masking,
-    );
-    gl.uniform4f(
-      this.loc(this.compositeProg, "u_detail2"),
-      params.detail.sharpen_detail,
-      params.effects.chromatic_fix,
-      params.effects.vignette_roundness,
-      params.effects.grain_roughness,
-    );
-    gl.uniform4f(
-      this.loc(this.compositeProg, "u_sharpen"),
-      params.detail.sharpen_amount,
-      needFine ? 1.0 : 0.0,
-      needWide ? 1.0 : 0.0,
-      needHalation ? 1.0 : 0.0,
-    );
-    gl.uniform4f(
-      this.loc(this.compositeProg, "u_effects"),
+      this.loc(this.finalProg, "u_vignette"),
       cropMode ? 0 : params.effects.vignette_amount,
       params.effects.vignette_midpoint,
+      params.effects.vignette_roundness,
       params.effects.vignette_feather,
-      params.effects.grain_amount,
     );
+    const grainResScale = Math.max(0.25, Math.min(8.0, minDim / 1200.0));
     gl.uniform4f(
-      this.loc(this.compositeProg, "u_optics"),
+      this.loc(this.finalProg, "u_grain"),
+      params.effects.grain_amount,
       params.effects.grain_size,
-      params.effects.halation,
-      params.effects.orton_glow,
-      showClipping ? 1.0 : 0.0,
+      params.effects.grain_roughness,
+      grainResScale,
     );
-
-    gl.uniform1i(this.loc(this.compositeProg, "u_maskCount"), activeMasks.length);
-    gl.uniform4fv(this.loc(this.compositeProg, "u_maskMeta"), meta);
-    gl.uniform4fv(this.loc(this.compositeProg, "u_maskGeom"), geom);
-    gl.uniform4fv(this.loc(this.compositeProg, "u_maskDetail"), detail);
+    gl.uniform4f(this.loc(this.finalProg, "u_outMeta"), outW, outH, showClipping ? 1.0 : 0.0, 0);
 
     const cmpNum =
       compareMode === "before" ? 1 : compareMode === "split-v" ? 2 : compareMode === "split-h" ? 3 : 0;
-    gl.uniform1i(this.loc(this.compositeProg, "u_compareMode"), cmpNum);
-    gl.uniform1f(this.loc(this.compositeProg, "u_splitPos"), splitPos);
+    gl.uniform1i(this.loc(this.finalProg, "u_compareMode"), cmpNum);
+    gl.uniform1f(this.loc(this.finalProg, "u_splitPos"), splitPos);
 
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
   }
 
-  /** Fast GPU readback histogram sampled cleanly into 64 smooth studio bins. */
+  /** Fast GPU downsampled 128x128 blit histogram (<0.2ms, zero full-res readPixels stall!). */
   public sampleHistogram(): LiveHistogram {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
@@ -1584,18 +1977,24 @@ export class WebGLPhotoEngine {
     const luma = new Array<number>(64).fill(0);
     if (w < 4 || h < 4) return { r, g, b, luma, shadowClip: false, highlightClip: false };
 
-    const pixels = new Uint8Array(w * h * 4);
-    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const hw = this.fboHist.w;
+    const hh = this.fboHist.h;
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.fboHist.fbo);
+    gl.blitFramebuffer(0, 0, w, h, 0, 0, hw, hh, gl.COLOR_BUFFER_BIT, gl.LINEAR);
 
-    const stride = Math.max(1, Math.floor((w * h) / 14000));
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.fboHist.fbo);
+    gl.readPixels(0, 0, hw, hh, gl.RGBA, gl.UNSIGNED_BYTE, this.histPixels);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
     let shadowCnt = 0;
     let hiCnt = 0;
-    let total = 0;
-    for (let i = 0; i < w * h; i += stride) {
+    const total = hw * hh;
+    for (let i = 0; i < total; i++) {
       const o = i * 4;
-      const rv = pixels[o];
-      const gv = pixels[o + 1];
-      const bv = pixels[o + 2];
+      const rv = this.histPixels[o];
+      const gv = this.histPixels[o + 1];
+      const bv = this.histPixels[o + 2];
       const lv = Math.round(0.2126 * rv + 0.7152 * gv + 0.0722 * bv);
       r[rv >> 2]++;
       g[gv >> 2]++;
@@ -1603,7 +2002,6 @@ export class WebGLPhotoEngine {
       luma[lv >> 2]++;
       if (lv <= 3) shadowCnt++;
       if (lv >= 252) hiCnt++;
-      total++;
     }
     const maxVal = Math.max(1, ...r, ...g, ...b, ...luma);
     return {
@@ -1626,16 +2024,23 @@ export class WebGLPhotoEngine {
     gl.deleteTexture(this.imgTex);
     gl.deleteTexture(this.curveTex);
     gl.deleteTexture(this.lutTex);
-    this.disposeFbo(this.fboGraded);
-    this.disposeFbo(this.fboFineA);
-    this.disposeFbo(this.fboFineB);
-    this.disposeFbo(this.fboWideA);
-    this.disposeFbo(this.fboWideB);
-    this.disposeFbo(this.fboHalA);
-    this.disposeFbo(this.fboHalB);
+    this.disposeFbo(this.fboStateA);
+    this.disposeFbo(this.fboStateB);
+    this.disposeFbo(this.fboBlurA);
+    this.disposeFbo(this.fboBlurB);
+    this.disposeFbo(this.fboMaskA);
+    this.disposeFbo(this.fboMaskB);
+    this.disposeFbo(this.fboHist);
     gl.deleteProgram(this.baseProg);
+    gl.deleteProgram(this.maskToneProg);
+    gl.deleteProgram(this.maskAccumProg);
     gl.deleteProgram(this.blurProg);
+    gl.deleteProgram(this.stage2Prog);
+    gl.deleteProgram(this.stage3aProg);
+    gl.deleteProgram(this.stage3bProg);
     gl.deleteProgram(this.halThreshProg);
-    gl.deleteProgram(this.compositeProg);
+    gl.deleteProgram(this.stage4aProg);
+    gl.deleteProgram(this.stage4bProg);
+    gl.deleteProgram(this.finalProg);
   }
 }

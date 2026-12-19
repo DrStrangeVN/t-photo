@@ -304,9 +304,6 @@ fn extract_adaptive_masks(content: &str) -> Vec<LocalMask> {
                 sharpness,
             });
             idx += 1;
-            if idx >= 6 {
-                break;
-            }
         }
     }
 

@@ -83,3 +83,26 @@ fn url_normalization_and_live_agy_forge_llm_bridge_completion() {
         );
     }
 }
+
+#[test]
+fn llm_curated_preset_ids_all_exist_in_builtin_catalog() {
+    assert!(!crate::CURATED_LLM_PRESET_IDS.is_empty());
+    for id in crate::CURATED_LLM_PRESET_IDS {
+        assert!(
+            tphoto_presets::find_builtin_preset(id).is_some(),
+            "Dead preset ID in CURATED_LLM_PRESET_IDS: {id}"
+        );
+    }
+}
+
+#[test]
+fn sanitize_recommended_presets_strips_dead_and_duplicate_ids() {
+    let cleaned = crate::sanitize_recommended_preset_ids(vec![
+        "cinestill-800t-glow".into(),
+        "cinestill-800t".into(),
+        "cinestill-800t".into(),
+        "nonexistent-preset-id".into(),
+        "kodak-2383-print".into(),
+    ]);
+    assert_eq!(cleaned, vec!["cinestill-800t", "kodak-2383-print"]);
+}

@@ -143,6 +143,9 @@ export const api = {
     invoke<BatchExportResult>("batch_export_photos", { req }),
 
   getMcpHubInfo: () => invoke<McpHubInfo>("get_mcp_hub_info"),
+  getAppSetting: (key: string) => invoke<string | null>("get_app_setting", { key }),
+  setAppSetting: (key: string, value: string) =>
+    invoke<void>("set_app_setting", { key, value }),
   syncAppearanceAcrossWindows: (theme: string, glassLevel: number) =>
     invoke<void>("sync_appearance_across_windows", { theme, glassLevel }),
   openMainWindow: () => invoke<void>("open_main_window"),

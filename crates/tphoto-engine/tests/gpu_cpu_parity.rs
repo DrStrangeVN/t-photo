@@ -265,10 +265,17 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
         let bleach_id = ps_bleach.display().to_string();
         let bleach_lut = resolve_lut(&bleach_id).expect("resolve Bleach Bypass.look");
         let mut bleach_u8 = Vec::with_capacity(bleach_lut.data.len() * 3);
+        let mut bleach_f32 = Vec::with_capacity(bleach_lut.data.len() * 3);
         for px in &bleach_lut.data {
-            bleach_u8.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-            bleach_u8.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-            bleach_u8.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+            let r = px[0].clamp(0.0, 1.0);
+            let g = px[1].clamp(0.0, 1.0);
+            let b = px[2].clamp(0.0, 1.0);
+            bleach_u8.push((r * 255.0).round() as u8);
+            bleach_u8.push((g * 255.0).round() as u8);
+            bleach_u8.push((b * 255.0).round() as u8);
+            bleach_f32.push(r);
+            bleach_f32.push(g);
+            bleach_f32.push(b);
         }
         cases.push((
             "photoshop_look_bleach_bypass",
@@ -277,31 +284,120 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
                 lut_intensity: 82.0,
                 ..DevelopParams::default()
             },
-            3.0,
+            2.5,
         ));
         serde_json::json!({
             "id": bleach_id,
             "title": bleach_lut.title,
             "size": bleach_lut.size,
             "rgb_u8": bleach_u8,
+            "rgb_f32": bleach_f32,
         })
     } else {
         serde_json::Value::Null
     };
 
-    // Prepare Kodak 2383 LUT payload matching load_lut_texture command
+    // Case 9: Stage 2 — Bilateral Denoise (Luma + Color) + Portrait Skin Smooth + Chromatic Aberration Defringe
+    let mut p_stage2 = DevelopParams::default();
+    p_stage2.detail.noise_luminance = 52.0;
+    p_stage2.detail.noise_color = 44.0;
+    p_stage2.detail.skin_smooth = 60.0;
+    p_stage2.effects.chromatic_fix = 70.0;
+    cases.push(("stage2_denoise_skin_defringe", p_stage2, 2.5));
+
+    // Case 10: Stage 3 — Multi-Scale Clarity + Texture + Edge-Masked Unsharp Mask Sharpening
+    let mut p_stage3 = DevelopParams {
+        clarity: 42.0,
+        texture: 34.0,
+        ..DevelopParams::default()
+    };
+    p_stage3.detail.sharpen_amount = 78.0;
+    p_stage3.detail.sharpen_radius = 1.6;
+    p_stage3.detail.sharpen_detail = 65.0;
+    p_stage3.detail.sharpen_masking = 30.0;
+    cases.push(("stage3_clarity_texture_sharpen", p_stage3, 2.5));
+
+    // Case 11: Stage 4 — 35mm Optical Halation + Orton Dream Glow
+    let mut p_stage4 = DevelopParams::default();
+    p_stage4.effects.halation = 68.0;
+    p_stage4.effects.orton_glow = 46.0;
+    cases.push(("stage4_halation_orton_glow", p_stage4, 2.5));
+
+    // Case 12: Stage 5b — Bit-Exact Resolution-Normalized Photographic Film Grain + Roughness
+    let mut p_grain = DevelopParams::default();
+    p_grain.effects.grain_amount = 42.0;
+    p_grain.effects.grain_size = 36.0;
+    p_grain.effects.grain_roughness = 68.0;
+    cases.push(("stage5_film_grain_roughness", p_grain, 2.0));
+
+    // Case 13: Unlimited Masks (>6 cap removed!) — 9 sequential masks including Clarity & Sharpness
+    let mut p_many_masks = DevelopParams::default();
+    for i in 0..9 {
+        let cx = 0.14 + (i % 3) as f32 * 0.36;
+        let cy = 0.16 + (i / 3) as f32 * 0.34;
+        p_many_masks.masks.push(LocalMask {
+            id: format!("m-{i}"),
+            name: format!("Mask {i}"),
+            enabled: true,
+            inverted: false,
+            opacity: 80.0,
+            shape: MaskShape::RadialGradient {
+                center_x: cx,
+                center_y: cy,
+                radius_x: 0.22,
+                radius_y: 0.20,
+                feather: 60.0,
+            },
+            exposure: if i % 2 == 0 { 0.18 } else { -0.14 },
+            temp: if i >= 6 { 24.0 } else { -8.0 },
+            clarity: if i >= 6 { 35.0 } else { 15.0 },
+            sharpness: if i >= 7 { 40.0 } else { 0.0 },
+            ..LocalMask::default()
+        });
+    }
+    cases.push(("unlimited_9_local_masks", p_many_masks, 3.0));
+
+    // Case 14: Combined End-to-End Full Stages 1 -> 2 -> 3a -> 3b -> 4a -> 4b -> 5
+    let mut p_full = DevelopParams {
+        temperature: 14.0,
+        exposure: 0.25,
+        contrast: 18.0,
+        clarity: 28.0,
+        texture: 22.0,
+        lut_id: Some("lut:kodak-2383".to_string()),
+        lut_intensity: 55.0,
+        ..DevelopParams::default()
+    };
+    p_full.detail.noise_luminance = 28.0;
+    p_full.detail.skin_smooth = 32.0;
+    p_full.detail.sharpen_amount = 54.0;
+    p_full.effects.halation = 40.0;
+    p_full.effects.orton_glow = 24.0;
+    p_full.effects.vignette_amount = -32.0;
+    p_full.effects.grain_amount = 22.0;
+    cases.push(("full_pipeline_stages_1_to_5", p_full, 3.0));
+
+    // Prepare Kodak 2383 LUT payload matching load_lut_texture command (including RGB16F float data)
     let kodak = resolve_lut("lut:kodak-2383").expect("resolve kodak lut");
     let mut kodak_u8 = Vec::with_capacity(kodak.data.len() * 3);
+    let mut kodak_f32 = Vec::with_capacity(kodak.data.len() * 3);
     for px in &kodak.data {
-        kodak_u8.push((px[0].clamp(0.0, 1.0) * 255.0).round() as u8);
-        kodak_u8.push((px[1].clamp(0.0, 1.0) * 255.0).round() as u8);
-        kodak_u8.push((px[2].clamp(0.0, 1.0) * 255.0).round() as u8);
+        let r = px[0].clamp(0.0, 1.0);
+        let g = px[1].clamp(0.0, 1.0);
+        let b = px[2].clamp(0.0, 1.0);
+        kodak_u8.push((r * 255.0).round() as u8);
+        kodak_u8.push((g * 255.0).round() as u8);
+        kodak_u8.push((b * 255.0).round() as u8);
+        kodak_f32.push(r);
+        kodak_f32.push(g);
+        kodak_f32.push(b);
     }
     let lut_json = serde_json::json!({
         "id": "lut:kodak-2383",
         "title": kodak.title,
         "size": kodak.size,
         "rgb_u8": kodak_u8,
+        "rgb_f32": kodak_f32,
     });
 
     let cases_json: Vec<serde_json::Value> = cases

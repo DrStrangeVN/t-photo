@@ -17,8 +17,8 @@ pub use analysis::{
 };
 pub use error::{EngineError, Result};
 pub use io::{
-    encode_jpeg_data_url, export_image, is_supported_photo_path, load_image, read_exif,
-    ExifMetadata, ExportFormat, ExportOptions,
+    encode_jpeg_data_url, export_image, is_supported_photo_path, load_image,
+    probe_image_dimensions, read_exif, ExifMetadata, ExportFormat, ExportOptions,
 };
 pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, Lut3D};
 pub use params::{

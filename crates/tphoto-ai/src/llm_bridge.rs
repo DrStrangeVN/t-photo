@@ -421,6 +421,45 @@ pub fn direct_photo_edit(
     interpret_prompt_locally(prompt, base, analysis)
 }
 
+/// Verified built-in preset IDs offered to LLM prompts (every ID is verified in tests against `tphoto_presets::builtin_presets()`).
+pub const CURATED_LLM_PRESET_IDS: &[&str] = &[
+    "crisp-ultra-studio-hd",
+    "crisp-master-pop",
+    "fuji-classic-chrome",
+    "fuji-velvia-50",
+    "kodak-portra-400",
+    "kodak-gold-200",
+    "cinestill-800t",
+    "vn-dalat-mist",
+    "vn-saigon-neon",
+    "vn-hoian-lantern",
+    "vn-hanoi-autumn",
+    "portrait-korean-glass",
+    "portrait-golden-backlit",
+    "cine-teal-orange",
+    "kodak-2383-print",
+    "bw-leica-monochrom",
+    "wed-timeless-ivory",
+    "mf-hasselblad-x2d",
+];
+
+/// Strip any dead or hallucinated preset IDs returned by an LLM so the UI never displays dead pills.
+pub fn sanitize_recommended_preset_ids(raw: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in raw {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if tphoto_presets::find_builtin_preset(trimmed).is_some()
+            && !out.iter().any(|existing: &String| existing == trimmed)
+        {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
 fn call_openai_compatible(
     prompt: &str,
     base: &DevelopParams,
@@ -440,12 +479,16 @@ fn call_openai_compatible(
         })
         .unwrap_or_else(|| "No image stats".to_string());
 
-    let system_prompt = concat!(
-        "You are a master Lightroom & cinema colorist for T-Photo. ",
-        "Respond ONLY with a compact JSON object (no markdown fences) containing Lightroom Develop fields to set:\n",
-        "Basic: temperature (-100..100), tint (-100..100), exposure (-3..3), contrast (-100..100), highlights (-100..100), shadows (-100..100), whites (-100..100), blacks (-100..100), texture (-100..100), clarity (-100..100), dehaze (-100..100), vibrance (-100..100), saturation (-100..100), black_and_white (bool).\n",
-        "Detail/Effects: sharpen_amount (0..120), sharpen_radius (0.5..3.0), sharpen_detail (0..100), sharpen_masking (0..100), noise_luminance (0..80), noise_color (0..80), skin_smooth (0..80), halation (0..80), orton_glow (0..60), fade (0..50), chromatic_fix (0..100), vignette_amount (-60..40), vignette_roundness (-100..100), grain_amount (0..50), grain_roughness (0..100).\n",
-        "Optional nested objects: hsl:{hue,saturation,luminance:{red,orange,yellow,green,aqua,blue,purple,magenta}}, color_grading:{shadows,midtones,highlights,global:{hue(0..360),saturation(0..100),luminance(-100..100)}}, calibration:{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}, tone_curve:{highlights,lights,darks,shadows}, lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional 1-3 ids ONLY from: crisp-ultra-studio-hd, crisp-master-pop, fuji-classic-chrome, fuji-velvia-50, kodak-portra-400, kodak-gold-200, cinestill-800t-glow, vn-dalat-mist, vn-saigon-neon, vn-hoian-lantern, vn-hanoi-autumn, portrait-korean-porcelain, portrait-golden-skin, cine-teal-orange, cine-kodak-2383, bw-leica-mono, wedding-creamy-ivory, mf-hasselblad-natural), explanation (concise Vietnamese/English summary)."
+    let preset_list = CURATED_LLM_PRESET_IDS.join(", ");
+    let system_prompt = format!(
+        concat!(
+            "You are a master Lightroom & cinema colorist for T-Photo. ",
+            "Respond ONLY with a compact JSON object (no markdown fences) containing Lightroom Develop fields to set:\n",
+            "Basic: temperature (-100..100), tint (-100..100), exposure (-3..3), contrast (-100..100), highlights (-100..100), shadows (-100..100), whites (-100..100), blacks (-100..100), texture (-100..100), clarity (-100..100), dehaze (-100..100), vibrance (-100..100), saturation (-100..100), black_and_white (bool).\n",
+            "Detail/Effects: sharpen_amount (0..120), sharpen_radius (0.5..3.0), sharpen_detail (0..100), sharpen_masking (0..100), noise_luminance (0..80), noise_color (0..80), skin_smooth (0..80), halation (0..80), orton_glow (0..60), fade (0..50), chromatic_fix (0..100), vignette_amount (-60..40), vignette_roundness (-100..100), grain_amount (0..50), grain_roughness (0..100).\n",
+            "Optional nested objects: hsl:{{hue,saturation,luminance:{{red,orange,yellow,green,aqua,blue,purple,magenta}}}}, color_grading:{{shadows,midtones,highlights,global:{{hue(0..360),saturation(0..100),luminance(-100..100)}}}}, calibration:{{shadow_tint,red_hue,red_saturation,green_hue,green_saturation,blue_hue,blue_saturation}}, tone_curve:{{highlights,lights,darks,shadows}}, lut_id (optional one of lut:kodak-2383, lut:fuji-eterna-250d, lut:cinestill-800t, lut:bleach-bypass, lut:teal-orange-pro, lut:golden-hour, lut:nordic-mist, lut:leica-mono, lut:tokyo-pastel, lut:vintage-70s, lut:cyber-neon, lut:commercial-crisp), lut_intensity (0..100), recommended_preset_ids (optional 1-3 ids ONLY from: {}), explanation (concise Vietnamese/English summary)."
+        ),
+        preset_list
     );
 
     let payload = serde_json::json!({
@@ -733,7 +776,9 @@ fn call_openai_compatible(
             format!("Đã áp dụng tinh chỉnh màu sắc từ AI LLM Bridge ({model}).")
         }),
         matched_intents: vec![format!("LLM: {model}")],
-        recommended_preset_ids: delta.recommended_preset_ids.unwrap_or_default(),
+        recommended_preset_ids: sanitize_recommended_preset_ids(
+            delta.recommended_preset_ids.unwrap_or_default(),
+        ),
         provider: "llm-bridge".to_string(),
     })
 }

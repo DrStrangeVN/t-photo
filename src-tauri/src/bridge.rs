@@ -1,16 +1,142 @@
 // language: Rust, file: src-tauri/src/bridge.rs, target: macOS aarch64
+use crate::commands::load_cached_preview;
 use crate::AppState;
 use serde_json::{json, Value};
+use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 use tphoto_ai::direct_photo_edit;
-use tphoto_engine::{analyze_image, load_image, resize_fit, DevelopParams};
+use tphoto_engine::{analyze_image, DevelopParams};
 use tphoto_plugins::{apply_any_plugin, list_all_plugins};
 use tphoto_presets::{builtin_presets, find_builtin_preset, load_lrtemplate_file, load_xmp_file};
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:37421";
+pub const MAX_BRIDGE_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Load or create a per-user `0600` Bearer secret at `<data_dir>/bridge.token`.
+pub fn load_or_create_bridge_token(data_dir: &Path) -> String {
+    let _ = std::fs::create_dir_all(data_dir);
+    let token_path = data_dir.join("bridge.token");
+    if let Ok(existing) = std::fs::read_to_string(&token_path) {
+        let trimmed = existing.trim();
+        if trimmed.len() >= 32 {
+            return trimmed.to_string();
+        }
+    }
+    let token = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let _ = std::fs::write(&token_path, format!("{token}\n"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+    }
+    token
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let bare = lower.split(':').next().unwrap_or("");
+    matches!(bare, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn is_allowed_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+        || lower == "tauri://localhost"
+        || lower == "https://tauri.localhost"
+}
+
+/// Enforce DNS-rebinding Host check, cross-site Origin CSRF rejection, and Bearer token authentication.
+pub(crate) fn validate_bridge_request(
+    headers: &[(String, String)],
+    require_auth: bool,
+    expected_token: &str,
+) -> Result<(), (u16, Value)> {
+    let mut auth_header: Option<&str> = None;
+    for (k, v) in headers {
+        let key = k.to_ascii_lowercase();
+        if key == "host" && !is_loopback_host(v) {
+            return Err((
+                403,
+                json!({ "status": "error", "message": "Forbidden Host header (loopback only)" }),
+            ));
+        }
+        if key == "origin" && !is_allowed_origin(v) {
+            return Err((
+                403,
+                json!({ "status": "error", "message": "Forbidden cross-origin request" }),
+            ));
+        }
+        if key == "authorization" {
+            auth_header = Some(v.as_str());
+        }
+    }
+
+    if require_auth {
+        let provided = auth_header
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
+            .map(str::trim);
+        match provided {
+            Some(tok) if !expected_token.is_empty() && constant_time_eq(tok, expected_token) => {}
+            _ => {
+                return Err((
+                    401,
+                    json!({ "status": "error", "message": "Unauthorized: missing or invalid Bearer token" }),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Read HTTP request body with a strict upper bound so oversized payloads cannot exhaust RAM.
+pub(crate) fn read_bounded_body<R: Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<String, (u16, Value)> {
+    let mut buf = Vec::new();
+    reader
+        .take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| (400, json!({ "status": "error", "message": e.to_string() })))?;
+    if buf.len() > max_bytes {
+        return Err((
+            413,
+            json!({ "status": "error", "message": format!("Payload exceeds {max_bytes} byte limit") }),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| {
+        (
+            400,
+            json!({ "status": "error", "message": format!("Invalid UTF-8: {e}") }),
+        )
+    })
+}
 
 /// Recursive JSON merge so partial nested DevelopParams updates (e.g. `{"effects":{"halation":40}}`)
 /// never clobber sibling fields with missing/NaN defaults.
@@ -222,9 +348,7 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
                     );
                 };
                 let intensity = payload["intensity"].as_f64().unwrap_or(100.0) as f32;
-                let sample = load_image(Path::new(&photo.path))
-                    .ok()
-                    .map(|img| resize_fit(&img, 720));
+                let sample = load_cached_preview(state, &photo.id, &photo.path, 720).ok();
                 let res =
                     match apply_any_plugin(plugin_id, &photo.develop, sample.as_ref(), intensity) {
                         Ok(r) => r,
@@ -272,20 +396,36 @@ fn handle_command(app: &AppHandle, state: &AppState, cmd: &Value) -> (u16, Value
                         json!({ "status": "error", "message": "Missing payload.prompt" }),
                     );
                 };
-                let analysis = load_image(Path::new(&photo.path))
+                let analysis = load_cached_preview(state, &photo.id, &photo.path, 640)
                     .ok()
-                    .map(|img| analyze_image(&resize_fit(&img, 640)));
+                    .map(|img| analyze_image(&img));
+                let persisted_llm: Option<tphoto_ai::LlmConfig> = state
+                    .db
+                    .lock()
+                    .ok()
+                    .and_then(|db| db.get_meta("llm_config").ok().flatten())
+                    .and_then(|raw| serde_json::from_str(&raw).ok());
                 let llm_cfg: Option<tphoto_ai::LlmConfig> = payload
                     .get("llm_config")
                     .and_then(|v| serde_json::from_value(v.clone()).ok())
                     .or_else(|| {
-                        if payload["use_llm"].as_bool().unwrap_or(false) {
-                            Some(tphoto_ai::LlmConfig {
-                                enabled: true,
-                                ..tphoto_ai::LlmConfig::default()
-                            })
+                        if let Some(use_llm) = payload["use_llm"].as_bool() {
+                            if use_llm {
+                                Some(persisted_llm.clone().map_or_else(
+                                    || tphoto_ai::LlmConfig {
+                                        enabled: true,
+                                        ..tphoto_ai::LlmConfig::default()
+                                    },
+                                    |mut c| {
+                                        c.enabled = true;
+                                        c
+                                    },
+                                ))
+                            } else {
+                                None
+                            }
                         } else {
-                            None
+                            persisted_llm.filter(|c| c.enabled)
                         }
                     });
                 let suggestion =
@@ -368,15 +508,25 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
             std::thread::spawn(move || {
                 let url = request.url().to_string();
                 let method = request.method().clone();
+                let headers: Vec<(String, String)> = request
+                    .headers()
+                    .iter()
+                    .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                    .collect();
 
-                let (status_code, reply) =
-                    if method == Method::Get && (url == "/health" || url == "/api/mcp/health") {
+                let (status_code, reply) = if method == Method::Get
+                    && (url == "/health" || url == "/api/mcp/health")
+                {
+                    if let Err(err_resp) =
+                        validate_bridge_request(&headers, false, &state_clone.bridge_token)
+                    {
+                        err_resp
+                    } else {
                         let photo_count = state_clone
                             .db
                             .lock()
                             .ok()
-                            .and_then(|db| db.list_photos().ok())
-                            .map(|v| v.len())
+                            .and_then(|db| db.count_photos().ok())
                             .unwrap_or(0);
                         let active_id = state_clone
                             .active_photo_id
@@ -399,22 +549,33 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
                                 "app": "T-Photo",
                                 "version": env!("CARGO_PKG_VERSION"),
                                 "bridge": BRIDGE_ADDR,
+                                "auth_required": true,
                                 "catalog_photos": photo_count,
                                 "active_photo_id": active_id,
                                 "tray_status": tray_status,
                                 "tray_live_rect": tray_live_rect
                             }),
                         )
-                    } else if method == Method::Post && url == "/api/mcp/command" {
-                        let mut body = String::new();
-                        let _ = request.as_reader().read_to_string(&mut body);
-                        match serde_json::from_str::<Value>(&body) {
-                            Ok(cmd) => handle_command(&app_clone, &state_clone, &cmd),
-                            Err(e) => (400, json!({ "status": "error", "message": e.to_string() })),
+                    }
+                } else if method == Method::Post && url == "/api/mcp/command" {
+                    match validate_bridge_request(&headers, true, &state_clone.bridge_token) {
+                        Err(err_resp) => err_resp,
+                        Ok(()) => {
+                            match read_bounded_body(request.as_reader(), MAX_BRIDGE_BODY_BYTES) {
+                                Err(err_resp) => err_resp,
+                                Ok(body) => match serde_json::from_str::<Value>(&body) {
+                                    Ok(cmd) => handle_command(&app_clone, &state_clone, &cmd),
+                                    Err(e) => (
+                                        400,
+                                        json!({ "status": "error", "message": e.to_string() }),
+                                    ),
+                                },
+                            }
                         }
-                    } else {
-                        (404, json!({ "status": "not_found", "path": url }))
-                    };
+                    }
+                } else {
+                    (404, json!({ "status": "not_found", "path": url }))
+                };
 
                 let json_str = reply.to_string();
                 let mut resp =
@@ -430,8 +591,9 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
 
 #[cfg(test)]
 mod tests {
-    use super::deep_merge_json;
+    use super::{deep_merge_json, read_bounded_body, validate_bridge_request};
     use serde_json::json;
+    use std::io::Cursor;
     use tphoto_engine::DevelopParams;
 
     #[test]
@@ -450,5 +612,70 @@ mod tests {
         assert!((merged.effects.grain_size - 25.0).abs() < 1e-4);
         assert!((merged.detail.sharpen_amount - 72.0).abs() < 1e-4);
         assert!((merged.detail.sharpen_radius - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn bridge_security_enforces_bearer_origin_host_and_body_cap() {
+        let tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+        // Missing Bearer -> 401
+        let err = validate_bridge_request(&[("Host".into(), "127.0.0.1:37421".into())], true, tok)
+            .expect_err("missing token");
+        assert_eq!(err.0, 401);
+
+        // Wrong Bearer -> 401
+        let err = validate_bridge_request(
+            &[
+                ("Host".into(), "127.0.0.1:37421".into()),
+                ("Authorization".into(), "Bearer wrong".into()),
+            ],
+            true,
+            tok,
+        )
+        .expect_err("wrong token");
+        assert_eq!(err.0, 401);
+
+        // Cross-site Origin -> 403
+        let err = validate_bridge_request(
+            &[
+                ("Host".into(), "127.0.0.1:37421".into()),
+                ("Origin".into(), "https://evil.example".into()),
+                ("Authorization".into(), format!("Bearer {tok}")),
+            ],
+            true,
+            tok,
+        )
+        .expect_err("cross origin");
+        assert_eq!(err.0, 403);
+
+        // DNS-rebinding Host -> 403
+        let err = validate_bridge_request(
+            &[
+                ("Host".into(), "rebind.evil.com:37421".into()),
+                ("Authorization".into(), format!("Bearer {tok}")),
+            ],
+            true,
+            tok,
+        )
+        .expect_err("bad host");
+        assert_eq!(err.0, 403);
+
+        // Valid loopback + Bearer -> Ok
+        assert!(validate_bridge_request(
+            &[
+                ("Host".into(), "127.0.0.1:37421".into()),
+                ("Authorization".into(), format!("Bearer {tok}")),
+            ],
+            true,
+            tok,
+        )
+        .is_ok());
+
+        // Body cap -> 413
+        let big = vec![b'a'; 128];
+        let err = read_bounded_body(Cursor::new(big), 64).expect_err("oversized body");
+        assert_eq!(err.0, 413);
+        let ok = read_bounded_body(Cursor::new(b"{\"ok\":true}"), 64).expect("bounded ok");
+        assert_eq!(ok, "{\"ok\":true}");
     }
 }

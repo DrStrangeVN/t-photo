@@ -15,12 +15,61 @@ use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, PhysicalPosition, WindowEvent};
 
+/// Bounded LRU cache for decoded preview images (prevents thundering clear & RAM spikes).
+pub struct LruPreviewCache {
+    capacity: usize,
+    tick: u64,
+    entries: HashMap<String, (u64, RgbImage)>,
+}
+
+impl LruPreviewCache {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(4),
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<RgbImage> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if let Some(slot) = self.entries.get_mut(key) {
+            slot.0 = t;
+            Some(slot.1.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn insert(&mut self, key: String, img: RgbImage) {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.capacity {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (stamp, _))| *stamp)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.entries.insert(key, (t, img));
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.entries.remove(key);
+    }
+}
+
 pub struct AppState {
     pub db: Mutex<CatalogDb>,
-    pub preview_cache: Mutex<HashMap<String, RgbImage>>,
+    pub preview_cache: Mutex<LruPreviewCache>,
     pub active_photo_id: Mutex<Option<String>>,
     pub tray_status: Mutex<String>,
     pub data_dir: PathBuf,
+    pub bridge_token: String,
 }
 
 fn default_data_dir() -> PathBuf {
@@ -82,12 +131,14 @@ pub fn run() {
         }
     };
 
+    let bridge_token = bridge::load_or_create_bridge_token(&data_dir);
     let state = Arc::new(AppState {
         db: Mutex::new(db),
-        preview_cache: Mutex::new(HashMap::new()),
+        preview_cache: Mutex::new(LruPreviewCache::new(48)),
         active_photo_id: Mutex::new(None),
         tray_status: Mutex::new("initializing".to_string()),
         data_dir,
+        bridge_token,
     });
 
     let app_result = tauri::Builder::default()
@@ -257,6 +308,8 @@ pub fn run() {
             commands::export_single_photo,
             commands::batch_export_photos,
             commands::get_mcp_hub_info,
+            commands::get_app_setting,
+            commands::set_app_setting,
             commands::sync_appearance_across_windows,
             commands::open_main_window,
             commands::trigger_quick_action_from_popover,

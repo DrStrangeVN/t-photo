@@ -8,15 +8,15 @@ use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskShape
 use image::{imageops::FilterType, Rgb, RgbImage};
 use rayon::prelude::*;
 
-/// Fast deterministic hash for photographic film grain (zero rand crate overhead).
+/// Fast deterministic 32-bit hash for photographic film grain (matches GLSL ES 3.00 `grainNoise` bit-for-bit).
 #[inline]
-fn grain_noise(x: u32, y: u32, size: f32) -> f32 {
-    let scale = (0.35 + (size / 100.0) * 1.8).max(0.25);
-    let gx = (x as f32 / scale) as u32;
-    let gy = (y as f32 / scale) as u32;
-    let mut n = gx.wrapping_mul(374_761_393) ^ gy.wrapping_mul(668_265_263);
-    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177);
-    let u = ((n ^ (n >> 16)) & 0xFFFF) as f32 / 65535.0;
+fn grain_noise(x: u32, y: u32, size: f32, res_scale: f32) -> f32 {
+    let scale = ((0.35 + (size / 100.0) * 1.8) * res_scale).max(0.25);
+    let gx = (x as f32 / scale).floor() as u32;
+    let gy = (y as f32 / scale).floor() as u32;
+    let mut n = gx.wrapping_mul(374_761_393u32) ^ gy.wrapping_mul(668_265_263u32);
+    n = (n ^ (n >> 13)).wrapping_mul(1_274_126_177u32);
+    let u = ((n ^ (n >> 16)) & 0xFFFFu32) as f32 / 65535.0;
     (u - 0.5) * 2.0
 }
 
@@ -401,64 +401,87 @@ fn evaluate_mask_weight(mask: &LocalMask, nx: f32, ny: f32, r: f32, g: f32, b: f
     directed * (mask.opacity / 100.0).clamp(0.0, 1.0)
 }
 
-/// Fast separable box blur (3-pass approximates true Gaussian in O(N) time regardless of radius!).
-fn fast_gaussian_blur(
+/// Exact 9-tap separable Gaussian blur with linear tap interpolation matching GLSL `BLUR_FRAG_SRC`
+/// bit-for-bit in O(W * H * passes) constant time regardless of radius!
+fn separable_gaussian_blur(
     buf: &[[f32; 3]],
     width: usize,
     height: usize,
-    radius: usize,
+    radius_px: f32,
+    passes: usize,
 ) -> Vec<[f32; 3]> {
-    if radius == 0 || width == 0 || height == 0 {
+    if radius_px <= 1e-4 || passes == 0 || width == 0 || height == 0 {
         return buf.to_vec();
     }
-    let r = radius.min(width.max(height));
+    const W: [f32; 5] = [0.22702703, 0.19459459, 0.12162162, 0.05405405, 0.01621622];
+    let step_scale = (radius_px / 4.0).max(0.5);
+    let max_x = (width - 1) as f32;
+    let max_y = (height - 1) as f32;
+
     let mut cur = buf.to_vec();
     let mut tmp = vec![[0.0f32; 3]; width * height];
 
-    for _ in 0..2 {
-        // Horizontal pass (parallel per row)
+    for _ in 0..passes {
+        // Horizontal 9-tap pass with linear sampling + CLAMP_TO_EDGE (exact WebGL2 texel center parity)
         tmp.par_chunks_mut(width)
             .enumerate()
             .for_each(|(y, out_row)| {
                 let row = &cur[y * width..(y + 1) * width];
-                let mut sum = [0.0f32; 3];
-                let win = (2 * r + 1) as f32;
-                for dx in -(r as isize)..=(r as isize) {
-                    let sx = dx.clamp(0, (width - 1) as isize) as usize;
-                    sum[0] += row[sx][0];
-                    sum[1] += row[sx][1];
-                    sum[2] += row[sx][2];
-                }
                 for (x, dst) in out_row.iter_mut().enumerate().take(width) {
-                    *dst = [sum[0] / win, sum[1] / win, sum[2] / win];
-                    let old_x = (x as isize - r as isize).clamp(0, (width - 1) as isize) as usize;
-                    let new_x =
-                        (x as isize + r as isize + 1).clamp(0, (width - 1) as isize) as usize;
-                    sum[0] += row[new_x][0] - row[old_x][0];
-                    sum[1] += row[new_x][1] - row[old_x][1];
-                    sum[2] += row[new_x][2] - row[old_x][2];
+                    let xf = x as f32;
+                    let c0 = row[x];
+                    let mut r = c0[0] * W[0];
+                    let mut g = c0[1] * W[0];
+                    let mut b = c0[2] * W[0];
+                    for (tap, &wt) in W.iter().enumerate().skip(1) {
+                        let off = tap as f32 * step_scale;
+                        for sx in [(xf + off).clamp(0.0, max_x), (xf - off).clamp(0.0, max_x)] {
+                            let i0 = sx.floor() as usize;
+                            let i1 = (i0 + 1).min(width - 1);
+                            let frac = sx - i0 as f32;
+                            let p0 = row[i0];
+                            let p1 = row[i1];
+                            r += (p0[0] + (p1[0] - p0[0]) * frac) * wt;
+                            g += (p0[1] + (p1[1] - p0[1]) * frac) * wt;
+                            b += (p0[2] + (p1[2] - p0[2]) * frac) * wt;
+                        }
+                    }
+                    *dst = [r, g, b];
                 }
             });
 
-        // Vertical pass (parallel per column slice via transposed chunks)
+        // Vertical 9-tap pass with linear sampling + CLAMP_TO_EDGE
         let src = &tmp;
         cur.par_chunks_mut(width)
             .enumerate()
             .for_each(|(y, out_row)| {
-                let y0 = y.saturating_sub(r);
-                let y1 = (y + r).min(height - 1);
-                let inv = 1.0 / ((y1 - y0 + 1) as f32);
-                for (x, dst) in out_row.iter_mut().enumerate().take(width) {
-                    let mut s0 = 0.0f32;
-                    let mut s1 = 0.0f32;
-                    let mut s2 = 0.0f32;
-                    for sy in y0..=y1 {
-                        let p = src[sy * width + x];
-                        s0 += p[0];
-                        s1 += p[1];
-                        s2 += p[2];
+                let yf = y as f32;
+                let mut tap_y: [(usize, usize, f32, f32); 8] = [(0, 0, 0.0, 0.0); 8];
+                let mut k = 0usize;
+                for (tap, &wt) in W.iter().enumerate().skip(1) {
+                    let off = tap as f32 * step_scale;
+                    for sy in [(yf + off).clamp(0.0, max_y), (yf - off).clamp(0.0, max_y)] {
+                        let y0 = sy.floor() as usize;
+                        let y1 = (y0 + 1).min(height - 1);
+                        let frac = sy - y0 as f32;
+                        tap_y[k] = (y0 * width, y1 * width, frac, wt);
+                        k += 1;
                     }
-                    *dst = [s0 * inv, s1 * inv, s2 * inv];
+                }
+                let center_row = &src[y * width..(y + 1) * width];
+                for (x, dst) in out_row.iter_mut().enumerate().take(width) {
+                    let c0 = center_row[x];
+                    let mut r = c0[0] * W[0];
+                    let mut g = c0[1] * W[0];
+                    let mut b = c0[2] * W[0];
+                    for &(row0, row1, frac, wt) in &tap_y {
+                        let p0 = src[row0 + x];
+                        let p1 = src[row1 + x];
+                        r += (p0[0] + (p1[0] - p0[0]) * frac) * wt;
+                        g += (p0[1] + (p1[1] - p0[1]) * frac) * wt;
+                        b += (p0[2] + (p1[2] - p0[2]) * frac) * wt;
+                    }
+                    *dst = [r, g, b];
                 }
             });
     }
@@ -619,8 +642,8 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         let base = idx * 3;
         let x = idx % width;
         let y = idx / width;
-        let nx = x as f32 / (width.max(1) as f32);
-        let ny = y as f32 / (height.max(1) as f32);
+        let nx = (x as f32 + 0.5) / (width.max(1) as f32);
+        let ny = (y as f32 + 0.5) / (height.max(1) as f32);
 
         let src_rgb = [
             raw[base] as f32 / 255.0,
@@ -709,14 +732,16 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         *dst = [r, g, b];
     });
 
+    let min_dim = width.min(height) as f32;
+
     // Stage 2: Edge-Preserving Noise Reduction, Portrait Skin Smooth & Chromatic Aberration Defringe
     if params.detail.noise_luminance > 1e-3
         || params.detail.noise_color > 1e-3
         || params.detail.skin_smooth > 1e-3
         || params.effects.chromatic_fix > 1e-3
     {
-        let smooth_r = ((width.min(height) as f32 * 0.004).round() as usize).clamp(1, 5);
-        let blurred = fast_gaussian_blur(&work, width, height, smooth_r);
+        let smooth_r = (min_dim * 0.004).clamp(1.0, 12.0);
+        let blurred = separable_gaussian_blur(&work, width, height, smooth_r, 1);
         let nl = (params.detail.noise_luminance / 100.0).clamp(0.0, 1.0);
         let nc = (params.detail.noise_color / 100.0).clamp(0.0, 1.0);
         let sk = (params.detail.skin_smooth / 100.0).clamp(0.0, 1.0);
@@ -724,7 +749,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
 
         work.par_iter_mut().enumerate().for_each(|(i, p)| {
             let bp = blurred[i];
-            let l_orig = luminance(p[0], p[1], p[2]);
+            let mut l_orig = luminance(p[0], p[1], p[2]);
             let l_blur = luminance(bp[0], bp[1], bp[2]);
             let edge = (l_orig - l_blur).abs();
             // Edge-preserving bilateral weight (keeps sharp edges intact!)
@@ -744,6 +769,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                     p[0] += (tr - p[0]) * w;
                     p[1] += (tg - p[1]) * w;
                     p[2] += (tb - p[2]) * w;
+                    l_orig = luminance(p[0], p[1], p[2]);
                 }
             }
 
@@ -791,16 +817,16 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
 
     if need_clarity || need_texture || need_sharpen {
         if need_clarity {
-            let rad = ((width.min(height) as f32 * 0.014).round() as usize).clamp(3, 18);
-            let low = fast_gaussian_blur(&work, width, height, rad);
+            let rad = (min_dim * 0.014).clamp(2.5, 48.0);
+            let low = separable_gaussian_blur(&work, width, height, rad, 2);
             let global_amt = (params.clarity / 100.0) * 0.62;
             work.par_iter_mut().enumerate().for_each(|(i, p)| {
                 let mut total_clarity = global_amt;
                 if has_mask_clarity {
                     let x = i % width;
                     let y = i / width;
-                    let nx = x as f32 / (width.max(1) as f32);
-                    let ny = y as f32 / (height.max(1) as f32);
+                    let nx = (x as f32 + 0.5) / (width.max(1) as f32);
+                    let ny = (y as f32 + 0.5) / (height.max(1) as f32);
                     for mask in &active_masks {
                         if mask.clarity.abs() > 1e-3 {
                             let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
@@ -820,9 +846,11 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         }
 
         if need_texture || need_sharpen {
-            let rad =
-                ((params.detail.sharpen_radius.clamp(0.5, 3.0) * 1.6).round() as usize).clamp(1, 5);
-            let fine_blur = fast_gaussian_blur(&work, width, height, rad);
+            let rad = (params.detail.sharpen_radius.clamp(0.5, 3.0)
+                * 1.6
+                * (min_dim / 900.0).clamp(0.75, 4.0))
+            .clamp(0.8, 14.0);
+            let fine_blur = separable_gaussian_blur(&work, width, height, rad, 1);
             let tex_amt = (params.texture / 100.0) * 0.45;
             let detail_factor =
                 0.65 + (params.detail.sharpen_detail / 100.0).clamp(0.0, 1.0) * 0.70;
@@ -837,8 +865,8 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                 if has_mask_sharpness {
                     let x = i % width;
                     let y = i / width;
-                    let nx = x as f32 / (width.max(1) as f32);
-                    let ny = y as f32 / (height.max(1) as f32);
+                    let nx = (x as f32 + 0.5) / (width.max(1) as f32);
+                    let ny = (y as f32 + 0.5) / (height.max(1) as f32);
                     for mask in &active_masks {
                         if mask.sharpness.abs() > 1e-3 {
                             let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
@@ -857,7 +885,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
 
     // Stage 4: 35mm Optical Halation & Orton Dream Glow (Beats Lightroom!)
     if params.effects.halation > 1e-3 || params.effects.orton_glow > 1e-3 {
-        let glow_rad = ((width.min(height) as f32 * 0.016).round() as usize).clamp(4, 22);
+        let glow_rad = (min_dim * 0.016).clamp(3.0, 56.0);
         let hal = params.effects.halation / 100.0;
         let ort = params.effects.orton_glow / 100.0;
 
@@ -871,7 +899,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                     [p[0] * k, p[1] * k * 0.42, p[2] * k * 0.12]
                 })
                 .collect();
-            let bloom = fast_gaussian_blur(&highlights, width, height, glow_rad);
+            let bloom = separable_gaussian_blur(&highlights, width, height, glow_rad, 2);
             work.par_iter_mut().enumerate().for_each(|(i, p)| {
                 // Screen-blend halation scatter
                 let s = hal * 0.75;
@@ -885,7 +913,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         }
 
         if ort > 1e-4 {
-            let bloom = fast_gaussian_blur(&work, width, height, glow_rad);
+            let bloom = separable_gaussian_blur(&work, width, height, glow_rad, 2);
             let s = ort * 0.55;
             work.par_iter_mut().enumerate().for_each(|(i, p)| {
                 let bp = bloom[i];
@@ -899,7 +927,7 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         }
     }
 
-    // Stage 5: Post-Crop Vignette (with Roundness) + Photographic Film Grain (with Roughness) + Encode u8 RGB
+    // Stage 5: Post-Crop Vignette (with Roundness) + Resolution-Normalized Film Grain (with Roughness) + Encode u8 RGB
     let vig_amt = params.effects.vignette_amount / 100.0;
     let vig_mid = (params.effects.vignette_midpoint / 100.0).clamp(0.05, 1.0);
     let vig_round = (params.effects.vignette_roundness / 100.0).clamp(-1.0, 1.0);
@@ -907,18 +935,19 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
     let grain_amt = params.effects.grain_amount / 100.0;
     let grain_size = params.effects.grain_size;
     let grain_rough = (params.effects.grain_roughness / 100.0).clamp(0.0, 1.0);
+    let grain_res_scale = (min_dim / 1200.0).clamp(0.25, 8.0);
 
     let mut out_raw = vec![0u8; pixel_count * 3];
     out_raw
         .par_chunks_mut(width * 3)
         .enumerate()
         .for_each(|(y, out_row)| {
-            let ny = (y as f32 / (height.max(1) as f32)) * 2.0 - 1.0;
+            let ny = ((y as f32 + 0.5) / (height.max(1) as f32)) * 2.0 - 1.0;
             for x in 0..width {
                 let mut p = work[y * width + x];
 
                 if vig_amt.abs() > 1e-4 {
-                    let nx = (x as f32 / (width.max(1) as f32)) * 2.0 - 1.0;
+                    let nx = ((x as f32 + 0.5) / (width.max(1) as f32)) * 2.0 - 1.0;
                     let dist = if vig_round.abs() <= 1e-4 {
                         (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2
                     } else {
@@ -927,7 +956,8 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                         } else {
                             2.0 - vig_round * 0.75
                         };
-                        let lp = (nx.abs().powf(p_exp) + ny.abs().powf(p_exp)).powf(1.0 / p_exp);
+                        let lp = (nx.abs().max(1e-5).powf(p_exp) + ny.abs().max(1e-5).powf(p_exp))
+                            .powf(1.0 / p_exp);
                         lp / std::f32::consts::SQRT_2
                     };
                     let start = vig_mid * 0.72;
@@ -950,8 +980,9 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
                     let l = luminance(p[0], p[1], p[2]);
                     // Real silver halide grain peaks in midtones and tapers in pure blacks/whites
                     let mid_w = 1.0 - (2.0 * l - 1.0).powi(2);
-                    let fine_n = grain_noise(x as u32, y as u32, grain_size);
-                    let coarse_n = grain_noise(x as u32, y as u32, grain_size * 2.35);
+                    let fine_n = grain_noise(x as u32, y as u32, grain_size, grain_res_scale);
+                    let coarse_n =
+                        grain_noise(x as u32, y as u32, grain_size * 2.35, grain_res_scale);
                     let shaped_n = (fine_n * (1.0 - grain_rough * 0.55)
                         + coarse_n * (grain_rough * 0.75))
                         * (0.75 + grain_rough * 0.50);

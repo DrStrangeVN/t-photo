@@ -113,6 +113,48 @@ fn apply_exif_orientation(img: RgbImage, orientation: u32) -> RgbImage {
     }
 }
 
+/// Fast header-only dimension probe with EXIF orientation swap (zero full-pixel decode).
+pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if let Ok((w, h)) = image::image_dimensions(path) {
+        let orient = read_exif_orientation(path);
+        return if matches!(orient, 5..=8) {
+            Some((h, w))
+        } else {
+            Some((w, h))
+        };
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(out) = Command::new("/usr/bin/sips")
+            .args(["-g", "pixelWidth", "-g", "pixelHeight"])
+            .arg(path)
+            .output()
+        {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let mut w = None;
+                let mut h = None;
+                for line in text.lines() {
+                    let trimmed = line.trim();
+                    if let Some(val) = trimmed.strip_prefix("pixelWidth:") {
+                        w = val.trim().parse::<u32>().ok();
+                    } else if let Some(val) = trimmed.strip_prefix("pixelHeight:") {
+                        h = val.trim().parse::<u32>().ok();
+                    }
+                }
+                if let (Some(width), Some(height)) = (w, h) {
+                    if width > 0 && height > 0 {
+                        return Some((width, height));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 /// Load any standard image OR macOS Camera RAW / HEIC / AVIF via Apple ImageIO (`sips`) fallback.
 pub fn load_image(path: &Path) -> Result<RgbImage> {
     if let Ok(dyn_img) = image::open(path) {

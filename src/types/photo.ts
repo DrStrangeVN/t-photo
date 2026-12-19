@@ -218,6 +218,7 @@ export interface LutTexturePayload {
   title: string;
   size: number;
   rgb_u8: number[];
+  rgb_f32?: number[];
 }
 
 export interface PluginInfo {

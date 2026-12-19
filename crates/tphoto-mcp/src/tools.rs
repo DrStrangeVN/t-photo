@@ -13,6 +13,72 @@ use tphoto_presets::{
     builtin_presets, export_xmp_preset, find_builtin_preset, load_lrtemplate_file, load_xmp_file,
 };
 
+fn resolve_tphoto_data_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(custom) = std::env::var("TPHOTO_DATA_DIR") {
+        let p = PathBuf::from(custom);
+        if !p.as_os_str().is_empty() {
+            dirs.push(p);
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(PathBuf::from(home).join("Library/Application Support/T-Photo"));
+    }
+    if let Ok(user) = std::env::var("USER") {
+        let real_mac = PathBuf::from("/Users")
+            .join(user)
+            .join("Library/Application Support/T-Photo");
+        if !dirs.iter().any(|d| d == &real_mac) {
+            dirs.push(real_mac);
+        }
+    }
+    dirs
+}
+
+fn read_bridge_token() -> Option<String> {
+    if let Ok(env_tok) = std::env::var("TPHOTO_BRIDGE_TOKEN") {
+        let trimmed = env_tok.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    for dir in resolve_tphoto_data_dirs() {
+        let tok_path = dir.join("bridge.token");
+        if let Ok(raw) = fs::read_to_string(&tok_path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn load_persisted_llm_config() -> Option<tphoto_ai::LlmConfig> {
+    for dir in resolve_tphoto_data_dirs() {
+        let db_path = dir.join("catalog.sqlite3");
+        if !db_path.exists() {
+            continue;
+        }
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ) {
+            let val: Result<String, _> = conn.query_row(
+                "SELECT value FROM app_meta WHERE key = 'llm_config'",
+                [],
+                |r| r.get(0),
+            );
+            if let Ok(json_str) = val {
+                if let Ok(cfg) = serde_json::from_str::<tphoto_ai::LlmConfig>(&json_str) {
+                    return Some(cfg);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn tool_definitions() -> Value {
     json!([
         {
@@ -415,8 +481,31 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
 
             let img = load_image(Path::new(input_path)).map_err(|e| e.to_string())?;
             let analysis = analyze_image(&img);
-            let suggestion =
-                direct_photo_edit(prompt, &DevelopParams::default(), Some(&analysis), None);
+            let persisted_cfg = load_persisted_llm_config();
+            let llm_cfg = if let Some(explicit) = args.get("use_llm").and_then(|v| v.as_bool()) {
+                if explicit {
+                    Some(persisted_cfg.map_or_else(
+                        || tphoto_ai::LlmConfig {
+                            enabled: true,
+                            ..tphoto_ai::LlmConfig::default()
+                        },
+                        |mut c| {
+                            c.enabled = true;
+                            c
+                        },
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                persisted_cfg.filter(|c| c.enabled)
+            };
+            let suggestion = direct_photo_edit(
+                prompt,
+                &DevelopParams::default(),
+                Some(&analysis),
+                llm_cfg.as_ref(),
+            );
             let out_img = process_image(&img, &suggestion.params).map_err(|e| e.to_string())?;
             let out_p = Path::new(output_path);
             export_image(
@@ -596,14 +685,16 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let action = args["action"].as_str().ok_or("Missing action")?;
             let payload = args.get("payload").cloned().unwrap_or_else(|| json!({}));
             let body = json!({ "action": action, "payload": payload });
-            let resp = ureq::post("http://127.0.0.1:37421/api/mcp/command")
-                .timeout(std::time::Duration::from_secs(5))
-                .send_json(body)
-                .map_err(|e| {
-                    format!(
-                        "T-Photo Studio live bridge unreachable on 127.0.0.1:37421 (launch T-Photo.app first): {e}"
-                    )
-                })?;
+            let mut req = ureq::post("http://127.0.0.1:37421/api/mcp/command")
+                .timeout(std::time::Duration::from_secs(10));
+            if let Some(tok) = read_bridge_token() {
+                req = req.set("Authorization", &format!("Bearer {tok}"));
+            }
+            let resp = req.send_json(body).map_err(|e| {
+                format!(
+                    "T-Photo Studio live bridge unreachable or unauthorized on 127.0.0.1:37421 (launch T-Photo.app first): {e}"
+                )
+            })?;
             resp.into_json::<Value>().map_err(|e| e.to_string())
         }
         _ => Err(format!("Unknown MCP tool: {name}")),

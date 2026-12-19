@@ -10,5 +10,6 @@ mod tests;
 pub use director::{interpret_prompt_locally, AiEditSuggestion};
 pub use llm_bridge::{
     derive_models_url, direct_photo_edit, discover_llm_models, normalize_completions_url,
-    test_llm_bridge, LlmConfig, LlmDiscoveryResult, LlmTestResult,
+    sanitize_recommended_preset_ids, test_llm_bridge, LlmConfig, LlmDiscoveryResult, LlmTestResult,
+    CURATED_LLM_PRESET_IDS,
 };
