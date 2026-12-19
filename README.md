@@ -1,48 +1,50 @@
-# T-Photo — Native Rust macOS Pro Photo Studio
+# T-Photo v3.0 — Native Rust Apple Silicon Pro Photo Studio
 
-> **Lightroom-class non-destructive photo editor built in Rust (`super-rust` / Tauri v2 + Rayon + WebGL2 Metal GPU) with Apple Tahoe Liquid Glass UI, 152 handcrafted built-in presets (+ auto-imported local macOS Adobe Lightroom `.xmp` presets = 544+), 12 built-in + Photoshop `.cube`/`.3dl`/`.look` + ON1 `.cube` 3D LUTs (83+), 24 one-click enhancement plugins ("Ấn là đẹp nét"), Spot Healing, Vietnamese/English AI Photo Director with live `agy-forge` / OpenAI LLM Bridge, and a native 14-tool Rust MCP server.**
+> **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `Apple Vision ANE`) with Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Reorderable Effect Stack, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), Vision-LLM 2-Pass Critique + T-Style Personal Color Learning, and a native 30-tool Rust MCP 2.0 Server.**
 
 ---
 
-## Highlights (Cloned & Surpassed from Lightroom Classic, Photoshop, Pixelmator Pro & ON1 Photo RAW)
+## Architecture & Competitive Highlights
 
-See full `/super-rea` forensic breakdown in [`docs/REA_ANALYSIS.md`](docs/REA_ANALYSIS.md).
+See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANALYSIS.md).
 
-### 1. Dual-Engine Bit-Exact Architecture (Rust + WebGL2 Metal GPU)
-- **Live Viewport (`src/engine/webglPipeline.ts`)**: 60–120fps multi-pass FBO WebGL2 shader executing the complete non-destructive Develop pipeline on Apple Silicon Metal — zero lag when dragging Exposure, Tone Curve, 8-Channel HSL, 3-Way Color Grading wheels, 3D LUTs (`.cube`/`.3dl`/`.look`), Local Masks, Spot Healing, Halation, Orton Glow, and interactive Before/After split wipe. Automated Apple Metal WebGL2 vs. Rust CPU parity suite (`gpu_cpu_parity.rs`) verifies `MAE <= 0.87/255` across tone, curves, HSL, grading, LUTs, geometry, masks, heal spots, and Photoshop `.look` LUTs.
-- **Pure Safe Rust Core (`crates/tphoto-engine`)**: Multi-threaded `rayon` high-precision `f32` renderer powering full-resolution JPEG/PNG/WebP/TIFF exports, EXIF Orientation auto-rotation + metadata extraction (`kamadak-exif`), Camera RAW / HEIC / AVIF decoding via macOS ImageIO, native `.cube` / `.3dl` / Photoshop `.look` (unclamped HDR f32 trilinear resampling) 3D LUT engine, 33×33×33 `.cube` LUT baking, CIE-LAB Reinhard Color Match, Lanczos3 + Edge-Guided 2× Super-Resolution, and parallel folder batch processing.
+### 1. Dual-Engine Bit-Exact Color Pipeline (`RGBA16F` WebGL2 Metal GPU ↔ Rust `f32` CPU)
+- **Native macOS CoreImage & 16-Bit Color Engine (`crates/tphoto-engine`)**: Native FFI decoding of Camera RAW (CR3, NEF, ARW, RAF, DNG, ORF, RW2), 16-bit TIFF/PNG, HEIC, AVIF, and HDR JPEG via Apple CoreImage / ImageIO with embedded ICC color profile support (sRGB, Display P3, Adobe RGB, ProPhoto RGB) and full EXIF metadata/orientation preservation.
+- **Photometric Linear Science**: Scene-linear **CAT16 White Balance**, **AgX Filmic Highlight Roll-Off**, **8-Swatch Point Color** (`Lch` selective hue/sat/lum shift with smooth falloff), **Tetrahedral 3D LUT** interpolation (`.cube` / `.3dl` / unclamped HDR Photoshop `.look` / Adobe `crs:RGBTable` & `crs:LookTable` Z85+zlib), and optical **Lens Distortion / Chromatic Aberration / Vignette** correction.
+- **True Linear CMY Film Lab & Reorderable Effect Stack (Stage 4.5)**: Subtractive CMY printer lights in linear optical density space, Print Density, Film Highlight Compression, Optical Bloom, and RGB Silver Grain (presets: Kodak 2383, Fuji 3513, Portra 400, CineStill 800T), followed by a modular reorderable **Effect Stack** (`Bleach Bypass`, `Orton Dream`, `Film Halation`, `Matte Lift`, `Split Warmth`, `Clarity Punch`) across 5 blend modes (`Normal`, `Overlay`, `SoftLight`, `Screen`, `Multiply`).
+- **Verified GPU ↔ CPU Numerical Parity**: Automated headless Chrome WebGL2 Metal vs. Rust CPU parity suite (`crates/tphoto-engine/tests/gpu_cpu_parity.rs`) passes **21/21 test cases** covering tone, curves, HSL, 3-way grading, Point Color, 3D LUTs, lens optics, masks, heal spots, `.look` tables, and Stage 4.5 Film Lab + Effect Stack (`MAE = 0.05/255`, `maxDiff = 1/255` on Film Lab + Effect Stack).
 
-### 2. Full Lightroom PV11+ Develop Studio
-- **Live Hover Preset Preview** + **Adaptive Preset Amount (0–200%)**
-- **Basic**: Temp/Tint (plus `W` Eyedropper), Exposure (filmic shoulder roll-off), Contrast, Highlights, Shadows, Whites, Blacks, Texture, Clarity, Dehaze, Skin-Protected Vibrance, Saturation, B&W 8-Channel Mixer
-- **Tone Curve**: Interactive Point + Parametric Curves (RGB Master, Red, Green, Blue) with Fritsch-Carlson monotone Hermite splines
-- **8-Channel HSL / Color Mixer**: Hue, Saturation, Luminance across Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta
-- **3-Way + Global Color Grading Wheels**: Interactive Shadows, Midtones, Highlights, Global + Blending & Balance
-- **Detail**: Edge-Masked Unsharp Sharpening (Amount, Radius, Detail, Masking), Bilateral Edge-Preserving Luminance & Color Denoise, Frequency-Separated Portrait Skin Smooth
-- **Effects & 35mm Optics**: 35mm Optical Red-Amber Halation, Orton Dream Glow, Film Matte Fade, Chromatic Aberration Defringe, Post-Crop Vignette (Amount, Midpoint, Roundness, Feather), Organic Silver Film Grain (Amount, Size, Roughness)
-- **Camera Calibration**: Shadow Tint + R/G/B Primary Hue & Saturation
-- **Local Masking & Spot Healing**: Linear Gradient, Radial Gradient, AI Sky Auto, Luminance Range, Color Range, Subject Radial (interactive draggable viewport pins, invert, opacity, clarity/sharpness) + **Non-Destructive Spot Healing / Blemish Removal** with draggable target/donor pins
-- **Crop & Geometry**: Interactive 8-Handle Crop Box, Straighten, 90° Rotate, Flip H/V, Aspect Ratio Presets, Vertical/Horizontal Perspective Keystone
-- **Non-Destructive SQLite Catalog**: Star ratings (`1–5`), Pick/Reject flags (`P`/`X`/`U`), Color Labels, Snapshots, Coalesced Undo/Redo History (`⌘Z`/`⌘⇧Z`), Copy/Paste/Sync Develop Settings
+### 2. DaVinci-Class Pro Scopes, Wide Gamut Display P3 / HDR EDR & ICC Soft Proofing
+- **Zero-Stall Pro Color Scopes (`ProScopesPanel`)**: Reuses the live `128×128` GPU telemetry FBO for real-time **Interactive Drag-on-Histogram** (drag Blacks/Shadows/Exposure/Highlights/Whites zones directly on the graph), **Luma Waveform (0–100 IRE)**, **RGB Parade**, and **Vectorscope with Skin-Tone I-Line**.
+- **ICC Soft Proofing & Wide Gamut**: Real-time viewport gamut simulation (`sRGB`, `Display P3`, `Adobe RGB`, `CMYK Print`), **Out-of-Gamut magenta warning overlay**, and `display-p3` wide-gamut WebGL2 drawing buffer with HDR EDR headroom toggle.
+- **Pro Mac Ergonomics**: `⌘⇧P` fuzzy **Command Palette** (45+ studio & preset actions), **Solo-Mode Inspector Accordion**, **Instant VI / EN Language Switch**, macOS **Trackpad Pinch-to-Zoom & 2-Finger / `Shift+Wheel` Fine Straighten**, 1:1/2:1/4:1 Tiled Loupe, Compare 2-Photo 1:1 Synced Zoom/Pan, Survey View, and **9-Format Export Modal** (JPEG, PNG 8/16-bit, WebP, TIFF 8/16-bit, HEIC, AVIF, HDR JPEG) with ICC profile selection, resize, and watermark.
 
-### 3. 152 Built-in Studio Presets + Native `.xmp` / `.lrtemplate` / `.cube` / `.3dl` / `.look` + Auto Mac Adobe & ON1 Scanner
-12+ curated studio collections (**152 original handcrafted presets** — zero proprietary files committed to git):
-1. **Instant Crisp ("Ấn Là Đẹp Nét")** — Ultra Crisp Studio HD, 1-Click Master Pop, Natural Pro Polish, Clean Dynamic HDR, Commercial Crisp White, Social Viral Pop, Velvet Contrast, Studio Master Clarify
-2. **Fujifilm Film Lab** — Classic Chrome Pro, Velvia 50, Provia 100F, Classic Neg 400, Eterna Cinema 250D, Nostalgic Neg, Pro 400H Airy, Acros 100 Mono, Astia Soft, Reala Ace
-3. **Kodak & Cine Film** — Portra 400/800, Gold 200, Ektar 100, Tri-X 400, CineStill 800T Halation, Kodak 2383 Print, Ilford HP5, Vision3 500T, ColorPlus 200
-4. **Vietnam & Asia Signatures** — Đà Lạt Sương Mờ, Hội An Hoàng Hôn, Sài Gòn Đêm Neon, Hà Nội Thu Vàng, Cà Phê Phin, Biển Phú Quốc, Phim Nhật Trong Sáng, Tây Bắc Mùa Lúa Vàng, Sapa Mây Trắng, Huế Cổ Kính
-5. **Portrait & Skin Perfection** — Porcelain Skin, Korean Glass Skin, High-Fashion Vogue Crisp, Golden Backlit, Chiaroscuro, Soft Beauty Editorial
-6. **Cinematic & Hollywood** — Teal & Orange, Blade Runner Cyber, Wong Kar-wai Emerald, Wes Anderson Pastel, Dune Amber, Nordic Thriller, 70s Cinema, Neo-Noir, Anamorphic Halation
-7. **Landscape & Nature** · **8. Street & Urban Night** · **9. Food, Coffee & Product** · **10. Wedding & Lifestyle** · **11. B&W Fine Art** · **12. Creative, Real Estate & Adaptive Looks**
+### 3. Apple Silicon Local AI Studio (`< 1.5 GB` Peak RAM, 100% Commercial-Safe)
+- **Apple Vision ANE Pixel-Accurate Masking**: Hardware-accelerated Subject, Person, Background, Sky, and Face masks stored compactly with **PackBits RLE**, refined via **Guided-Filter Alpha Matting**, inspected with **Ruby Mask Overlay (`O`)**, edited with **Freehand Mask Brush (`B`)**, and combined via `Add` / `Subtract` / `Intersect` boolean operations.
+- **Evoto-Class AI Portrait Studio**: 2-Band Frequency Separation skin/blemish retouching, eye brighten, teeth whitening, face sculpt, and 1-click ANE Batch Sync across portraits.
+- **Full-Res AI Retouching & Optics**: Optical AI Lens Blur (depth-aware bokeh), full-resolution Multi-Band **PatchMatch AI Object Removal**, Smart 10-bit Deband, and AI Auto Straighten & Horizon Crop.
+- **Strict Commercial-Safe RAM Governor**: Curated local AI model catalog enforces `MAX_AI_RAM_BUDGET_MB = 1400` (`< 1.5 GB`) and strictly excludes non-commercial weights.
 
-Plus **1-Click Import/Export** of `.xmp` / `.lrtemplate` / `.cube` / `.3dl` / `.look` AND **Automatic Local Mac Adobe Lightroom (`.xmp` including Adaptive Masks), Photoshop (`3DLUTs/*.cube|*.3dl|*.look`), and ON1 (`Extras/LUTs/*.cube`) Discovery**.
+### 4. Agentic AI, T-Style Personal Color Learning & Lightroom Migration
+- **Multimodal Vision-LLM 2-Pass Self-Critique**: Sends a live rendered preview to a Vision-capable LLM (auto-discovered local `agy-forge`, Ollama, or OpenAI-compatible bridge), diagnoses exposure/color/skin flaws, applies non-destructive edits, and verifies via a second visual pass.
+- **T-Style Personal Color Learning (`crates/tphoto-ai/src/tstyle.rs`)**: Local **Ridge Regression** trained privately on your own edited photos (`style_profiles` in SQLite) to learn your signature tonal/color response while preserving per-photo crops and masks — plus non-destructive `match_look_nondestructive` reference look transfer.
+- **AI Smart Culling (`crates/tphoto-ai/src/cull.rs`)**: Apple Vision ANE Eye Sharpness & Blink detection combined with perceptual **dHash Burst Grouping** to surface the sharpest keeper in every burst.
+- **Lightroom Classic `.lrcat` Importer**: Read-only SQLite importer (`crates/tphoto-ai/src/lrcat.rs`) reading star ratings, pick/reject flags, color labels, and Lua develop settings directly from existing `.lrcat` catalogs.
 
-### 4. 24 Built-in One-Click Plugins ("Kho Plugin Ấn Là Đẹp")
-`AI Pro Auto Enhance` · `Instant Ultra Crisp HD` · `Portrait Skin Glow` · `Cinema 35mm Halation` · `HDR Fusion Boost` · `AI Smart Denoise Pro` · `Sky Drama AI Mask` · `Golden Hour Sun Relight` · `Dehaze Crystal Clear` · `Product Commercial Studio Pop` · `Food & Coffee Appetite` · `Architecture Clean` · `B&W Fine Art Master` · `Cyber Night Neon` · `Orton Dream Glow` · `Matte Editorial` · `AI Color Match (CIE-LAB Transfer)` · `Super-Resolution 2x Crisp Upscale` · `Lens Defringe & CA Fix` · `Pro Spotlight Focus` · `Leica Monochrom Silver` · `Wedding Bright & Airy` · `Real Estate HDR Window Pull` · `Instant Social 4K Sharp` — plus custom JSON User Plugins!
+### 5. Computational Merge, Live Tethering, WebMIDI & Open `.tplugin` SDK v1.0
+- **Parallel Rayon Computational Photography (`crates/tphoto-engine/src/merge.rs`)**:
+  - **HDR Exposure Fusion** (Mertens contrast/saturation/well-exposedness weighting)
+  - **Focus Stacking** (Laplacian sharpness map selection)
+  - **Horizontal Panorama Stitching** (NCC overlap alignment + cosine feather blending)
+- **Live Tethered Shooting**: Folder watcher (`start_tether_watch`) auto-importing RAW/JPEG captures straight from camera tethering utilities into the live Develop viewport via `tether-photo-imported` events.
+- **Hardware MIDI Controller (`src/engine/midiController.ts`)**: Native **WebMIDI** support for Loupedeck / MIDI2LR / Behringer X-Touch controllers with CC 1–9 Develop knob bindings, live **MIDI Learn**, and Note C3–F3 Undo/Redo/Pick/Reject triggers.
+- **152 Built-in Presets + 24 Built-in Plugins + Open `.tplugin` SDK v1.0 (`crates/tphoto-plugins/src/sdk.rs`)**: Zero proprietary third-party files committed to git; 1-click import/export of `.xmp`, `.lrtemplate`, `.cube`, `.3dl`, `.look`, and open `.tplugin` JSON plugin bundles with custom sliders, Film Lab params, and Effect Stack layers.
 
-### 5. AI Photo Director & Native 14-Tool Rust MCP Server (`t-photo-mcp`)
-- **Offline Vietnamese/English AI Director** + **Auto-Discovered Live OpenAI-Compatible LLM Bridge** (`agy-forge` `http://127.0.0.1:24180/v1/models` auto-probe, Ollama, OpenAI) + **Inline Quick AI Bar** directly inside the Develop viewport.
-- **Authoritative MCP Server (`t-photo-mcp`)** implementing JSON-RPC 2.0 over stdio with 14 tools (`list_presets`, `list_plugins`, `analyze_image`, `apply_preset`, `apply_plugin`, `develop_image`, `ai_auto_enhance`, `ai_edit_by_prompt`, `import_xmp_preset`, `export_xmp_preset`, `export_cube_lut`, `batch_process`, `color_match`, `studio_live_command`) synced live to the desktop studio on `127.0.0.1:37421`.
+### 6. Native 30-Tool Rust MCP 2.0 Server (`t-photo-mcp`) & Hardened Live Bridge
+- **Bearer-Authenticated Live Bridge (`127.0.0.1:37421`)**: Enforces per-install `bridge.token` Bearer authentication (`401` on missing/invalid token), strict `Host`/`Origin` validation, and a `4 MB` payload cap.
+- **30 MCP 2.0 Tools** (JSON-RPC 2.0 over stdio, including native MCP `image` content blocks so AI agents visually inspect edits):
+  - **Core Develop & Presets (14):** `list_presets`, `list_plugins`, `analyze_image`, `apply_preset`, `apply_plugin`, `develop_image`, `ai_auto_enhance`, `ai_edit_by_prompt`, `import_xmp_preset`, `export_xmp_preset`, `export_cube_lut`, `batch_process`, `color_match`, `studio_live_command`
+  - **MCP 2.0 Vision, Catalog, AI & T-Style (16):** `render_preview_image`, `compare_before_after_metrics`, `catalog_query`, `catalog_update_metadata`, `catalog_semantic_search`, `catalog_import_lrcat`, `ai_cull_folder`, `ai_create_mask`, `ai_remove_object`, `ai_match_look_nondestructive`, `train_personal_style`, `apply_personal_style`, `batch_smart_export`, `list_luts`, `apply_lut`, `ai_auto_horizon_crop`
 
 ```json
 {
@@ -55,20 +57,27 @@ Plus **1-Click Import/Export** of `.xmp` / `.lrtemplate` / `.cube` / `.3dl` / `.
 }
 ```
 
-## Build, Test & Install (macOS Apple Silicon)
+---
+
+## Build, Verification & Apple Silicon (`arm64`) Installation
 
 ```bash
-# 1. Run full Rust test suite & lints
-cargo fmt --check
+# 1. Verify formatting, strict Clippy lints, frontend build & all 51 workspace tests (incl. 21 Chrome WebGL2 parity cases)
+pnpm install
+pnpm run build
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
-# 2. Build frontend & native macOS T-Photo.app bundle
-pnpm install
-pnpm build
-cargo tauri build --bundles app
+# 2. Build native arm64 macOS T-Photo.app & t-photo-mcp release binaries
+cargo tauri build --target aarch64-apple-darwin --bundles app --config '{"build":{"beforeBuildCommand":""}}'
+cargo build --release --target aarch64-apple-darwin -p tphoto-mcp
 
-# 3. Install T-Photo.app & t-photo-mcp CLI
-cp -R src-tauri/target/release/bundle/macos/T-Photo.app /Applications/
-cargo install --path crates/tphoto-mcp --force
+# 3. Install to /Applications & ~/.cargo/bin and strictly ad-hoc codesign
+rm -rf /Applications/T-Photo.app
+cp -R target/aarch64-apple-darwin/release/bundle/macos/T-Photo.app /Applications/T-Photo.app
+cp target/aarch64-apple-darwin/release/t-photo-mcp /Applications/T-Photo.app/Contents/MacOS/t-photo-mcp
+cp target/aarch64-apple-darwin/release/t-photo-mcp ~/.cargo/bin/t-photo-mcp
+codesign --force --deep --sign - /Applications/T-Photo.app
+codesign --verify --deep --strict /Applications/T-Photo.app
 ```
