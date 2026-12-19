@@ -1,9 +1,12 @@
 // language: Rust, file: crates/tphoto-ai/src/llm_bridge.rs, target: macOS aarch64
 use crate::director::{interpret_prompt_locally, AiEditSuggestion};
+use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::time::Instant;
-use tphoto_engine::analysis::ImageAnalysis;
+use tphoto_engine::analysis::{analyze_image, ImageAnalysis};
+use tphoto_engine::io::encode_jpeg_data_url;
 use tphoto_engine::params::{ColorWheel, CurvePoint, DevelopParams, HslChannels};
+use tphoto_engine::pipeline::{process_image, resize_fit};
 
 /// Optional external OpenAI-compatible LLM endpoint (supports local `agy-forge` 127.0.0.1:24180/v1, Ollama, OpenAI).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -12,6 +15,16 @@ pub struct LlmConfig {
     pub api_key: String,
     pub model: String,
     pub enabled: bool,
+    /// Attach a resized 768px JPEG preview as `image_url` so Vision-LLMs see composition, lighting & skin tone.
+    #[serde(default = "default_true")]
+    pub vision_enabled: bool,
+    /// Run a second visual self-critique pass on the rendered preview to fix highlight clipping or cast.
+    #[serde(default)]
+    pub two_pass_critique: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for LlmConfig {
@@ -21,6 +34,8 @@ impl Default for LlmConfig {
             api_key: String::new(),
             model: "auto".to_string(),
             enabled: false,
+            vision_enabled: true,
+            two_pass_critique: false,
         }
     }
 }
@@ -411,10 +426,83 @@ pub fn direct_photo_edit(
     analysis: Option<&ImageAnalysis>,
     llm_cfg: Option<&LlmConfig>,
 ) -> AiEditSuggestion {
+    direct_photo_edit_with_vision(prompt, base, None, analysis, None, llm_cfg)
+}
+
+/// Multimodal Agentic Vision AI Director:
+/// - Pass 1 attaches resized `<= 768px` JPEG `image_url` + Histogram/EXIF telemetry (auto-fallback to text-only if model rejects images).
+/// - Pass 2 (when `cfg.two_pass_critique == true`) renders Pass 1 output on CPU, compares before/after clipping & contrast, and refines via Vision critique!
+pub fn direct_photo_edit_with_vision(
+    prompt: &str,
+    base: &DevelopParams,
+    source_img: Option<&RgbImage>,
+    analysis: Option<&ImageAnalysis>,
+    exif_summary: Option<&str>,
+    llm_cfg: Option<&LlmConfig>,
+) -> AiEditSuggestion {
     if let Some(cfg) = llm_cfg {
         if cfg.enabled && !cfg.endpoint_url.trim().is_empty() {
-            if let Ok(llm_res) = call_openai_compatible(prompt, base, analysis, cfg) {
-                return llm_res;
+            let preview_768 = source_img.map(|im| resize_fit(im, 768));
+            let preview_url = if cfg.vision_enabled {
+                preview_768
+                    .as_ref()
+                    .and_then(|im| encode_jpeg_data_url(im, 82).ok())
+            } else {
+                None
+            };
+
+            let pass1 = call_openai_compatible_multimodal(
+                prompt,
+                base,
+                analysis,
+                exif_summary,
+                preview_url.as_deref(),
+                cfg,
+            )
+            .or_else(|_| {
+                // Automatic graceful fallback if endpoint/model is text-only and rejects image_url
+                call_openai_compatible(prompt, base, analysis, cfg)
+            });
+
+            if let Ok(mut first) = pass1 {
+                if cfg.two_pass_critique {
+                    if let Some(ref src_small) = preview_768 {
+                        if let Ok(rendered) = process_image(src_small, &first.params) {
+                            let after_stats = analyze_image(&rendered);
+                            let after_url = if cfg.vision_enabled {
+                                encode_jpeg_data_url(&rendered, 82).ok()
+                            } else {
+                                None
+                            };
+                            let critique_prompt = format!(
+                                "CRITIQUE PASS 2 for user request: '{prompt}'.\n\
+                                 Post-edit telemetry: mean_luma={:.2}, highlight_clip={:.1}%, shadow_clip={:.1}%, contrast_std={:.2}, sharpness={:.1}.\n\
+                                 Inspect the rendered photo and return ONLY refined JSON adjustments if highlights clip, shadows crush, skin tones look unnatural, or the mood needs polishing; otherwise return a subtle confirmation JSON.",
+                                after_stats.mean_luma,
+                                after_stats.histogram.highlight_clip_pct,
+                                after_stats.histogram.shadow_clip_pct,
+                                after_stats.contrast_std,
+                                after_stats.sharpness_score
+                            );
+                            if let Ok(mut pass2) = call_openai_compatible_multimodal(
+                                &critique_prompt,
+                                &first.params,
+                                Some(&after_stats),
+                                exif_summary,
+                                after_url.as_deref(),
+                                cfg,
+                            ) {
+                                pass2.provider = "vision-llm-2pass".to_string();
+                                pass2.matched_intents.push("2-Pass Critique".to_string());
+                                return pass2;
+                            }
+                        }
+                    }
+                }
+                if preview_url.is_some() {
+                    first.provider = "vision-llm".to_string();
+                }
+                return first;
             }
         }
     }
@@ -466,6 +554,17 @@ fn call_openai_compatible(
     analysis: Option<&ImageAnalysis>,
     cfg: &LlmConfig,
 ) -> Result<AiEditSuggestion, String> {
+    call_openai_compatible_multimodal(prompt, base, analysis, None, None, cfg)
+}
+
+fn call_openai_compatible_multimodal(
+    prompt: &str,
+    base: &DevelopParams,
+    analysis: Option<&ImageAnalysis>,
+    exif_summary: Option<&str>,
+    preview_data_url: Option<&str>,
+    cfg: &LlmConfig,
+) -> Result<AiEditSuggestion, String> {
     let model = resolve_model_id(cfg)
         .ok_or_else(|| "Unable to resolve valid model id from /v1/models".to_string())?;
     let url = normalize_completions_url(&cfg.endpoint_url);
@@ -473,11 +572,23 @@ fn call_openai_compatible(
     let stats_str = analysis
         .map(|a| {
             format!(
-                "Image {}x{}, mean_luma={:.2}, contrast_std={:.2}, dynamic_range={:.2}, sharpness={:.1}, tags={:?}",
-                a.width, a.height, a.mean_luma, a.contrast_std, a.dynamic_range, a.sharpness_score, a.scene_tags
+                "Image {}x{}, mean_luma={:.2}, contrast_std={:.2}, dynamic_range={:.2}, sharpness={:.1}, shadow_clip={:.1}%, highlight_clip={:.1}%, tags={:?}",
+                a.width,
+                a.height,
+                a.mean_luma,
+                a.contrast_std,
+                a.dynamic_range,
+                a.sharpness_score,
+                a.histogram.shadow_clip_pct,
+                a.histogram.highlight_clip_pct,
+                a.scene_tags
             )
         })
         .unwrap_or_else(|| "No image stats".to_string());
+    let exif_line = exif_summary
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("\nEXIF: {s}"))
+        .unwrap_or_default();
 
     let preset_list = CURATED_LLM_PRESET_IDS.join(", ");
     let system_prompt = format!(
@@ -491,12 +602,22 @@ fn call_openai_compatible(
         preset_list
     );
 
+    let user_text = format!("Scene: {stats_str}{exif_line}\nRequest: {prompt}");
+    let user_content = if let Some(img_url) = preview_data_url {
+        serde_json::json!([
+            { "type": "text", "text": user_text },
+            { "type": "image_url", "image_url": { "url": img_url, "detail": "low" } }
+        ])
+    } else {
+        serde_json::json!(user_text)
+    };
+
     let payload = serde_json::json!({
         "model": model,
         "temperature": 0.3,
         "messages": [
             { "role": "system", "content": system_prompt },
-            { "role": "user", "content": format!("Scene: {stats_str}\nRequest: {prompt}") }
+            { "role": "user", "content": user_content }
         ]
     });
 

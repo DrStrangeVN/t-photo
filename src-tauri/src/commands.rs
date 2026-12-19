@@ -2,6 +2,7 @@
 use crate::bridge::BRIDGE_ADDR;
 use crate::catalog_db::{
     resolve_disk_path, CatalogCollection, CatalogPhoto, McpLogEntry, PhotoSnapshot,
+    StyleProfileSummary,
 };
 use crate::AppState;
 use chrono::Utc;
@@ -14,8 +15,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tphoto_ai::{
-    direct_photo_edit, discover_llm_models, test_llm_bridge, AiEditSuggestion, LlmConfig,
-    LlmDiscoveryResult, LlmTestResult, LocalAiMemoryStatus,
+    apply_personal_style, cull_photo_paths, direct_photo_edit_with_vision, discover_llm_models,
+    match_look_nondestructive, parse_lrcat_catalog, test_llm_bridge, train_personal_style,
+    AiEditSuggestion, CullBatchReport, LlmConfig, LlmDiscoveryResult, LlmTestResult,
+    LocalAiMemoryStatus,
 };
 use tphoto_engine::{
     analyze_faces_and_parts, analyze_image, builtin_luts, color_match_lab, compute_auto_enhance,
@@ -737,6 +740,15 @@ pub fn install_custom_plugin(manifest: UserPluginManifest) -> Result<String, Str
     Ok(p.display().to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LrcatImportResult {
+    pub catalog_path: String,
+    pub total_rows: usize,
+    pub imported: usize,
+    pub missing_files: usize,
+    pub photos: Vec<CatalogPhoto>,
+}
+
 #[tauri::command]
 pub fn ai_direct_photo(
     photo_id: Option<String>,
@@ -745,24 +757,297 @@ pub fn ai_direct_photo(
     llm_config: Option<LlmConfig>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<AiEditSuggestion, String> {
-    let analysis = if let Some(pid) = photo_id {
+    let mut source_preview = None;
+    let mut exif_summary: Option<String> = None;
+    if let Some(pid) = photo_id {
         let photo = {
             let db = state.db.lock().map_err(|e| e.to_string())?;
             db.get_photo(&pid)?
         };
-        photo
-            .and_then(|p| load_cached_preview(&state, &p.id, &p.path, 640).ok())
-            .map(|i| analyze_image(&i))
-    } else {
-        None
-    };
+        if let Some(p) = photo {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(ref cam) = p.exif.camera_model {
+                parts.push(cam.clone());
+            }
+            if let Some(ref lens) = p.exif.lens_model {
+                parts.push(lens.clone());
+            }
+            if let Some(ref fl) = p.exif.focal_length {
+                parts.push(fl.clone());
+            }
+            if let Some(ref ap) = p.exif.aperture {
+                parts.push(ap.clone());
+            }
+            if let Some(ref sh) = p.exif.shutter_speed {
+                parts.push(sh.clone());
+            }
+            if let Some(ref iso) = p.exif.iso {
+                parts.push(format!("ISO {iso}"));
+            }
+            if !parts.is_empty() {
+                exif_summary = Some(parts.join(" · "));
+            }
+            source_preview = load_cached_preview(&state, &p.id, &p.path, 768).ok();
+        }
+    }
+    let analysis = source_preview.as_ref().map(analyze_image);
 
-    Ok(direct_photo_edit(
+    Ok(direct_photo_edit_with_vision(
         &prompt,
         &base_params,
+        source_preview.as_ref(),
         analysis.as_ref(),
+        exif_summary.as_deref(),
         llm_config.as_ref(),
     ))
+}
+
+/// Read-only Adobe Lightroom Classic `.lrcat` catalog importer preserving star ratings, flags, color labels, and Develop parameters.
+#[tauri::command]
+pub fn import_lrcat_catalog(
+    lrcat_path: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<LrcatImportResult, String> {
+    let summary = parse_lrcat_catalog(Path::new(&lrcat_path))?;
+    let mut imported_photos = Vec::new();
+
+    for entry in summary.entries {
+        if let Ok(mut photo) = import_single_path(&state, Path::new(&entry.path)) {
+            photo.rating = entry.rating;
+            photo.flag = entry.flag.clone();
+            photo.color_label = entry.color_label.clone();
+            photo.develop = entry.develop.clone();
+            photo.edited = entry.edited;
+            {
+                let db = state.db.lock().map_err(|e| e.to_string())?;
+                let _ = db.update_metadata(
+                    &photo.id,
+                    Some(photo.rating),
+                    Some(&photo.flag),
+                    Some(&photo.color_label),
+                );
+                if photo.edited {
+                    let _ = db.update_develop(&photo.id, &photo.develop);
+                }
+            }
+            imported_photos.push(photo);
+        }
+    }
+
+    Ok(LrcatImportResult {
+        catalog_path: summary.catalog_path,
+        total_rows: summary.total_rows,
+        imported: imported_photos.len(),
+        missing_files: summary.missing_files,
+        photos: imported_photos,
+    })
+}
+
+/// Parallel Apple Vision ANE AI Culling (Eye Sharpness, Blink Detection, dHash Burst Duplicate Grouping).
+#[tauri::command]
+pub fn ai_cull_catalog_photos(
+    photo_ids: Vec<String>,
+    apply_flags: bool,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CullBatchReport, String> {
+    let photos = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        if photo_ids.is_empty() {
+            db.list_photos()?
+        } else {
+            let mut out = Vec::new();
+            for pid in &photo_ids {
+                if let Some(p) = db.get_photo(pid)? {
+                    out.push(p);
+                }
+            }
+            out
+        }
+    };
+
+    let entries: Vec<(Option<String>, PathBuf)> = photos
+        .iter()
+        .map(|p| {
+            (
+                Some(p.id.clone()),
+                PathBuf::from(resolve_disk_path(&p.path)),
+            )
+        })
+        .collect();
+
+    let report = cull_photo_paths(&entries);
+    if apply_flags {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        for item in &report.items {
+            if let Some(ref pid) = item.photo_id {
+                let _ = db.update_metadata(
+                    pid,
+                    Some(item.recommended_rating),
+                    Some(&item.recommended_flag),
+                    None,
+                );
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Non-Destructive Look Matcher: analytically solves reversible Lightroom DevelopParams matching a reference photo!
+#[tauri::command]
+pub fn ai_match_look_nondestructive(
+    photo_id: String,
+    reference_path: String,
+    strength: f32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DevelopParams, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let source = load_cached_preview(&state, &photo.id, &photo.path, 640)?;
+    let reference = resize_fit(
+        &load_image(Path::new(&reference_path)).map_err(|e| e.to_string())?,
+        640,
+    );
+    let matched = match_look_nondestructive(&source, &reference, strength);
+    Ok(photo.develop.apply_look_preserving_crop(&matched, 100.0))
+}
+
+/// List all trained T-Style Personal Color Learning profiles stored locally in SQLite.
+#[tauri::command]
+pub fn list_style_profiles(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<StyleProfileSummary>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_style_profiles()
+}
+
+/// Train a 100% local T-Style Ridge Regression color profile from edited catalog photos (<5ms, zero cloud).
+#[tauri::command]
+pub fn train_style_profile(
+    name: String,
+    photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<StyleProfileSummary, String> {
+    let clean_name = name.trim();
+    if clean_name.is_empty() {
+        return Err("Tên T-Style Profile không được để trống.".to_string());
+    }
+    let photos = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        if photo_ids.is_empty() {
+            db.list_photos()?
+                .into_iter()
+                .filter(|p| p.edited)
+                .collect::<Vec<_>>()
+        } else {
+            let mut out = Vec::new();
+            for pid in &photo_ids {
+                if let Some(p) = db.get_photo(pid)? {
+                    out.push(p);
+                }
+            }
+            out
+        }
+    };
+    if photos.is_empty() {
+        return Err(
+            "Cần ít nhất 1 ảnh đã chỉnh sửa (hoặc chọn danh sách ảnh) để huấn luyện T-Style."
+                .to_string(),
+        );
+    }
+
+    let pairs: Vec<(ImageAnalysis, DevelopParams)> = photos
+        .iter()
+        .filter_map(|p| {
+            let preview = load_cached_preview(&state, &p.id, &p.path, 512).ok()?;
+            Some((analyze_image(&preview), p.develop.clone()))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return Err("Không đọc được ảnh nguồn để phân tích T-Style.".to_string());
+    }
+
+    let id = format!("tstyle-{}", Utc::now().timestamp_millis());
+    let profile =
+        train_personal_style(id, clean_name.to_string(), &pairs, Utc::now().to_rfc3339())?;
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.save_style_profile(&profile)
+}
+
+/// Apply a trained T-Style profile adaptively to a single photo (preserving crop, heal spots & masks).
+#[tauri::command]
+pub fn apply_style_profile(
+    profile_id: String,
+    photo_id: String,
+    strength: f32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<DevelopParams, String> {
+    let (profile, photo) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let prof = db
+            .get_style_profile(&profile_id)?
+            .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
+        let ph = db
+            .get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+        (prof, ph)
+    };
+    let preview = load_cached_preview(&state, &photo.id, &photo.path, 512)?;
+    let analysis = analyze_image(&preview);
+    let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
+    Ok(next)
+}
+
+/// Batch apply a trained T-Style profile across multiple catalog photos — each photo gets adaptive per-image exposure/WB/tone prediction!
+#[tauri::command]
+pub fn apply_style_profile_batch(
+    profile_id: String,
+    target_photo_ids: Vec<String>,
+    strength: f32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let (profile, targets) = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let prof = db
+            .get_style_profile(&profile_id)?
+            .ok_or_else(|| format!("T-Style profile not found: {profile_id}"))?;
+        let list = if target_photo_ids.is_empty() {
+            db.list_photos()?
+        } else {
+            let mut out = Vec::new();
+            for pid in &target_photo_ids {
+                if let Some(p) = db.get_photo(pid)? {
+                    out.push(p);
+                }
+            }
+            out
+        };
+        (prof, list)
+    };
+
+    let mut applied = 0usize;
+    for photo in targets {
+        if let Ok(preview) = load_cached_preview(&state, &photo.id, &photo.path, 512) {
+            let analysis = analyze_image(&preview);
+            let next = apply_personal_style(&profile, &analysis, &photo.develop, strength);
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            if db.update_develop(&photo.id, &next).is_ok() {
+                applied += 1;
+            }
+        }
+    }
+    Ok(applied)
+}
+
+#[tauri::command]
+pub fn delete_style_profile(
+    profile_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_style_profile(&profile_id)
 }
 
 #[tauri::command]

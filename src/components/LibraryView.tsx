@@ -4,22 +4,28 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Check,
   CheckSquare,
+  Columns2,
   CopyPlus,
+  Database,
   Download,
+  EyeOff,
   FileCode2,
   Flag,
   Folder,
   FolderPlus,
+  Grid2x2,
   ImagePlus,
   Layers,
+  LayoutGrid,
   Plus,
   Search,
   SlidersHorizontal,
+  Sparkles,
   Star,
   Trash2,
   X,
 } from "lucide-react";
-import type { CatalogCollection, CatalogPhoto } from "../types/photo";
+import type { CatalogCollection, CatalogPhoto, CullBatchReport, CullPhotoScore } from "../types/photo";
 
 interface Props {
   photos: CatalogPhoto[];
@@ -39,6 +45,8 @@ interface Props {
   onOpenDevelop: (id: string) => void;
   onImportFiles: () => void;
   onImportFolder: () => void;
+  onImportLrcat: () => void;
+  onAiCull: (photoIds: string[], applyFlags: boolean) => Promise<CullBatchReport | null>;
   onUpdateMeta: (id: string, rating?: number, flag?: string, colorLabel?: string) => void;
   onDeletePhoto: (id: string) => void;
   onCreateVirtualCopy: (id: string) => void;
@@ -74,6 +82,8 @@ export const LibraryView: React.FC<Props> = ({
   onOpenDevelop,
   onImportFiles,
   onImportFolder,
+  onImportLrcat,
+  onAiCull,
   onUpdateMeta,
   onDeletePhoto,
   onCreateVirtualCopy,
@@ -86,8 +96,39 @@ export const LibraryView: React.FC<Props> = ({
   const [minStars, setMinStars] = useState(0);
   const [flagFilter, setFlagFilter] = useState<"all" | "pick" | "edited">("all");
   const [gridCols, setGridCols] = useState(4);
+  const [viewMode, setViewMode] = useState<"grid" | "compare" | "survey">("grid");
+  const [compareZoom, setCompareZoom] = useState(1.5);
+  const [comparePan, setComparePan] = useState({ x: 0, y: 0 });
+  const [compareDragging, setCompareDragging] = useState(false);
+  const [compareDragStart, setCompareDragStart] = useState({ x: 0, y: 0 });
+  const [compareLeftId, setCompareLeftId] = useState<string | null>(null);
+  const [compareRightId, setCompareRightId] = useState<string | null>(null);
+  const [cullBusy, setCullBusy] = useState(false);
+  const [cullReport, setCullReport] = useState<CullBatchReport | null>(null);
   const [newCollectionName, setNewCollectionName] = useState("");
   const [showNewColl, setShowNewColl] = useState(false);
+
+  const cullMap = useMemo(() => {
+    const m: Record<string, CullPhotoScore> = {};
+    if (cullReport) {
+      for (const item of cullReport.items) {
+        if (item.photo_id) m[item.photo_id] = item;
+      }
+    }
+    return m;
+  }, [cullReport]);
+
+  const runSmartCull = async (applyFlags: boolean) => {
+    if (cullBusy) return;
+    setCullBusy(true);
+    try {
+      const ids = selectedIds.length > 0 ? selectedIds : filtered.map((p) => p.id);
+      const rep = await onAiCull(ids, applyFlags);
+      if (rep) setCullReport(rep);
+    } finally {
+      setCullBusy(false);
+    }
+  };
 
   const scrollParentRef = useRef<HTMLDivElement | null>(null);
 
@@ -306,23 +347,63 @@ export const LibraryView: React.FC<Props> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="flex items-center gap-1.5 mr-2">
-              <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>Cỡ lưới</span>
-              <input
-                type="range"
-                className="lr-slider w-20"
-                min={2}
-                max={6}
-                step={1}
-                value={gridCols}
-                onChange={(e) => setGridCols(Number(e.target.value))}
-              />
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {/* View Mode: Grid | Compare (2-photo synced zoom) | Survey */}
+            <div
+              className="flex items-center p-0.5 rounded-lg mr-1"
+              style={{ background: "var(--control-bg)" }}
+            >
+              {(
+                [
+                  ["grid", "Lưới", Grid2x2],
+                  ["compare", "So sánh 2 ảnh", Columns2],
+                  ["survey", "Survey", LayoutGrid],
+                ] as const
+              ).map(([m, lbl, Icon]) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setViewMode(m)}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-medium cursor-pointer"
+                  style={{
+                    background: viewMode === m ? "var(--accent-soft)" : "transparent",
+                    color: viewMode === m ? "var(--accent-text)" : "var(--ink-2)",
+                  }}
+                >
+                  <Icon className="w-3 h-3" /> {lbl}
+                </button>
+              ))}
             </div>
+
+            {viewMode === "grid" && (
+              <div className="flex items-center gap-1.5 mr-1">
+                <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>Cỡ lưới</span>
+                <input
+                  type="range"
+                  className="lr-slider w-16"
+                  min={2}
+                  max={6}
+                  step={1}
+                  value={gridCols}
+                  onChange={(e) => setGridCols(Number(e.target.value))}
+                />
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={cullBusy || filtered.length === 0}
+              onClick={() => runSmartCull(false)}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-45"
+              style={{ background: "var(--control-bg)", color: "var(--accent-text)" }}
+              title="Apple Vision ANE AI Culling: chấm độ nét mắt, phát hiện nhắm mắt & gom nhóm ảnh chụp liên thanh (Burst)"
+            >
+              <Sparkles className="w-3.5 h-3.5" /> {cullBusy ? "Đang chấm AI..." : "AI Cull"}
+            </button>
             <button
               type="button"
               onClick={onImportFiles}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
               style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
             >
               <ImagePlus className="w-3.5 h-3.5" /> Nhập ảnh
@@ -330,13 +411,64 @@ export const LibraryView: React.FC<Props> = ({
             <button
               type="button"
               onClick={onImportFolder}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
               style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
             >
-              <FolderPlus className="w-3.5 h-3.5" /> Nhập thư mục
+              <FolderPlus className="w-3.5 h-3.5" /> Thư mục
+            </button>
+            <button
+              type="button"
+              onClick={onImportLrcat}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+              style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              title="Đọc trực tiếp file Adobe Lightroom Classic .lrcat (giữ nguyên Rating, Pick/Reject, Color Label & Develop)"
+            >
+              <Database className="w-3.5 h-3.5" /> .lrcat
             </button>
           </div>
         </div>
+
+        {/* AI Smart Culling Summary Bar */}
+        {cullReport && (
+          <div
+            className="px-4 py-2 border-b flex flex-wrap items-center justify-between gap-2 text-xs"
+            style={{ background: "var(--well-bg)", borderColor: "var(--hairline)" }}
+          >
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="font-semibold flex items-center gap-1" style={{ color: "var(--accent-text)" }}>
+                <Sparkles className="w-3.5 h-3.5" /> AI Smart Cull ({cullReport.total} ảnh)
+              </span>
+              <span className="font-mono-num" style={{ color: "var(--ok)" }}>
+                Đề xuất Pick: {cullReport.picked}
+              </span>
+              <span className="font-mono-num" style={{ color: "var(--err)" }}>
+                Đề xuất Reject: {cullReport.rejected}
+              </span>
+              <span className="font-mono-num" style={{ color: "var(--ink-2)" }}>
+                Nhóm Burst trùng: {cullReport.burst_groups}
+              </span>
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={cullBusy}
+                onClick={() => runSmartCull(true)}
+                className="px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer"
+                style={{ background: "var(--accent)", color: "#FFFFFF" }}
+              >
+                Áp Pick / Reject &amp; Sao tự động
+              </button>
+              <button
+                type="button"
+                onClick={() => setCullReport(null)}
+                className="p-1 rounded cursor-pointer"
+                style={{ color: "var(--ink-3)" }}
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* Multi-Select Batch Action Strip */}
         {selectedIds.length > 0 && (
@@ -394,7 +526,243 @@ export const LibraryView: React.FC<Props> = ({
           </div>
         )}
 
-        {/* Virtualized Photo Grid (@tanstack/react-virtual — 10,000+ photos smooth) */}
+        {/* Main View Area: Grid | Compare (2-photo synced zoom/pan) | Survey */}
+        {viewMode === "compare" ? (
+          (() => {
+            const leftPhoto =
+              filtered.find((p) => p.id === compareLeftId) ??
+              filtered.find((p) => p.id === selectedIds[0]) ??
+              filtered.find((p) => p.id === activePhotoId) ??
+              filtered[0] ??
+              null;
+            const rightPhoto =
+              filtered.find((p) => p.id === compareRightId) ??
+              filtered.find((p) => p.id === selectedIds[1]) ??
+              filtered.find((p) => p.id !== leftPhoto?.id) ??
+              leftPhoto;
+            return (
+              <div className="flex-1 flex flex-col overflow-hidden p-4 gap-3">
+                <div className="flex items-center justify-between gap-2 text-xs flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold" style={{ color: "var(--ink-2)" }}>So sánh 1:1 đồng bộ Zoom &amp; Pan</span>
+                    <input
+                      type="range"
+                      className="lr-slider w-28"
+                      min={1}
+                      max={4}
+                      step={0.1}
+                      value={compareZoom}
+                      onChange={(e) => setCompareZoom(Number(e.target.value))}
+                    />
+                    <span className="font-mono-num text-[11px]" style={{ color: "var(--ink-2)" }}>
+                      {Math.round(compareZoom * 100)}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCompareZoom(1);
+                        setComparePan({ x: 0, y: 0 });
+                      }}
+                      className="px-2 py-0.5 rounded text-[11px] cursor-pointer"
+                      style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+                    >
+                      Reset 100%
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={leftPhoto?.id ?? ""}
+                      onChange={(e) => setCompareLeftId(e.target.value)}
+                      className="px-2 py-1 rounded-lg text-[11px] max-w-[180px]"
+                      style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    >
+                      {filtered.map((p) => (
+                        <option key={p.id} value={p.id}>A: {p.filename}</option>
+                      ))}
+                    </select>
+                    <select
+                      value={rightPhoto?.id ?? ""}
+                      onChange={(e) => setCompareRightId(e.target.value)}
+                      className="px-2 py-1 rounded-lg text-[11px] max-w-[180px]"
+                      style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    >
+                      {filtered.map((p) => (
+                        <option key={p.id} value={p.id}>B: {p.filename}</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+                <div className="flex-1 grid grid-cols-2 gap-3 min-h-0">
+                  {[
+                    { slot: "A (Select)", photo: leftPhoto },
+                    { slot: "B (Candidate)", photo: rightPhoto },
+                  ].map(({ slot, photo }) => {
+                    const cull = photo ? cullMap[photo.id] : undefined;
+                    return (
+                      <div
+                        key={slot}
+                        className="glass-card overflow-hidden flex flex-col min-h-0"
+                        style={{ border: "1px solid var(--hairline)" }}
+                      >
+                        <div className="px-3 py-1.5 border-b flex items-center justify-between text-[11px]" style={{ borderColor: "var(--hairline)" }}>
+                          <span className="font-semibold truncate">{slot}: {photo?.filename ?? "—"}</span>
+                          {photo && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              {cull && (
+                                <span className="px-1.5 py-0.5 rounded font-mono-num text-[10px]" style={{ background: "var(--well-bg)", color: "var(--ink-2)" }}>
+                                  Score {Math.round(cull.quality_score)}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => onUpdateMeta(photo.id, undefined, photo.flag === "pick" ? "none" : "pick")}
+                                className="px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+                                style={{
+                                  background: photo.flag === "pick" ? "rgba(52,211,153,0.18)" : "var(--control-bg)",
+                                  color: photo.flag === "pick" ? "var(--ok)" : "var(--ink-2)",
+                                }}
+                              >
+                                Pick
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onOpenDevelop(photo.id)}
+                                className="px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+                                style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                              >
+                                Develop
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                        <div
+                          className="flex-1 overflow-hidden relative flex items-center justify-center cursor-grab active:cursor-grabbing select-none"
+                          style={{ background: "#0B0D12" }}
+                          onWheel={(e) => {
+                            e.preventDefault();
+                            const delta = e.deltaY < 0 ? 0.2 : -0.2;
+                            setCompareZoom((z) => Math.max(1, Math.min(4, Number((z + delta).toFixed(2)))));
+                          }}
+                          onMouseDown={(e) => {
+                            setCompareDragging(true);
+                            setCompareDragStart({ x: e.clientX - comparePan.x, y: e.clientY - comparePan.y });
+                          }}
+                          onMouseMove={(e) => {
+                            if (!compareDragging) return;
+                            setComparePan({ x: e.clientX - compareDragStart.x, y: e.clientY - compareDragStart.y });
+                          }}
+                          onMouseUp={() => setCompareDragging(false)}
+                          onMouseLeave={() => setCompareDragging(false)}
+                        >
+                          {photo && thumbnails[photo.id] ? (
+                            <img
+                              src={thumbnails[photo.id]}
+                              alt={photo.filename}
+                              draggable={false}
+                              className="max-w-full max-h-full object-contain pointer-events-none"
+                              style={{
+                                transform: `translate(${comparePan.x}px, ${comparePan.y}px) scale(${compareZoom})`,
+                                transition: compareDragging ? "none" : "transform 60ms linear",
+                              }}
+                            />
+                          ) : (
+                            <span className="text-xs" style={{ color: "var(--ink-3)" }}>Chọn ảnh để so sánh</span>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()
+        ) : viewMode === "survey" ? (
+          (() => {
+            const surveyList =
+              selectedIds.length >= 2
+                ? filtered.filter((p) => selectedIds.includes(p.id))
+                : filtered.slice(0, 6);
+            const cols = surveyList.length <= 2 ? 2 : surveyList.length <= 4 ? 2 : 3;
+            return (
+              <div className="flex-1 overflow-y-auto p-5">
+                <div
+                  className="grid gap-4 h-full"
+                  style={{ gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` }}
+                >
+                  {surveyList.map((photo) => {
+                    const cull = cullMap[photo.id];
+                    return (
+                      <div
+                        key={photo.id}
+                        className="glass-card overflow-hidden flex flex-col"
+                        style={{
+                          border: "1px solid var(--hairline)",
+                          opacity: photo.flag === "reject" ? 0.45 : 1,
+                        }}
+                      >
+                        <div
+                          onClick={() => onOpenDevelop(photo.id)}
+                          className="flex-1 min-h-[180px] relative flex items-center justify-center cursor-pointer overflow-hidden"
+                          style={{ background: "#0B0D12" }}
+                        >
+                          {thumbnails[photo.id] && (
+                            <img
+                              src={thumbnails[photo.id]}
+                              alt={photo.filename}
+                              className="w-full h-full object-contain"
+                            />
+                          )}
+                          {cull && (
+                            <span
+                              className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-mono-num"
+                              style={{
+                                background: cull.blink_detected
+                                  ? "rgba(239,68,68,0.85)"
+                                  : "rgba(15,17,22,0.78)",
+                                color: "#FFFFFF",
+                              }}
+                            >
+                              {cull.blink_detected
+                                ? "Nhắm mắt"
+                                : `Score ${Math.round(cull.quality_score)}`}
+                            </span>
+                          )}
+                        </div>
+                        <div className="px-3 py-2 flex items-center justify-between text-xs gap-2">
+                          <span className="truncate font-medium">{photo.filename}</span>
+                          <div className="flex items-center gap-1 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => onUpdateMeta(photo.id, undefined, photo.flag === "pick" ? "none" : "pick")}
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+                              style={{
+                                background: photo.flag === "pick" ? "rgba(52,211,153,0.18)" : "var(--control-bg)",
+                                color: photo.flag === "pick" ? "var(--ok)" : "var(--ink-2)",
+                              }}
+                            >
+                              Pick
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onUpdateMeta(photo.id, undefined, photo.flag === "reject" ? "none" : "reject")}
+                              className="px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer"
+                              style={{
+                                background: photo.flag === "reject" ? "rgba(239,68,68,0.18)" : "var(--control-bg)",
+                                color: photo.flag === "reject" ? "var(--err)" : "var(--ink-2)",
+                              }}
+                            >
+                              Reject
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            );
+          })()
+        ) : (
         <div ref={scrollParentRef} className="flex-1 overflow-y-auto p-5">
           {filtered.length > 0 ? (
             <div
@@ -520,6 +888,39 @@ export const LibraryView: React.FC<Props> = ({
                                   style={{ background: COLOR_DOTS[photo.color_label] }}
                                 />
                               )}
+
+                              {cullMap[photo.id] && (
+                                <div className="absolute bottom-2 right-2 flex items-center gap-1">
+                                  {cullMap[photo.id].blink_detected && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-[9px] font-semibold flex items-center gap-0.5"
+                                      style={{ background: "rgba(239,68,68,0.9)", color: "#FFFFFF" }}
+                                    >
+                                      <EyeOff className="w-2.5 h-2.5" /> Blink
+                                    </span>
+                                  )}
+                                  {cullMap[photo.id].burst_group_id !== null && (
+                                    <span
+                                      className="px-1.5 py-0.5 rounded text-[9px] font-mono-num font-semibold"
+                                      style={{
+                                        background: cullMap[photo.id].is_burst_winner
+                                          ? "rgba(16,185,129,0.9)"
+                                          : "rgba(30,41,59,0.85)",
+                                        color: "#FFFFFF",
+                                      }}
+                                    >
+                                      B#{cullMap[photo.id].burst_group_id}
+                                      {cullMap[photo.id].is_burst_winner ? " ★" : ""}
+                                    </span>
+                                  )}
+                                  <span
+                                    className="px-1.5 py-0.5 rounded text-[9px] font-mono-num"
+                                    style={{ background: "rgba(0,0,0,0.72)", color: "#E2E8F0" }}
+                                  >
+                                    {Math.round(cullMap[photo.id].quality_score)}
+                                  </span>
+                                </div>
+                              )}
                             </div>
 
                             <div className="p-2.5 space-y-1.5">
@@ -614,6 +1015,7 @@ export const LibraryView: React.FC<Props> = ({
             </div>
           )}
         </div>
+        )}
       </div>
     </div>
   );

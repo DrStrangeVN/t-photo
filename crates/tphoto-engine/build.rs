@@ -16,6 +16,7 @@ fn main() {
             "ImageIO",
             "UniformTypeIdentifiers",
             "Vision",
+            "CoreVideo",
             "CoreText",
         ] {
             println!("cargo:rustc-link-lib=framework={fw}");

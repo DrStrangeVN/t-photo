@@ -439,6 +439,51 @@ export interface LlmConfig {
   api_key: string;
   model: string;
   enabled: boolean;
+  vision_enabled?: boolean;
+  two_pass_critique?: boolean;
+}
+
+export interface StyleProfileSummary {
+  id: string;
+  name: string;
+  sample_count: number;
+  bw_ratio: number;
+  preferred_lut_id: string | null;
+  created_at: string;
+}
+
+export interface CullPhotoScore {
+  photo_id: string | null;
+  path: string;
+  filename: string;
+  quality_score: number;
+  sharpness_score: number;
+  eye_sharpness_score: number;
+  face_count: number;
+  blink_detected: boolean;
+  exposure_score: number;
+  dhash_hex: string;
+  burst_group_id: number | null;
+  is_burst_winner: boolean;
+  recommended_flag: "pick" | "reject" | "none";
+  recommended_rating: number;
+  reasons: string[];
+}
+
+export interface CullBatchReport {
+  total: number;
+  picked: number;
+  rejected: number;
+  burst_groups: number;
+  items: CullPhotoScore[];
+}
+
+export interface LrcatImportResult {
+  catalog_path: string;
+  total_rows: number;
+  imported: number;
+  missing_files: number;
+  photos: CatalogPhoto[];
 }
 
 export interface LlmDiscoveryResult {

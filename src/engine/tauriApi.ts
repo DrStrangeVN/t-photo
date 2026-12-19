@@ -9,6 +9,7 @@ import type {
   BuiltinLutInfo,
   CatalogCollection,
   CatalogPhoto,
+  CullBatchReport,
   DevelopParams,
   ExportColorSpace,
   ExportFormat,
@@ -21,6 +22,7 @@ import type {
   LocalAdobeScanResult,
   LocalAiMemoryStatus,
   LocalLutFile,
+  LrcatImportResult,
   LutTexturePayload,
   McpHubInfo,
   PhotoPreset,
@@ -28,6 +30,7 @@ import type {
   PluginApplyResult,
   PluginInfo,
   PortraitParams,
+  StyleProfileSummary,
 } from "../types/photo";
 
 export type { ExportOptions };
@@ -188,6 +191,21 @@ export const api = {
     baseParams: DevelopParams,
     llmConfig?: LlmConfig,
   ) => invoke<AiEditSuggestion>("ai_direct_photo", { photoId, prompt, baseParams, llmConfig }),
+  importLrcatCatalog: (lrcatPath: string) =>
+    invoke<LrcatImportResult>("import_lrcat_catalog", { lrcatPath }),
+  aiCullCatalogPhotos: (photoIds: string[], applyFlags: boolean) =>
+    invoke<CullBatchReport>("ai_cull_catalog_photos", { photoIds, applyFlags }),
+  aiMatchLookNondestructive: (photoId: string, referencePath: string, strength: number) =>
+    invoke<DevelopParams>("ai_match_look_nondestructive", { photoId, referencePath, strength }),
+  listStyleProfiles: () => invoke<StyleProfileSummary[]>("list_style_profiles"),
+  trainStyleProfile: (name: string, photoIds: string[]) =>
+    invoke<StyleProfileSummary>("train_style_profile", { name, photoIds }),
+  applyStyleProfile: (profileId: string, photoId: string, strength: number) =>
+    invoke<DevelopParams>("apply_style_profile", { profileId, photoId, strength }),
+  applyStyleProfileBatch: (profileId: string, targetPhotoIds: string[], strength: number) =>
+    invoke<number>("apply_style_profile_batch", { profileId, targetPhotoIds, strength }),
+  deleteStyleProfile: (profileId: string) =>
+    invoke<void>("delete_style_profile", { profileId }),
   discoverAiLlmModels: (endpointUrl: string, apiKey: string) =>
     invoke<LlmDiscoveryResult>("discover_ai_llm_models", { endpointUrl, apiKey }),
   testAiLlmBridge: (llmConfig: LlmConfig) =>
@@ -252,6 +270,14 @@ export const api = {
     const res = await open({
       multiple: false,
       filters: [{ name: "3D LUT (.cube / .3dl / .look)", extensions: ["cube", "3dl", "look"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickLrcatFile: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "Lightroom Classic Catalog (.lrcat)", extensions: ["lrcat"] }],
     });
     return typeof res === "string" ? res : null;
   },

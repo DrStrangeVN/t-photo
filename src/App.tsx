@@ -131,6 +131,8 @@ const MainStudioApp: React.FC = () => {
     api_key: "",
     model: "auto",
     enabled: false,
+    vision_enabled: true,
+    two_pass_critique: false,
   });
   const [llmDiscovery, setLlmDiscovery] = useState<LlmDiscoveryResult | null>(null);
 
@@ -1135,6 +1137,42 @@ const MainStudioApp: React.FC = () => {
           }}
           onImportFiles={handleImportFiles}
           onImportFolder={handleImportFolder}
+          onImportLrcat={async () => {
+            const p = await api.pickLrcatFile();
+            if (!p) return;
+            notify("Đang đọc Lightroom Classic Catalog (.lrcat)...");
+            try {
+              const res = await api.importLrcatCatalog(p);
+              const fresh = await api.listCatalogPhotos();
+              setPhotos(fresh);
+              loadThumbnails(res.photos);
+              notify(
+                `Đã nhập ${res.imported}/${res.total_rows} ảnh từ .lrcat (giữ Rating, Flag & Develop${res.missing_files > 0 ? `, thiếu ${res.missing_files} file gốc` : ""}).`,
+              );
+            } catch (err) {
+              notify(`Lỗi nhập .lrcat: ${String(err)}`);
+            }
+          }}
+          onAiCull={async (photoIds, applyFlags) => {
+            try {
+              const rep = await api.aiCullCatalogPhotos(photoIds, applyFlags);
+              if (applyFlags) {
+                const fresh = await api.listCatalogPhotos();
+                setPhotos(fresh);
+                notify(
+                  `AI Smart Cull đã gắn cờ ${rep.picked} Pick, ${rep.rejected} Reject (${rep.burst_groups} nhóm Burst).`,
+                );
+              } else {
+                notify(
+                  `AI Smart Cull phân tích xong ${rep.total} ảnh: ${rep.picked} Pick, ${rep.rejected} Reject, ${rep.burst_groups} nhóm Burst.`,
+                );
+              }
+              return rep;
+            } catch (err) {
+              notify(`Lỗi AI Smart Cull: ${String(err)}`);
+              return null;
+            }
+          }}
           onUpdateMeta={(id, rating, flag, color) => {
             api.updatePhotoMetadata(id, rating, flag, color).catch(() => {});
             setPhotos((prev) =>
@@ -1477,10 +1515,12 @@ const MainStudioApp: React.FC = () => {
         />
       )}
 
-      {/* MODE 4: AI DIRECTOR & NATIVE RUST MCP HUB */}
+      {/* MODE 4: AI DIRECTOR & NATIVE RUST MCP 2.0 HUB */}
       {mode === "ai-mcp" && (
         <AiMcpHubView
+          activePhotoId={activePhotoId}
           activePhotoName={activePhoto?.filename ?? null}
+          editedPhotoCount={photos.filter((p) => p.edited).length}
           presetCount={presets.length}
           pluginCount={plugins.length}
           analysis={analysis}
@@ -1497,6 +1537,45 @@ const MainStudioApp: React.FC = () => {
           llmDiscovery={llmDiscovery}
           onRefreshModels={() => discoverLlm(llmCfg.endpoint_url, llmCfg.api_key, false)}
           onRunAiPrompt={handleRunAiPrompt}
+          onMatchLookNondestructive={async () => {
+            if (!activePhotoId) return;
+            const refs = await api.pickPhotoFiles();
+            if (!refs.length) return;
+            try {
+              const matched = await api.aiMatchLookNondestructive(activePhotoId, refs[0], 100);
+              commitParams(matched, "AI Non-Destructive Look Match");
+              setMode("develop");
+              notify("Đã khớp màu không phá huỷ từ ảnh mẫu (có thể tinh chỉnh lại mọi thanh trượt)!");
+            } catch (err) {
+              notify(`Lỗi Khớp Look: ${String(err)}`);
+            }
+          }}
+          onApplyStyleProfile={async (profileId, profileName, strength) => {
+            if (!activePhotoId) return;
+            try {
+              const styled = await api.applyStyleProfile(profileId, activePhotoId, strength);
+              commitParams(styled, `T-Style: ${profileName}`);
+              setMode("develop");
+              notify(`Đã áp phong cách cá nhân "${profileName}" (${strength}%) thích nghi theo ánh sáng ảnh.`);
+            } catch (err) {
+              notify(`Lỗi áp T-Style: ${String(err)}`);
+            }
+          }}
+          onApplyStyleProfileBatch={async (profileId, profileName, strength) => {
+            try {
+              const targets = selectedIds.length > 0 ? selectedIds : [];
+              const count = await api.applyStyleProfileBatch(profileId, targets, strength);
+              const fresh = await api.listCatalogPhotos();
+              setPhotos(fresh);
+              if (activePhotoId) {
+                const updatedActive = fresh.find((p) => p.id === activePhotoId);
+                if (updatedActive) setParams(updatedActive.develop);
+              }
+              notify(`Đã áp T-Style "${profileName}" hàng loạt cho ${count} ảnh (thích nghi từng ảnh)!`);
+            } catch (err) {
+              notify(`Lỗi áp T-Style hàng loạt: ${String(err)}`);
+            }
+          }}
           mcpInfo={mcpInfo}
           onRefreshMcp={() => api.getMcpHubInfo().then(setMcpInfo).catch(() => {})}
           onApplyPresetById={(pid) => {

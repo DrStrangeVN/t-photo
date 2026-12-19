@@ -6,7 +6,10 @@ import {
   Check,
   Copy,
   Cpu,
+  Eye,
   HardDrive,
+  Layers,
+  Palette,
   PlugZap,
   RefreshCw,
   Send,
@@ -14,6 +17,7 @@ import {
   Sparkles,
   Terminal,
   Trash2,
+  Wand2,
 } from "lucide-react";
 import { api } from "../engine/tauriApi";
 import type {
@@ -24,10 +28,13 @@ import type {
   LlmTestResult,
   LocalAiMemoryStatus,
   McpHubInfo,
+  StyleProfileSummary,
 } from "../types/photo";
 
 interface Props {
+  activePhotoId: string | null;
   activePhotoName: string | null;
+  editedPhotoCount: number;
   presetCount: number;
   pluginCount: number;
   analysis: ImageAnalysis | null;
@@ -37,6 +44,9 @@ interface Props {
   llmDiscovery: LlmDiscoveryResult | null;
   onRefreshModels: () => Promise<void>;
   onRunAiPrompt: (prompt: string, llmCfg: LlmConfig) => Promise<AiEditSuggestion | null>;
+  onMatchLookNondestructive: () => Promise<void>;
+  onApplyStyleProfile: (profileId: string, profileName: string, strength: number) => Promise<void>;
+  onApplyStyleProfileBatch: (profileId: string, profileName: string, strength: number) => Promise<void>;
   mcpInfo: McpHubInfo | null;
   onRefreshMcp: () => void;
   onApplyPresetById: (id: string) => void;
@@ -53,7 +63,9 @@ const QUICK_PROMPTS = [
 ];
 
 export const AiMcpHubView: React.FC<Props> = ({
+  activePhotoId,
   activePhotoName,
+  editedPhotoCount,
   presetCount,
   pluginCount,
   analysis,
@@ -63,6 +75,9 @@ export const AiMcpHubView: React.FC<Props> = ({
   llmDiscovery,
   onRefreshModels,
   onRunAiPrompt,
+  onMatchLookNondestructive,
+  onApplyStyleProfile,
+  onApplyStyleProfileBatch,
   mcpInfo,
   onRefreshMcp,
   onApplyPresetById,
@@ -76,6 +91,11 @@ export const AiMcpHubView: React.FC<Props> = ({
   const [copied, setCopied] = useState(false);
   const [aiMem, setAiMem] = useState<LocalAiMemoryStatus | null>(null);
   const [aiModelBusy, setAiModelBusy] = useState<string | null>(null);
+  const [styleProfiles, setStyleProfiles] = useState<StyleProfileSummary[]>([]);
+  const [newStyleName, setNewStyleName] = useState("");
+  const [styleStrength, setStyleStrength] = useState(100);
+  const [styleBusy, setStyleBusy] = useState(false);
+  const [styleMsg, setStyleMsg] = useState<string | null>(null);
 
   const refreshAiModels = async () => {
     try {
@@ -86,9 +106,40 @@ export const AiMcpHubView: React.FC<Props> = ({
     }
   };
 
+  const refreshStyleProfiles = async () => {
+    try {
+      const list = await api.listStyleProfiles();
+      setStyleProfiles(list);
+    } catch {
+      // ignore
+    }
+  };
+
   useEffect(() => {
     refreshAiModels();
+    refreshStyleProfiles();
   }, []);
+
+  const handleTrainStyle = async () => {
+    const clean = newStyleName.trim() || `T-Style ${new Date().toLocaleDateString("vi-VN")}`;
+    setStyleBusy(true);
+    setStyleMsg(null);
+    try {
+      const created = await api.trainStyleProfile(clean, []);
+      setNewStyleName("");
+      await refreshStyleProfiles();
+      setStyleMsg(`Đã học "${created.name}" từ ${created.sample_count} ảnh chỉnh sửa (Ridge Regression <5ms).`);
+    } catch (err) {
+      setStyleMsg(`Lỗi: ${String(err)}`);
+    } finally {
+      setStyleBusy(false);
+    }
+  };
+
+  const handleDeleteStyle = async (id: string) => {
+    await api.deleteStyleProfile(id).catch(() => {});
+    refreshStyleProfiles();
+  };
 
   const handleAcquireModel = async (modelId: string) => {
     setAiModelBusy(modelId);
@@ -345,17 +396,50 @@ export const AiMcpHubView: React.FC<Props> = ({
                 />
               </div>
 
-              <div className="flex items-center justify-between gap-2 pt-0.5">
-                <button
-                  type="button"
-                  disabled={testingLlm}
-                  onClick={handleTestBridge}
-                  className="px-3 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
-                  style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
-                >
-                  <PlugZap className="w-3.5 h-3.5" />
-                  {testingLlm ? "Đang gọi thử LLM..." : "Test Live LLM Bridge"}
-                </button>
+              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                <div className="flex items-center gap-3 text-[11px]" style={{ color: "var(--ink-2)" }}>
+                  <label className="flex items-center gap-1.5 cursor-pointer" title="Đính kèm ảnh preview 768px thực tế vào prompt Vision-LLM">
+                    <input
+                      type="checkbox"
+                      checked={llmCfg.vision_enabled ?? true}
+                      onChange={(e) => onLlmCfgChange({ ...llmCfg, vision_enabled: e.target.checked })}
+                    />
+                    <Eye className="w-3 h-3" /> Vision Preview (768px)
+                  </label>
+                  <label className="flex items-center gap-1.5 cursor-pointer" title="Render bản Pass-1 rồi gửi lại Vision-LLM tự phản biện (2-Pass Critique)">
+                    <input
+                      type="checkbox"
+                      checked={llmCfg.two_pass_critique ?? false}
+                      onChange={(e) => onLlmCfgChange({ ...llmCfg, two_pass_critique: e.target.checked })}
+                    />
+                    <Wand2 className="w-3 h-3" /> 2-Pass Self-Critique
+                  </label>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 pt-0.5 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={testingLlm}
+                    onClick={handleTestBridge}
+                    className="px-3 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer"
+                    style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                  >
+                    <PlugZap className="w-3.5 h-3.5" />
+                    {testingLlm ? "Đang gọi thử LLM..." : "Test Live LLM Bridge"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!activePhotoId}
+                    onClick={onMatchLookNondestructive}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-medium flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                    style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                    title="Chọn ảnh mẫu để tự giải thông số Lightroom Develop có thể kéo lại (Non-Destructive)"
+                  >
+                    <Palette className="w-3.5 h-3.5" /> Khớp Look từ ảnh mẫu
+                  </button>
+                </div>
                 {testResult && (
                   <span
                     className="text-[11px] font-mono-num truncate"
@@ -369,6 +453,111 @@ export const AiMcpHubView: React.FC<Props> = ({
                 )}
               </div>
             </div>
+          </div>
+
+          {/* T-Style Personal Color Learning (100% Local Ridge Regression) */}
+          <div className="glass-card p-5 space-y-3" style={{ border: "1px solid var(--hairline)" }}>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold flex items-center gap-2">
+                <Layers className="w-4 h-4" style={{ color: "var(--accent-text)" }} />
+                T-Style Personal Color Learning (100% Local · 0đ)
+              </h3>
+              <span className="text-[10px] font-mono-num" style={{ color: "var(--ink-3)" }}>
+                {editedPhotoCount} ảnh đã chỉnh sẵn sàng
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: "var(--ink-2)" }}>
+              Tự học phong cách kéo màu riêng của bạn từ các ảnh đã chỉnh trong Catalog (Ridge Regression cục bộ trên Apple Silicon, không gửi ảnh lên cloud). Tự thích nghi Exposure &amp; WB theo độ sáng từng ảnh mới.
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={newStyleName}
+                onChange={(e) => setNewStyleName(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleTrainStyle()}
+                placeholder="Tên phong cách (VD: Cưới Ngoài Trời 2026)..."
+                className="flex-1 px-2.5 py-1.5 rounded-lg text-xs outline-none"
+                style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              />
+              <button
+                type="button"
+                disabled={styleBusy || editedPhotoCount === 0}
+                onClick={handleTrainStyle}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold cursor-pointer disabled:opacity-45"
+                style={{ background: "var(--accent)", color: "#FFFFFF" }}
+              >
+                {styleBusy ? "Đang học..." : "Học T-Style"}
+              </button>
+            </div>
+            {styleMsg && (
+              <div className="text-[11px] font-mono-num" style={{ color: styleMsg.startsWith("Lỗi") ? "var(--err)" : "var(--ok)" }}>
+                {styleMsg}
+              </div>
+            )}
+            <div className="flex items-center gap-2 text-[11px]" style={{ color: "var(--ink-2)" }}>
+              <span>Cường độ áp T-Style:</span>
+              <input
+                type="range"
+                className="lr-slider flex-1"
+                min={20}
+                max={150}
+                step={5}
+                value={styleStrength}
+                onChange={(e) => setStyleStrength(Number(e.target.value))}
+              />
+              <span className="font-mono-num w-9 text-right">{styleStrength}%</span>
+            </div>
+            {styleProfiles.length > 0 ? (
+              <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
+                {styleProfiles.map((sp) => (
+                  <div
+                    key={sp.id}
+                    className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl"
+                    style={{ background: "var(--well-bg)" }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold truncate">{sp.name}</div>
+                      <div className="text-[10px] font-mono-num truncate" style={{ color: "var(--ink-3)" }}>
+                        {sp.sample_count} mẫu · B&amp;W {Math.round(sp.bw_ratio * 100)}%
+                        {sp.preferred_lut_id ? ` · LUT ${sp.preferred_lut_id}` : ""}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        disabled={!activePhotoId}
+                        onClick={() => onApplyStyleProfile(sp.id, sp.name, styleStrength)}
+                        className="px-2 py-1 rounded-lg text-[10px] font-medium cursor-pointer disabled:opacity-45"
+                        style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                      >
+                        Áp ảnh này
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onApplyStyleProfileBatch(sp.id, sp.name, styleStrength)}
+                        className="px-2 py-1 rounded-lg text-[10px] font-medium cursor-pointer"
+                        style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                      >
+                        Áp hàng loạt
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteStyle(sp.id)}
+                        className="p-1 rounded-lg cursor-pointer opacity-65 hover:opacity-100"
+                        style={{ color: "var(--ink-3)" }}
+                        title="Xoá T-Style"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <p className="text-[11px]" style={{ color: "var(--ink-3)" }}>
+                Chưa có T-Style Profile. Chỉnh 1–20 ảnh mẫu rồi bấm &quot;Học T-Style&quot; để áp đồng bộ siêu tốc.
+              </p>
+            )}
           </div>
 
           {/* Scene Optical & Histogram Diagnosis */}
@@ -526,7 +715,7 @@ export const AiMcpHubView: React.FC<Props> = ({
           </div>
         </div>
 
-        {/* RIGHT COLUMN: NATIVE RUST MCP SERVER HUB (14 TOOLS + LIVE BRIDGE) */}
+        {/* RIGHT COLUMN: NATIVE RUST MCP 2.0 SERVER HUB (30 TOOLS + LIVE BRIDGE) */}
         <div className="space-y-4">
           <div className="glass-card p-5 space-y-3.5" style={{ border: "1px solid var(--hairline)" }}>
             <div className="flex items-center justify-between">

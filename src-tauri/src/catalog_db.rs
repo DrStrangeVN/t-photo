@@ -62,6 +62,16 @@ pub struct McpLogEntry {
     pub timestamp: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StyleProfileSummary {
+    pub id: String,
+    pub name: String,
+    pub sample_count: usize,
+    pub bw_ratio: f32,
+    pub preferred_lut_id: Option<String>,
+    pub created_at: String,
+}
+
 pub struct CatalogDb {
     conn: Connection,
 }
@@ -134,6 +144,13 @@ impl CatalogDb {
                 photo_id TEXT NOT NULL,
                 added_at TEXT NOT NULL,
                 PRIMARY KEY (collection_id, photo_id)
+            );
+            CREATE TABLE IF NOT EXISTS style_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                sample_count INTEGER NOT NULL,
+                profile_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
             ",
         )
@@ -735,6 +752,92 @@ impl CatalogDb {
             })
             .map_err(|e| e.to_string())?;
         Ok(rows.flatten().collect())
+    }
+
+    pub fn save_style_profile(
+        &self,
+        profile: &tphoto_ai::PersonalStyleProfile,
+    ) -> Result<StyleProfileSummary, String> {
+        let p_json = serde_json::to_string(profile).map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO style_profiles (id, name, sample_count, profile_json, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    profile.id,
+                    profile.name,
+                    profile.sample_count as i64,
+                    p_json,
+                    profile.created_at,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(StyleProfileSummary {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+            sample_count: profile.sample_count,
+            bw_ratio: profile.bw_ratio,
+            preferred_lut_id: profile.preferred_lut_id.clone(),
+            created_at: profile.created_at.clone(),
+        })
+    }
+
+    pub fn list_style_profiles(&self) -> Result<Vec<StyleProfileSummary>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT id, name, sample_count, profile_json, created_at
+                 FROM style_profiles ORDER BY created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: String = row.get(0)?;
+                let name: String = row.get(1)?;
+                let sample_count = row.get::<_, i64>(2)?.max(0) as usize;
+                let p_json: String = row.get(3)?;
+                let created_at: String = row.get(4)?;
+                let parsed: Option<tphoto_ai::PersonalStyleProfile> =
+                    serde_json::from_str(&p_json).ok();
+                Ok(StyleProfileSummary {
+                    id,
+                    name,
+                    sample_count,
+                    bw_ratio: parsed.as_ref().map(|p| p.bw_ratio).unwrap_or(0.0),
+                    preferred_lut_id: parsed.and_then(|p| p.preferred_lut_id),
+                    created_at,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn get_style_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<tphoto_ai::PersonalStyleProfile>, String> {
+        let res = self.conn.query_row(
+            "SELECT profile_json FROM style_profiles WHERE id = ?1 LIMIT 1",
+            params![profile_id],
+            |row| row.get::<_, String>(0),
+        );
+        match res {
+            Ok(s) => serde_json::from_str(&s)
+                .map(Some)
+                .map_err(|e| format!("Corrupt T-Style profile JSON: {e}")),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn delete_style_profile(&self, profile_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM style_profiles WHERE id = ?1",
+                params![profile_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 }
 

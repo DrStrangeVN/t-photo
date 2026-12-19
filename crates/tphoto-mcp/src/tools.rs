@@ -13,7 +13,7 @@ use tphoto_presets::{
     builtin_presets, export_xmp_preset, find_builtin_preset, load_lrtemplate_file, load_xmp_file,
 };
 
-fn resolve_tphoto_data_dirs() -> Vec<PathBuf> {
+pub(crate) fn resolve_tphoto_data_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Ok(custom) = std::env::var("TPHOTO_DATA_DIR") {
         let p = PathBuf::from(custom);
@@ -80,7 +80,7 @@ fn load_persisted_llm_config() -> Option<tphoto_ai::LlmConfig> {
 }
 
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut base = match json!([
         {
             "name": "list_presets",
             "description": "List T-Photo's 152 handcrafted pro presets across 19 categories (Instant Crisp, Fujifilm, Kodak, Vietnam Signature, Portrait, Cinematic, Landscape, Street, Food/Product, Wedding, B&W, Editorial, Medium Format, Golden Hour, Matte Analog, Night Neon, Aerial Drone, Sports Action, Documentary). Optional filter by category or keyword.",
@@ -262,15 +262,25 @@ pub fn tool_definitions() -> Value {
                 }
             }
         }
-    ])
+    ]) {
+        Value::Array(arr) => arr,
+        _ => Vec::new(),
+    };
+    base.extend(crate::tools_v2::tool_definitions_v2());
+    Value::Array(base)
 }
 
-fn infer_export_format(path: &Path, explicit: Option<&str>) -> ExportFormat {
+pub(crate) fn infer_export_format(path: &Path, explicit: Option<&str>) -> ExportFormat {
     if let Some(fmt) = explicit {
         return match fmt.to_ascii_lowercase().as_str() {
             "png" => ExportFormat::Png,
+            "png16" => ExportFormat::Png16,
             "webp" => ExportFormat::Webp,
             "tiff" | "tif" => ExportFormat::Tiff,
+            "tiff16" => ExportFormat::Tiff16,
+            "heic" | "heif" => ExportFormat::Heic,
+            "avif" => ExportFormat::Avif,
+            "hdrjpeg" | "hdr_jpeg" | "hdr" => ExportFormat::HdrJpeg,
             _ => ExportFormat::Jpeg,
         };
     }
@@ -292,7 +302,7 @@ fn infer_export_format(path: &Path, explicit: Option<&str>) -> ExportFormat {
     }
 }
 
-fn resolve_preset_params(preset_ref: &str) -> Result<(String, DevelopParams), String> {
+pub(crate) fn resolve_preset_params(preset_ref: &str) -> Result<(String, DevelopParams), String> {
     let p = Path::new(preset_ref);
     if p.exists() {
         let ext = p
@@ -716,6 +726,11 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             })?;
             resp.into_json::<Value>().map_err(|e| e.to_string())
         }
-        _ => Err(format!("Unknown MCP tool: {name}")),
+        _ => {
+            if let Some(res) = crate::tools_v2::call_tool_v2(name, args) {
+                return res;
+            }
+            Err(format!("Unknown MCP tool: {name}"))
+        }
     }
 }

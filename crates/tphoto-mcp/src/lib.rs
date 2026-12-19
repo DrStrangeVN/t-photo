@@ -2,6 +2,7 @@
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
 pub mod tools;
+pub mod tools_v2;
 
 #[cfg(test)]
 mod tests;
@@ -97,14 +98,32 @@ pub fn handle_mcp_request(req: &Value) -> Option<Value> {
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             match tools::call_tool(tool_name, &args) {
-                Ok(val) => {
+                Ok(mut val) => {
+                    let mut content = Vec::new();
+                    if let Some(obj) = val.as_object_mut() {
+                        if let Some(img_b64) = obj
+                            .remove("_mcp_image_base64")
+                            .and_then(|v| v.as_str().map(ToString::to_string))
+                        {
+                            let mime = obj
+                                .remove("_mcp_image_mime")
+                                .and_then(|v| v.as_str().map(ToString::to_string))
+                                .unwrap_or_else(|| "image/jpeg".to_string());
+                            content.push(json!({
+                                "type": "image",
+                                "data": img_b64,
+                                "mimeType": mime
+                            }));
+                        }
+                    }
                     let pretty =
                         serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string());
+                    content.push(json!({ "type": "text", "text": pretty }));
                     json!({
                         "jsonrpc": "2.0",
                         "id": req_id,
                         "result": {
-                            "content": [{ "type": "text", "text": pretty }],
+                            "content": content,
                             "isError": false
                         }
                     })
