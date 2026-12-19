@@ -106,3 +106,48 @@ fn sanitize_recommended_presets_strips_dead_and_duplicate_ids() {
     ]);
     assert_eq!(cleaned, vec!["cinestill-800t", "kodak-2383-print"]);
 }
+
+#[test]
+fn phase2_local_ai_catalog_is_strictly_commercial_safe_and_enforces_ram_budget() {
+    let tmp_dir = std::env::temp_dir().join(format!("tphoto_ai_mgr_{}", std::process::id()));
+    let catalog = crate::commercial_safe_model_catalog(&tmp_dir);
+    assert!(
+        catalog.len() >= 7,
+        "catalog must expose Apple Vision ANE + 6 commercial-safe ONNX/CoreML models"
+    );
+    for m in &catalog {
+        assert!(m.commercial_safe, "model {} must be commercial-safe", m.id);
+        assert!(
+            crate::is_license_commercial_safe(&m.license),
+            "model {} license {} must pass commercial check",
+            m.id,
+            m.license
+        );
+        assert!(
+            !m.license.to_ascii_uppercase().contains("NC"),
+            "non-commercial CC-BY-NC model must NEVER enter catalog: {}",
+            m.id
+        );
+    }
+    assert!(!crate::is_license_commercial_safe("CC-BY-NC-4.0"));
+    assert!(crate::is_license_commercial_safe("Apache-2.0"));
+    assert!(crate::is_license_commercial_safe("MIT"));
+    assert!(crate::is_license_commercial_safe("BSD-3-Clause"));
+
+    let mut mgr = crate::LocalAiModelManager::new(tmp_dir.clone());
+    // Sequentially warm EVERY optional model — LRU eviction MUST keep RAM strictly <= 1400 MB (< 1.5 GB)
+    for m in catalog.iter().filter(|m| !m.builtin) {
+        let active_ram = mgr.acquire_model(&m.id).expect("acquire model");
+        assert!(
+            active_ram <= crate::MAX_AI_RAM_BUDGET_MB,
+            "active RAM {} MB exceeded hard budget {} MB after acquiring {}",
+            active_ram,
+            crate::MAX_AI_RAM_BUDGET_MB,
+            m.id
+        );
+    }
+    mgr.unload_optional_models();
+    let unloaded = mgr.status();
+    assert_eq!(unloaded.active_ram_mb, 120);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

@@ -420,6 +420,107 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     p_lens.effects.lens_vignette = 52.0;
     cases.push(("phase1_lens_distortion_vignette", p_lens, 2.5));
 
+    // Case 18: Phase 2 — RasterMask (PackBits RLE R8) + Smart Deband
+    let mut alpha_r8 = vec![0u8; 32 * 24];
+    for y in 4..20usize {
+        for x in 6..26usize {
+            alpha_r8[y * 32 + x] = 255;
+        }
+    }
+    let alpha_b64 = tphoto_engine::encode_alpha_rle_b64(&alpha_r8);
+    let mut p_p2_raster = DevelopParams::default();
+    p_p2_raster.detail.deband = 54.0;
+    p_p2_raster.masks.push(LocalMask {
+        id: "m-raster".into(),
+        name: "AI Subject Raster".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 85.0,
+        combine_op: tphoto_engine::MaskCombineOp::Add,
+        shape: MaskShape::RasterMask {
+            width: 32,
+            height: 24,
+            alpha_rle_b64: alpha_b64.clone(),
+            feather: 20.0,
+        },
+        exposure: 0.42,
+        contrast: 16.0,
+        temp: 18.0,
+        clarity: 20.0,
+        ..LocalMask::default()
+    });
+    cases.push(("phase2_raster_mask_and_deband", p_p2_raster, 3.0));
+
+    // Case 19: Phase 2 — BrushStrokes + MaskCombineOp (Subtract & Intersect)
+    let mut p_p2_brush = DevelopParams::default();
+    p_p2_brush.masks.push(LocalMask {
+        id: "m-base".into(),
+        name: "Base Radial".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 90.0,
+        combine_op: tphoto_engine::MaskCombineOp::Add,
+        shape: MaskShape::RadialGradient {
+            center_x: 0.5,
+            center_y: 0.5,
+            radius_x: 0.42,
+            radius_y: 0.42,
+            feather: 45.0,
+        },
+        exposure: 0.35,
+        ..LocalMask::default()
+    });
+    p_p2_brush.masks.push(LocalMask {
+        id: "m-sub".into(),
+        name: "Subtract Brush".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 100.0,
+        combine_op: tphoto_engine::MaskCombineOp::Subtract,
+        shape: MaskShape::BrushStrokes {
+            strokes: vec![tphoto_engine::BrushStroke {
+                points: vec![[0.35, 0.5], [0.65, 0.5]],
+                radius: 0.14,
+                feather: 35.0,
+                flow: 95.0,
+                erase: false,
+                auto_mask: false,
+            }],
+        },
+        exposure: -0.30,
+        saturation: 20.0,
+        ..LocalMask::default()
+    });
+    cases.push(("phase2_brush_combine_op", p_p2_brush, 3.5));
+
+    // Case 20: Phase 2 — 2-Band AI Portrait Studio + Optical AI Lens Blur (Bokeh)
+    let p_p2_portrait = DevelopParams {
+        portrait: tphoto_engine::PortraitParams {
+            skin_smooth_low: 55.0,
+            skin_texture_keep: 65.0,
+            blemish_remove: 45.0,
+            dark_circle_remove: 30.0,
+            skin_tone_even: 40.0,
+            shine_remove: 35.0,
+            teeth_whiten: 30.0,
+            eye_enhance: 40.0,
+            face_boxes: vec![[0.52, 0.38, 0.44, 0.40]],
+        },
+        lens_blur: tphoto_engine::OpticalLensBlurParams {
+            enabled: true,
+            blur_amount: 42.0,
+            focal_distance: 0.85,
+            blade_count: 7,
+            cats_eye: 25.0,
+            specular_bloom: 35.0,
+            depth_mask_rle_b64: alpha_b64,
+            depth_mask_w: 32,
+            depth_mask_h: 24,
+        },
+        ..DevelopParams::default()
+    };
+    cases.push(("phase2_portrait_studio_and_lens_blur", p_p2_portrait, 4.0));
+
     // Prepare Kodak 2383 LUT payload matching load_lut_texture command (including RGB16F float data)
     let kodak = resolve_lut("lut:kodak-2383").expect("resolve kodak lut");
     let mut kodak_u8 = Vec::with_capacity(kodak.data.len() * 3);

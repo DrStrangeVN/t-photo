@@ -1,4 +1,5 @@
 // language: Rust, file: crates/tphoto-engine/src/pipeline.rs, target: macOS aarch64
+use crate::ai_ops::{apply_deband_buf, apply_optical_lens_blur_buf, apply_portrait_studio_buf};
 use crate::color::{
     agx_highlight_shoulder, apply_calibration, apply_cat16_white_balance, apply_color_grading,
     apply_hsl, apply_point_colors, linear_to_srgb, luminance, rgb_to_hsl, srgb_to_linear,
@@ -7,7 +8,8 @@ use crate::color::{
 use crate::error::{EngineError, Result};
 use crate::io::RgbF32Image;
 use crate::lut::{resolve_lut, Lut3D};
-use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskShape};
+use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskCombineOp, MaskShape};
+use crate::vision::{decode_alpha_rle_b64, rasterize_brush_strokes};
 use image::{imageops::FilterType, Rgb, RgbImage};
 use rayon::prelude::*;
 
@@ -346,9 +348,74 @@ pub fn evaluate_pixel_color_grade(
     (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
 }
 
+struct PreparedMask<'a> {
+    mask: &'a LocalMask,
+    raster: Option<(u32, u32, Vec<u8>)>,
+}
+
+fn prepare_masks<'a>(masks: &[&'a LocalMask], aspect: f32) -> Vec<PreparedMask<'a>> {
+    masks
+        .iter()
+        .map(|&mask| {
+            let raster = match &mask.shape {
+                MaskShape::RasterMask {
+                    width,
+                    height,
+                    alpha_rle_b64,
+                    ..
+                } => {
+                    let expected = (*width as usize).saturating_mul(*height as usize);
+                    if expected > 0 && !alpha_rle_b64.is_empty() {
+                        decode_alpha_rle_b64(alpha_rle_b64, expected)
+                            .map(|buf| (*width, *height, buf))
+                    } else {
+                        None
+                    }
+                }
+                MaskShape::BrushStrokes { strokes } => {
+                    let buf = rasterize_brush_strokes(strokes, 256, 256, aspect);
+                    Some((256, 256, buf))
+                }
+                _ => None,
+            };
+            PreparedMask { mask, raster }
+        })
+        .collect()
+}
+
+#[inline]
+fn sample_r8_bilinear(data: &[u8], w: u32, h: u32, u: f32, v: f32) -> f32 {
+    let wi = w.max(1);
+    let hi = h.max(1);
+    let fx = (u.clamp(0.0, 1.0) * wi as f32 - 0.5).clamp(0.0, (wi - 1) as f32);
+    let fy = (v.clamp(0.0, 1.0) * hi as f32 - 0.5).clamp(0.0, (hi - 1) as f32);
+    let x0 = fx.floor() as u32;
+    let y0 = fy.floor() as u32;
+    let x1 = (x0 + 1).min(wi - 1);
+    let y1 = (y0 + 1).min(hi - 1);
+    let tx = fx - x0 as f32;
+    let ty = fy - y0 as f32;
+    let at = |x: u32, y: u32| -> f32 {
+        data.get((y * wi + x) as usize).copied().unwrap_or(0) as f32 / 255.0
+    };
+    let top = at(x0, y0) + (at(x1, y0) - at(x0, y0)) * tx;
+    let bot = at(x0, y1) + (at(x1, y1) - at(x0, y1)) * tx;
+    top + (bot - top) * ty
+}
+
+#[inline]
+fn combine_mask_alpha(op: MaskCombineOp, w: f32, prev_w: f32) -> f32 {
+    match op {
+        MaskCombineOp::Add => w,
+        MaskCombineOp::Subtract => (w * (1.0 - prev_w)).clamp(0.0, 1.0),
+        MaskCombineOp::Intersect => (w * prev_w).clamp(0.0, 1.0),
+    }
+}
+
 /// Evaluate local mask alpha (0.0..=1.0) at normalized coordinate (nx, ny).
-fn evaluate_mask_weight(mask: &LocalMask, nx: f32, ny: f32, r: f32, g: f32, b: f32) -> f32 {
-    let raw = match mask.shape {
+fn evaluate_mask_weight(pm: &PreparedMask<'_>, nx: f32, ny: f32, r: f32, g: f32, b: f32) -> f32 {
+    let mask = pm.mask;
+    let raw = match &mask.shape {
         MaskShape::LinearGradient {
             start_x,
             start_y,
@@ -421,6 +488,13 @@ fn evaluate_mask_weight(mask: &LocalMask, nx: f32, ny: f32, r: f32, g: f32, b: f
             let f = (feather / 100.0).clamp(0.05, 1.0);
             let w = (1.0 - (dist - (1.0 - f)) / f).clamp(0.0, 1.0);
             w * w * (3.0 - 2.0 * w)
+        }
+        MaskShape::RasterMask { .. } | MaskShape::BrushStrokes { .. } => {
+            if let Some((rw, rh, ref buf)) = pm.raster {
+                sample_r8_bilinear(buf, rw, rh, nx, ny)
+            } else {
+                0.0
+            }
         }
     };
 
@@ -900,7 +974,9 @@ fn run_develop_stages_f32(
         .and_then(|id| resolve_lut(id).ok());
 
     // Stage 1: Optical Lens Vignette + Pixel-wise Global Color Grade + Unlimited Local Masks
-    let active_masks: Vec<&LocalMask> = params.masks.iter().filter(|m| m.enabled).collect();
+    let active_mask_refs: Vec<&LocalMask> = params.masks.iter().filter(|m| m.enabled).collect();
+    let aspect = width as f32 / height.max(1) as f32;
+    let active_masks = prepare_masks(&active_mask_refs, aspect);
     let lens_vig = params.effects.lens_vignette;
     work.par_iter_mut().enumerate().for_each(|(idx, dst)| {
         let x = idx % width;
@@ -928,10 +1004,14 @@ fn run_develop_stages_f32(
             loaded_lut.as_ref(),
         );
 
-        // Apply active local adjustment masks
+        // Apply active local adjustment masks (including AI Raster, Freehand Brush & Add/Sub/Intersect)
         if !active_masks.is_empty() {
-            for mask in &active_masks {
-                let w = evaluate_mask_weight(mask, nx, ny, r, g, b);
+            let mut prev_w = 0.0f32;
+            for pm in &active_masks {
+                let mask = pm.mask;
+                let raw_w = evaluate_mask_weight(pm, nx, ny, r, g, b);
+                let w = combine_mask_alpha(mask.combine_op, raw_w, prev_w);
+                prev_w = w;
                 if w <= 1e-4 {
                     continue;
                 }
@@ -1071,9 +1151,19 @@ fn run_develop_stages_f32(
         });
     }
 
+    // Stage 2b: Edge-Preserving Smart Deband / Deposterize (kills 8-bit sky & gradient banding)
+    if params.detail.deband > 0.5 {
+        apply_deband_buf(&mut work, width, height, params.detail.deband);
+    }
+
+    // Stage 2c: Evoto-Class 2-Band Frequency Separation AI Portrait Studio (0đ/photo)
+    if !params.portrait.is_identity() {
+        apply_portrait_studio_buf(&mut work, width, height, &params.portrait);
+    }
+
     // Stage 3: Multi-Scale Presence (Clarity + Texture) & Unsharp Mask Sharpening (Global + Local Masks)
-    let has_mask_clarity = active_masks.iter().any(|m| m.clarity.abs() > 1e-3);
-    let has_mask_sharpness = active_masks.iter().any(|m| m.sharpness.abs() > 1e-3);
+    let has_mask_clarity = active_masks.iter().any(|pm| pm.mask.clarity.abs() > 1e-3);
+    let has_mask_sharpness = active_masks.iter().any(|pm| pm.mask.sharpness.abs() > 1e-3);
     let need_clarity = params.clarity.abs() > 1e-3 || has_mask_clarity;
     let need_texture = params.texture.abs() > 1e-3;
     let need_sharpen = params.detail.sharpen_amount > 1e-3 || has_mask_sharpness;
@@ -1090,10 +1180,13 @@ fn run_develop_stages_f32(
                     let y = i / width;
                     let nx = (x as f32 + 0.5) / (width.max(1) as f32);
                     let ny = (y as f32 + 0.5) / (height.max(1) as f32);
-                    for mask in &active_masks {
-                        if mask.clarity.abs() > 1e-3 {
-                            let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
-                            total_clarity += (mask.clarity / 100.0) * 0.55 * mw;
+                    let mut prev_w = 0.0f32;
+                    for pm in &active_masks {
+                        let raw_w = evaluate_mask_weight(pm, nx, ny, p[0], p[1], p[2]);
+                        let mw = combine_mask_alpha(pm.mask.combine_op, raw_w, prev_w);
+                        prev_w = mw;
+                        if pm.mask.clarity.abs() > 1e-3 {
+                            total_clarity += (pm.mask.clarity / 100.0) * 0.55 * mw;
                         }
                     }
                 }
@@ -1130,10 +1223,13 @@ fn run_develop_stages_f32(
                     let y = i / width;
                     let nx = (x as f32 + 0.5) / (width.max(1) as f32);
                     let ny = (y as f32 + 0.5) / (height.max(1) as f32);
-                    for mask in &active_masks {
-                        if mask.sharpness.abs() > 1e-3 {
-                            let mw = evaluate_mask_weight(mask, nx, ny, p[0], p[1], p[2]);
-                            total += (mask.sharpness / 100.0) * 0.65 * mw;
+                    let mut prev_w = 0.0f32;
+                    for pm in &active_masks {
+                        let raw_w = evaluate_mask_weight(pm, nx, ny, p[0], p[1], p[2]);
+                        let mw = combine_mask_alpha(pm.mask.combine_op, raw_w, prev_w);
+                        prev_w = mw;
+                        if pm.mask.sharpness.abs() > 1e-3 {
+                            total += (pm.mask.sharpness / 100.0) * 0.65 * mw;
                         }
                     }
                 }
@@ -1144,6 +1240,11 @@ fn run_develop_stages_f32(
                 }
             });
         }
+    }
+
+    // Stage 3c: Optical AI Lens Blur (5/7/9-blade polygonal Bokeh + Cat's Eye + Specular Bloom)
+    if params.lens_blur.enabled && params.lens_blur.blur_amount > 0.5 {
+        apply_optical_lens_blur_buf(&mut work, width, height, &params.lens_blur);
     }
 
     // Stage 4: 35mm Optical Halation & Orton Dream Glow (Beats Lightroom!)

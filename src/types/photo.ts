@@ -66,6 +66,7 @@ export interface DetailParams {
   noise_luminance: number;
   noise_color: number;
   skin_smooth: number;
+  deband?: number;
 }
 
 export interface EffectsParams {
@@ -112,13 +113,114 @@ export interface CropTransform {
   perspective_h: number;
 }
 
+export type MaskCombineOp = "add" | "subtract" | "intersect";
+
+export interface BrushStroke {
+  points: Array<[number, number]>;
+  radius: number;
+  feather: number;
+  flow: number;
+  erase: boolean;
+  auto_mask: boolean;
+}
+
+export interface OpticalLensBlurParams {
+  enabled: boolean;
+  blur_amount: number;
+  focal_distance: number;
+  blade_count: 5 | 7 | 9;
+  cats_eye: number;
+  specular_bloom: number;
+  depth_mask_rle_b64: string;
+  depth_mask_w: number;
+  depth_mask_h: number;
+}
+
+export interface PortraitParams {
+  skin_smooth_low: number;
+  skin_texture_keep: number;
+  blemish_remove: number;
+  dark_circle_remove: number;
+  skin_tone_even: number;
+  shine_remove: number;
+  teeth_whiten: number;
+  eye_enhance: number;
+  face_boxes: Array<[number, number, number, number]>;
+}
+
+export interface AutoGeometrySuggestion {
+  straighten_deg: number;
+  horizon_confidence: number;
+  saliency_rect: [number, number, number, number];
+  crop_left: number;
+  crop_top: number;
+  crop_right: number;
+  crop_bottom: number;
+}
+
+export interface VisionFaceLandmarks {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  quality: number;
+  face_contour: Array<[number, number]>;
+  left_eye: Array<[number, number]>;
+  right_eye: Array<[number, number]>;
+  outer_lips: Array<[number, number]>;
+  inner_lips: Array<[number, number]>;
+}
+
+export interface FaceStudioAnalysis {
+  faces: VisionFaceLandmarks[];
+  face_boxes: Array<[number, number, number, number]>;
+  eye_sharpness_score: number;
+  blink_detected: boolean;
+  capture_quality: number;
+  skin_mask: MaskShape | null;
+  eyes_mask: MaskShape | null;
+  lips_mask: MaskShape | null;
+  teeth_mask: MaskShape | null;
+}
+
+export interface AiMaskResult {
+  mask: LocalMask;
+  used_vision: boolean;
+  face_boxes: Array<[number, number, number, number]>;
+}
+
+export interface LocalAiModelSpec {
+  id: string;
+  name: string;
+  task: string;
+  license: string;
+  commercial_safe: boolean;
+  runtime: string;
+  disk_mb: number;
+  ram_mb: number;
+  filename: string;
+  builtin: boolean;
+  installed: boolean;
+  active_in_ram: boolean;
+}
+
+export interface LocalAiMemoryStatus {
+  max_ram_budget_mb: number;
+  active_ram_mb: number;
+  active_models: string[];
+  models_dir: string;
+  models: LocalAiModelSpec[];
+}
+
 export type MaskShape =
   | { type: "linear_gradient"; start_x: number; start_y: number; end_x: number; end_y: number }
   | { type: "radial_gradient"; center_x: number; center_y: number; radius_x: number; radius_y: number; feather: number }
   | { type: "luminance_range"; min_luma: number; max_luma: number; smoothness: number }
   | { type: "color_range"; target_hue: number; hue_range: number; min_sat: number }
   | { type: "sky_auto"; horizon_y: number; feather: number }
-  | { type: "subject_radial"; center_x: number; center_y: number; radius: number; feather: number };
+  | { type: "subject_radial"; center_x: number; center_y: number; radius: number; feather: number }
+  | { type: "raster_mask"; width: number; height: number; alpha_rle_b64: string; feather: number }
+  | { type: "brush_strokes"; strokes: BrushStroke[] };
 
 export interface LocalMask {
   id: string;
@@ -126,6 +228,7 @@ export interface LocalMask {
   enabled: boolean;
   inverted: boolean;
   opacity: number;
+  combine_op?: MaskCombineOp;
   shape: MaskShape;
   exposure: number;
   contrast: number;
@@ -181,6 +284,8 @@ export interface DevelopParams {
   linear_color_science?: boolean;
   point_colors?: PointColorSwatch[];
   lens_profile_name?: string | null;
+  lens_blur?: OpticalLensBlurParams;
+  portrait?: PortraitParams;
 }
 
 export interface ExifMetadata {
@@ -457,6 +562,7 @@ export function defaultDevelopParams(): DevelopParams {
       noise_luminance: 0,
       noise_color: 0,
       skin_smooth: 0,
+      deband: 0,
     },
     effects: {
       vignette_amount: 0,
@@ -492,6 +598,36 @@ export function defaultDevelopParams(): DevelopParams {
     linear_color_science: false,
     point_colors: [],
     lens_profile_name: null,
+    lens_blur: defaultOpticalLensBlur(),
+    portrait: defaultPortraitParams(),
+  };
+}
+
+export function defaultOpticalLensBlur(): OpticalLensBlurParams {
+  return {
+    enabled: false,
+    blur_amount: 0,
+    focal_distance: 0.15,
+    blade_count: 7,
+    cats_eye: 25,
+    specular_bloom: 35,
+    depth_mask_rle_b64: "",
+    depth_mask_w: 0,
+    depth_mask_h: 0,
+  };
+}
+
+export function defaultPortraitParams(): PortraitParams {
+  return {
+    skin_smooth_low: 0,
+    skin_texture_keep: 75,
+    blemish_remove: 0,
+    dark_circle_remove: 0,
+    skin_tone_even: 0,
+    shine_remove: 0,
+    teeth_whiten: 0,
+    eye_enhance: 0,
+    face_boxes: [],
   };
 }
 
@@ -570,6 +706,7 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
       noise_luminance: clamp(src.detail.noise_luminance * f, 0, 100),
       noise_color: clamp(src.detail.noise_color * f, 0, 100),
       skin_smooth: clamp(src.detail.skin_smooth * f, 0, 100),
+      deband: clamp((src.detail.deband ?? 0) * f, 0, 100),
     },
     effects: {
       ...src.effects,
@@ -593,5 +730,20 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
       lum_shift: clamp(sw.lum_shift * f, -100, 100),
     })),
     lens_profile_name: src.lens_profile_name ?? null,
+    lens_blur: src.lens_blur
+      ? { ...src.lens_blur, blur_amount: clamp(src.lens_blur.blur_amount * f, 0, 100) }
+      : defaultOpticalLensBlur(),
+    portrait: src.portrait
+      ? {
+          ...src.portrait,
+          skin_smooth_low: clamp(src.portrait.skin_smooth_low * f, 0, 100),
+          blemish_remove: clamp(src.portrait.blemish_remove * f, 0, 100),
+          dark_circle_remove: clamp(src.portrait.dark_circle_remove * f, 0, 100),
+          skin_tone_even: clamp(src.portrait.skin_tone_even * f, 0, 100),
+          shine_remove: clamp(src.portrait.shine_remove * f, 0, 100),
+          teeth_whiten: clamp(src.portrait.teeth_whiten * f, 0, 100),
+          eye_enhance: clamp(src.portrait.eye_enhance * f, 0, 100),
+        }
+      : defaultPortraitParams(),
   };
 }

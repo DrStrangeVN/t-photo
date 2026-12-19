@@ -1,10 +1,13 @@
 // language: TypeScript, file: src/components/RightInspector.tsx, target: React 19
 import React, { useState } from "react";
 import {
+  Aperture,
+  Brush,
   ChevronDown,
   ChevronRight,
   ClipboardCopy,
   ClipboardPaste,
+  Eraser,
   Eye,
   EyeOff,
   FlipHorizontal2,
@@ -13,18 +16,24 @@ import {
   Plus,
   RotateCcw,
   RotateCw,
+  ScanFace,
   Sparkles,
   Trash2,
+  Wand2,
   Zap,
 } from "lucide-react";
-import type {
-  BuiltinLutInfo,
-  DevelopParams,
-  ExifMetadata,
-  HslChannels,
-  LocalLutFile,
-  LocalMask,
-  PointColorSwatch,
+import {
+  type BuiltinLutInfo,
+  type DevelopParams,
+  type ExifMetadata,
+  type FaceStudioAnalysis,
+  type HslChannels,
+  type LocalLutFile,
+  type LocalMask,
+  type MaskCombineOp,
+  type PointColorSwatch,
+  defaultOpticalLensBlur,
+  defaultPortraitParams,
 } from "../types/photo";
 import type { LiveHistogram } from "../engine/webglPipeline";
 import { HistogramPanel } from "./HistogramPanel";
@@ -51,6 +60,22 @@ interface Props {
   onExportXmp: () => void;
   selectedMaskId: string | null;
   onSelectMaskId: (id: string | null) => void;
+  activePhotoId: string | null;
+  showMaskOverlay: boolean;
+  onToggleMaskOverlay: () => void;
+  maskBrushMode: boolean;
+  onToggleMaskBrushMode: () => void;
+  objectRemoveMode: boolean;
+  onToggleObjectRemoveMode: () => void;
+  aiMaskBusy: boolean;
+  faceAnalysis: FaceStudioAnalysis | null;
+  onAiGenerateMask: (
+    kind: "subject" | "person" | "background" | "face_skin" | "face_eyes" | "face_lips" | "face_teeth",
+  ) => Promise<void>;
+  onAiAutoStraighten: () => Promise<void>;
+  onAiDetectPortrait: () => Promise<void>;
+  onAiSyncPortraitBatch: () => Promise<void>;
+  onAiLensBlurAutoDepth: () => Promise<void>;
 }
 
 const SliderRow: React.FC<{
@@ -171,6 +196,20 @@ export const RightInspector: React.FC<Props> = ({
   onExportXmp,
   selectedMaskId,
   onSelectMaskId,
+  activePhotoId,
+  showMaskOverlay,
+  onToggleMaskOverlay,
+  maskBrushMode,
+  onToggleMaskBrushMode,
+  objectRemoveMode,
+  onToggleObjectRemoveMode,
+  aiMaskBusy,
+  faceAnalysis,
+  onAiGenerateMask,
+  onAiAutoStraighten,
+  onAiDetectPortrait,
+  onAiSyncPortraitBatch,
+  onAiLensBlurAutoDepth,
 }) => {
   const [openSections, setOpenSections] = useState<Record<string, boolean>>({
     basic: true,
@@ -179,6 +218,8 @@ export const RightInspector: React.FC<Props> = ({
     pointColor: false,
     grading: false,
     detail: true,
+    portrait: false,
+    lensBlur: false,
     effects: false,
     calibration: false,
     masks: false,
@@ -186,10 +227,23 @@ export const RightInspector: React.FC<Props> = ({
     crop: false,
   });
   const [hslTab, setHslTab] = useState<"hue" | "saturation" | "luminance">("hue");
+  const [portraitBusy, setPortraitBusy] = useState(false);
+  const [straightenBusy, setStraightenBusy] = useState(false);
+  const [lensBlurBusy, setLensBlurBusy] = useState(false);
 
   const toggle = (k: string) => setOpenSections((s) => ({ ...s, [k]: !s[k] }));
+  const portrait = params.portrait ?? defaultPortraitParams();
+  const lensBlur = params.lens_blur ?? defaultOpticalLensBlur();
 
-  const addMask = (kind: "linear" | "radial" | "sky" | "subject" | "luma" | "color") => {
+  const updatePortrait = (patch: Partial<typeof portrait>, label?: string) => {
+    onChange({ ...params, portrait: { ...portrait, ...patch } }, label);
+  };
+
+  const updateLensBlur = (patch: Partial<typeof lensBlur>, label?: string) => {
+    onChange({ ...params, lens_blur: { ...lensBlur, ...patch } }, label);
+  };
+
+  const addMask = (kind: "linear" | "radial" | "sky" | "subject" | "luma" | "color" | "brush") => {
     const id = `mask-${Date.now().toString(36)}`;
     let mask: LocalMask = {
       id,
@@ -197,6 +251,7 @@ export const RightInspector: React.FC<Props> = ({
       enabled: true,
       inverted: false,
       opacity: 100,
+      combine_op: "add",
       shape: { type: "radial_gradient", center_x: 0.5, center_y: 0.5, radius_x: 0.35, radius_y: 0.35, feather: 65 },
       exposure: 0.35,
       contrast: 10,
@@ -209,7 +264,12 @@ export const RightInspector: React.FC<Props> = ({
       dehaze: 0,
       sharpness: 0,
     };
-    if (kind === "linear") {
+    if (kind === "brush") {
+      mask.name = "Brush Mask";
+      mask.shape = { type: "brush_strokes", strokes: [] };
+      mask.exposure = 0.25;
+      mask.clarity = 12;
+    } else if (kind === "linear") {
       mask.name = "Linear Gradient";
       mask.shape = { type: "linear_gradient", start_x: 0.5, start_y: 0.0, end_x: 0.5, end_y: 0.52 };
       mask.exposure = -0.45;
@@ -243,6 +303,9 @@ export const RightInspector: React.FC<Props> = ({
     onChange({ ...params, masks: nextMasks }, `Thêm ${mask.name}`);
     onSelectMaskId(id);
     setOpenSections((s) => ({ ...s, masks: true }));
+    if (kind === "brush" && !maskBrushMode) {
+      onToggleMaskBrushMode();
+    }
   };
 
   const activeMask = params.masks.find((m) => m.id === selectedMaskId) ?? null;
@@ -735,6 +798,249 @@ export const RightInspector: React.FC<Props> = ({
               onChange({ ...params, detail: { ...params.detail, skin_smooth } })
             }
           />
+          <SliderRow
+            label="Smart Deband (Khử dải màu trời)"
+            value={params.detail.deband ?? 0}
+            min={0}
+            max={100}
+            onChange={(deband) =>
+              onChange({ ...params, detail: { ...params.detail, deband } })
+            }
+          />
+          <button
+            type="button"
+            disabled={!activePhotoId}
+            onClick={onToggleObjectRemoveMode}
+            className="w-full py-1.5 rounded-lg text-[11px] font-medium flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+            style={{
+              background: objectRemoveMode ? "var(--accent)" : "var(--control-bg)",
+              color: objectRemoveMode ? "#FFFFFF" : "var(--ink-1)",
+            }}
+          >
+            <Eraser className="w-3.5 h-3.5" />
+            {objectRemoveMode ? "Đang bật Cọ Xoá Vật Thể (AI PatchMatch)" : "AI Object Removal Brush (Xoá vật thể)"}
+          </button>
+        </Section>
+
+        {/* 5B. AI PORTRAIT STUDIO (0đ/ẢNH · 2-BAND FREQUENCY SEPARATION) */}
+        <Section
+          title="AI Portrait Studio · 0đ/ảnh"
+          badge={
+            portrait.skin_smooth_low > 0 ||
+            portrait.blemish_remove > 0 ||
+            portrait.eye_enhance > 0 ||
+            portrait.teeth_whiten > 0
+              ? "ON"
+              : portrait.face_boxes.length > 0
+                ? `${portrait.face_boxes.length} Face`
+                : undefined
+          }
+          open={openSections.portrait}
+          onToggle={() => toggle("portrait")}
+        >
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              disabled={!activePhotoId || portraitBusy}
+              onClick={async () => {
+                setPortraitBusy(true);
+                try {
+                  await onAiDetectPortrait();
+                } finally {
+                  setPortraitBusy(false);
+                }
+              }}
+              className="py-1.5 px-2 rounded-lg text-[10px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+              style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+            >
+              <ScanFace className="w-3.5 h-3.5" />
+              {portraitBusy ? "Đang quét ANE..." : "Detect Face (ANE)"}
+            </button>
+            <button
+              type="button"
+              disabled={!activePhotoId || portraitBusy}
+              onClick={async () => {
+                setPortraitBusy(true);
+                try {
+                  await onAiSyncPortraitBatch();
+                } finally {
+                  setPortraitBusy(false);
+                }
+              }}
+              className="py-1.5 px-2 rounded-lg text-[10px] font-medium flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+              style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              title="Đồng bộ công thức Retouch chân dung hàng loạt (tự nhận diện mặt từng ảnh bằng ANE)"
+            >
+              <Sparkles className="w-3 h-3" /> Batch Sync
+            </button>
+          </div>
+          {faceAnalysis && (
+            <div
+              className="px-2 py-1.5 rounded-lg text-[10px] flex items-center justify-between gap-1 font-mono-num"
+              style={{ background: "var(--well-bg)", color: "var(--ink-2)" }}
+            >
+              <span>
+                {faceAnalysis.faces.length} mặt · Nét mắt {Math.round(faceAnalysis.eye_sharpness_score)}/100
+              </span>
+              {faceAnalysis.blink_detected && (
+                <span className="px-1.5 py-0.5 rounded text-[9px]" style={{ background: "rgba(239,68,68,0.2)", color: "#FCA5A5" }}>
+                  Nhắm mắt
+                </span>
+              )}
+            </div>
+          )}
+          <SliderRow
+            label="Skin Smooth (Tần số thấp)"
+            value={portrait.skin_smooth_low}
+            min={0}
+            max={100}
+            onChange={(skin_smooth_low) => updatePortrait({ skin_smooth_low })}
+          />
+          <SliderRow
+            label="Pore Texture Keep (Giữ lỗ chân lông)"
+            value={portrait.skin_texture_keep}
+            min={0}
+            max={100}
+            defaultValue={70}
+            onChange={(skin_texture_keep) => updatePortrait({ skin_texture_keep })}
+          />
+          <SliderRow
+            label="Blemish Remove (Xoá mụn)"
+            value={portrait.blemish_remove}
+            min={0}
+            max={100}
+            onChange={(blemish_remove) => updatePortrait({ blemish_remove })}
+          />
+          <SliderRow
+            label="Dark Circles (Quầng thâm mắt)"
+            value={portrait.dark_circle_remove}
+            min={0}
+            max={100}
+            onChange={(dark_circle_remove) => updatePortrait({ dark_circle_remove })}
+          />
+          <SliderRow
+            label="Skin Tone Even (Đều màu da)"
+            value={portrait.skin_tone_even}
+            min={0}
+            max={100}
+            onChange={(skin_tone_even) => updatePortrait({ skin_tone_even })}
+          />
+          <SliderRow
+            label="Shine Remove (Khử bóng dầu)"
+            value={portrait.shine_remove}
+            min={0}
+            max={100}
+            onChange={(shine_remove) => updatePortrait({ shine_remove })}
+          />
+          <SliderRow
+            label="Teeth Whiten (Làm trắng răng)"
+            value={portrait.teeth_whiten}
+            min={0}
+            max={100}
+            onChange={(teeth_whiten) => updatePortrait({ teeth_whiten })}
+          />
+          <SliderRow
+            label="Eye Enhance (Sáng & nét mắt)"
+            value={portrait.eye_enhance}
+            min={0}
+            max={100}
+            onChange={(eye_enhance) => updatePortrait({ eye_enhance })}
+          />
+        </Section>
+
+        {/* 5C. OPTICAL AI LENS BLUR (BOKEH) */}
+        <Section
+          title="Optical Lens Blur · Bokeh"
+          badge={lensBlur.enabled ? `${Math.round(lensBlur.blur_amount)}%` : undefined}
+          open={openSections.lensBlur}
+          onToggle={() => toggle("lensBlur")}
+        >
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => updateLensBlur({ enabled: !lensBlur.enabled }, lensBlur.enabled ? "Tắt Lens Blur" : "Bật Lens Blur")}
+              className="px-2.5 py-1.5 rounded-lg text-[10px] font-semibold cursor-pointer"
+              style={{
+                background: lensBlur.enabled ? "var(--accent)" : "var(--control-bg)",
+                color: lensBlur.enabled ? "#FFFFFF" : "var(--ink-2)",
+              }}
+            >
+              {lensBlur.enabled ? "ON" : "OFF"}
+            </button>
+            <button
+              type="button"
+              disabled={!activePhotoId || lensBlurBusy}
+              onClick={async () => {
+                setLensBlurBusy(true);
+                try {
+                  await onAiLensBlurAutoDepth();
+                } finally {
+                  setLensBlurBusy(false);
+                }
+              }}
+              className="flex-1 py-1.5 px-2 rounded-lg text-[10px] font-semibold flex items-center justify-center gap-1 cursor-pointer disabled:opacity-40"
+              style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+            >
+              <Aperture className="w-3.5 h-3.5" />
+              {lensBlurBusy ? "Đang tách sâu..." : "Auto Subject Depth (ANE)"}
+            </button>
+          </div>
+          {lensBlur.depth_mask_w > 0 && (
+            <div className="text-[10px] font-mono-num px-2 py-1 rounded-md" style={{ background: "var(--well-bg)", color: "var(--ok)" }}>
+              Subject Depth Map: {lensBlur.depth_mask_w}×{lensBlur.depth_mask_h} ANE
+            </div>
+          )}
+          <SliderRow
+            label="Blur Amount (Độ xoá phông)"
+            value={lensBlur.blur_amount}
+            min={0}
+            max={100}
+            onChange={(blur_amount) => updateLensBlur({ blur_amount, enabled: blur_amount > 0 ? true : lensBlur.enabled })}
+          />
+          <SliderRow
+            label="Focal Distance (Mặt phẳng nét)"
+            value={Math.round(lensBlur.focal_distance * 100)}
+            min={0}
+            max={100}
+            defaultValue={85}
+            unit="%"
+            onChange={(v) => updateLensBlur({ focal_distance: Number((v / 100).toFixed(2)) })}
+          />
+          <div className="flex items-center justify-between text-[11px]">
+            <span style={{ color: "var(--ink-2)" }}>Aperture Blades (Lá khẩu)</span>
+            <div className="flex items-center gap-1">
+              {([5, 7, 9] as const).map((b) => (
+                <button
+                  key={b}
+                  type="button"
+                  onClick={() => updateLensBlur({ blade_count: b }, `Bokeh ${b} lá khẩu`)}
+                  className="px-2 py-0.5 rounded text-[10px] font-mono-num cursor-pointer"
+                  style={{
+                    background: lensBlur.blade_count === b ? "var(--accent-soft)" : "var(--control-bg)",
+                    color: lensBlur.blade_count === b ? "var(--accent-text)" : "var(--ink-2)",
+                  }}
+                >
+                  {b}
+                </button>
+              ))}
+            </div>
+          </div>
+          <SliderRow
+            label="Cat's Eye Bokeh (Mắt mèo viền)"
+            value={lensBlur.cats_eye}
+            min={0}
+            max={100}
+            defaultValue={25}
+            onChange={(cats_eye) => updateLensBlur({ cats_eye })}
+          />
+          <SliderRow
+            label="Specular Bloom (Quầng bokeh)"
+            value={lensBlur.specular_bloom}
+            min={0}
+            max={100}
+            defaultValue={30}
+            onChange={(specular_bloom) => updateLensBlur({ specular_bloom })}
+          />
         </Section>
 
         {/* 6. EFFECTS & 35MM OPTICS */}
@@ -859,16 +1165,61 @@ export const RightInspector: React.FC<Props> = ({
 
         {/* 7. LOCAL MASKS */}
         <Section
-          title="Masking · Mặt nạ cục bộ"
+          title="Masking · AI Vision & Brush"
           badge={params.masks.length > 0 ? `${params.masks.length}` : undefined}
           open={openSections.masks}
           onToggle={() => toggle("masks")}
         >
-          <div className="flex flex-wrap gap-1">
+          {/* Apple Vision ANE 1-Click Pixel-Accurate Masks */}
+          <div className="space-y-1">
+            <div className="flex items-center justify-between">
+              <span className="text-[9px] uppercase tracking-wider font-semibold" style={{ color: "var(--ink-3)" }}>
+                Apple Vision ANE (0ms GPU)
+              </span>
+              <button
+                type="button"
+                onClick={onToggleMaskOverlay}
+                className="px-1.5 py-0.5 rounded text-[9px] font-mono-num cursor-pointer"
+                style={{
+                  background: showMaskOverlay ? "rgba(244,63,94,0.22)" : "var(--control-bg)",
+                  color: showMaskOverlay ? "#FDA4AF" : "var(--ink-2)",
+                }}
+                title="Hiện/Ẩn lớp phủ đỏ Ruby Mask Overlay (Phím O)"
+              >
+                Overlay [O] {showMaskOverlay ? "ON" : "OFF"}
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  ["subject", "AI Subject"],
+                  ["person", "AI Person"],
+                  ["background", "AI BG"],
+                  ["face_skin", "Face Skin"],
+                  ["face_eyes", "Eyes"],
+                  ["face_lips", "Lips"],
+                  ["face_teeth", "Teeth"],
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  disabled={!activePhotoId || aiMaskBusy}
+                  onClick={() => onAiGenerateMask(k)}
+                  className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] font-medium cursor-pointer disabled:opacity-40"
+                  style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+                >
+                  <Sparkles className="w-2.5 h-2.5" /> {lbl}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-1 pt-0.5">
             {(
               [
+                ["brush", "Brush"],
                 ["sky", "AI Sky"],
-                ["subject", "Subject"],
                 ["linear", "Linear"],
                 ["radial", "Radial"],
                 ["luma", "Luma"],
@@ -931,22 +1282,83 @@ export const RightInspector: React.FC<Props> = ({
 
               {activeMask && (
                 <div className="p-2 rounded-xl space-y-2" style={{ background: "var(--well-bg)" }}>
-                  <div className="flex items-center justify-between">
-                    <span className="text-[10px] font-semibold" style={{ color: "var(--ink-2)" }}>
+                  <div className="flex items-center justify-between gap-1">
+                    <span className="text-[10px] font-semibold truncate" style={{ color: "var(--ink-2)" }}>
                       {activeMask.name}
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => updateMask({ ...activeMask, inverted: !activeMask.inverted })}
-                      className="px-2 py-0.5 rounded text-[10px] cursor-pointer"
-                      style={{
-                        background: activeMask.inverted ? "var(--accent-soft)" : "var(--control-bg)",
-                        color: activeMask.inverted ? "var(--accent-text)" : "var(--ink-2)",
-                      }}
-                    >
-                      {activeMask.inverted ? "Inverted" : "Normal"}
-                    </button>
+                    <div className="flex items-center gap-1 shrink-0">
+                      <select
+                        value={activeMask.combine_op ?? "add"}
+                        onChange={(e) =>
+                          updateMask({ ...activeMask, combine_op: e.target.value as MaskCombineOp })
+                        }
+                        className="px-1.5 py-0.5 rounded text-[9px] font-mono-num outline-none cursor-pointer"
+                        style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+                        title="Phép kết hợp Mask (Add / Subtract / Intersect)"
+                      >
+                        <option value="add">Add</option>
+                        <option value="subtract">Sub</option>
+                        <option value="intersect">Int</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={() => updateMask({ ...activeMask, inverted: !activeMask.inverted })}
+                        className="px-2 py-0.5 rounded text-[10px] cursor-pointer"
+                        style={{
+                          background: activeMask.inverted ? "var(--accent-soft)" : "var(--control-bg)",
+                          color: activeMask.inverted ? "var(--accent-text)" : "var(--ink-2)",
+                        }}
+                      >
+                        {activeMask.inverted ? "Inv" : "Norm"}
+                      </button>
+                    </div>
                   </div>
+                  {activeMask.shape.type === "raster_mask" && (
+                    <SliderRow
+                      label="Edge Feather (Mềm biên AI)"
+                      value={activeMask.shape.feather}
+                      min={0}
+                      max={100}
+                      defaultValue={15}
+                      onChange={(feather) =>
+                        updateMask({
+                          ...activeMask,
+                          shape: { ...(activeMask.shape as Extract<LocalMask["shape"], { type: "raster_mask" }>), feather },
+                        })
+                      }
+                    />
+                  )}
+                  {activeMask.shape.type === "brush_strokes" && (
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={onToggleMaskBrushMode}
+                        className="flex-1 py-1 px-2 rounded-lg text-[10px] font-semibold flex items-center justify-center gap-1 cursor-pointer"
+                        style={{
+                          background: maskBrushMode ? "var(--accent)" : "var(--control-bg)",
+                          color: maskBrushMode ? "#FFFFFF" : "var(--ink-1)",
+                        }}
+                      >
+                        <Brush className="w-3 h-3" />
+                        {maskBrushMode ? "Đang vẽ Brush [B]" : `Vẽ cọ (${activeMask.shape.strokes.length} nét)`}
+                      </button>
+                      {activeMask.shape.strokes.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateMask({
+                              ...activeMask,
+                              shape: { type: "brush_strokes", strokes: [] },
+                            })
+                          }
+                          className="px-2 py-1 rounded-lg text-[10px] cursor-pointer"
+                          style={{ background: "rgba(239,68,68,0.16)", color: "#FCA5A5" }}
+                        >
+                          Xoá nét
+                        </button>
+                      )}
+                    </div>
+                  )}
                   <SliderRow
                     label="Opacity"
                     value={activeMask.opacity}
@@ -1272,6 +1684,23 @@ export const RightInspector: React.FC<Props> = ({
 
         {/* 10. CROP & GEOMETRY */}
         <Section title="Crop & Geometry" open={openSections.crop} onToggle={() => toggle("crop")}>
+          <button
+            type="button"
+            disabled={!activePhotoId || straightenBusy}
+            onClick={async () => {
+              setStraightenBusy(true);
+              try {
+                await onAiAutoStraighten();
+              } finally {
+                setStraightenBusy(false);
+              }
+            }}
+            className="w-full py-1.5 rounded-lg text-[10px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-40"
+            style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+          >
+            <Wand2 className="w-3.5 h-3.5" />
+            {straightenBusy ? "Đang cân đường chân trời (ANE)..." : "AI Auto Straighten & Smart Crop"}
+          </button>
           <div className="flex items-center gap-1.5">
             <button
               type="button"

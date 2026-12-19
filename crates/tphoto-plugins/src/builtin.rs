@@ -409,6 +409,7 @@ pub fn apply_builtin_plugin(
                 enabled: true,
                 inverted: false,
                 opacity: (90.0 * f).clamp(0.0, 100.0),
+                combine_op: Default::default(),
                 shape: MaskShape::SkyAuto {
                     horizon_y: 0.56,
                     feather: 42.0,
@@ -439,6 +440,7 @@ pub fn apply_builtin_plugin(
                 enabled: true,
                 inverted: false,
                 opacity: (82.0 * f).clamp(0.0, 100.0),
+                combine_op: Default::default(),
                 shape: MaskShape::RadialGradient {
                     center_x: 0.22,
                     center_y: 0.18,
@@ -634,6 +636,7 @@ pub fn apply_builtin_plugin(
                 enabled: true,
                 inverted: false,
                 opacity: (88.0 * f).clamp(0.0, 100.0),
+                combine_op: Default::default(),
                 shape: MaskShape::SubjectRadial {
                     center_x: 0.5,
                     center_y: 0.44,
@@ -669,6 +672,7 @@ pub fn apply_builtin_plugin(
                 enabled: true,
                 inverted: false,
                 opacity: (80.0 * f).clamp(0.0, 100.0),
+                combine_op: Default::default(),
                 shape: MaskShape::SkyAuto {
                     horizon_y: 0.45,
                     feather: 48.0,

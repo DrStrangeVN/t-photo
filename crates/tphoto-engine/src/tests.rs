@@ -767,3 +767,214 @@ fn phase1_native_macos_f32_decode_and_16bit_icc_export() {
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn phase2_rle_codec_guided_filter_brush_and_horizon_detection() {
+    use crate::params::BrushStroke;
+    use crate::vision::{
+        decode_alpha_rle_b64, detect_horizon_and_smart_crop, encode_alpha_rle_b64,
+        rasterize_brush_strokes, refine_alpha_guided_filter,
+    };
+
+    // 1. PackBits RLE + Base64 lossless roundtrip across runs & literals
+    let mut alpha = vec![0u8; 32 * 24];
+    for y in 0..24usize {
+        for x in 0..32usize {
+            alpha[y * 32 + x] = if (6..26).contains(&x) && (4..20).contains(&y) {
+                255
+            } else if x == 5 {
+                ((y * 11) % 255) as u8
+            } else {
+                0
+            };
+        }
+    }
+    let encoded = encode_alpha_rle_b64(&alpha);
+    assert!(
+        encoded.len() < alpha.len(),
+        "RLE should compress constant matte regions"
+    );
+    let decoded = decode_alpha_rle_b64(&encoded, alpha.len());
+    assert_eq!(decoded, Some(alpha));
+
+    // 2. Guided-Filter edge-aware alpha matting preserves sharp contrast boundary
+    let guide = RgbImage::from_fn(32, 24, |x, _| {
+        if x < 16 {
+            Rgb([220, 220, 220])
+        } else {
+            Rgb([24, 24, 24])
+        }
+    });
+    let rough: Vec<u8> = (0..24)
+        .flat_map(|_| (0..32).map(|x| if x < 16 { 245u8 } else { 10u8 }))
+        .collect();
+    let refined = refine_alpha_guided_filter(&guide, &rough, 2);
+    assert_eq!(refined.len(), 32 * 24);
+    assert!(refined[12 * 32 + 4] > 210);
+    assert!(refined[12 * 32 + 28] < 45);
+
+    // 3. Brush stroke rasterization (paint + erase)
+    let strokes = vec![
+        BrushStroke {
+            points: vec![[0.2, 0.5], [0.8, 0.5]],
+            radius: 0.15,
+            feather: 30.0,
+            flow: 100.0,
+            erase: false,
+            auto_mask: false,
+        },
+        BrushStroke {
+            points: vec![[0.5, 0.5]],
+            radius: 0.08,
+            feather: 10.0,
+            flow: 100.0,
+            erase: true,
+            auto_mask: false,
+        },
+    ];
+    let matte = rasterize_brush_strokes(&strokes, 64, 64, 1.0);
+    assert!(
+        matte[32 * 64 + 16] > 200,
+        "painted region must be near-opaque"
+    );
+    assert!(
+        matte[32 * 64 + 32] < 40,
+        "erased center hole must be cleared"
+    );
+    assert_eq!(matte[4 * 64 + 4], 0, "unpainted corner must remain 0");
+
+    // 4. Horizon & smart crop detection runs cleanly on tilted synthetic horizon
+    let tilted = RgbImage::from_fn(120, 90, |x, y| {
+        let horizon = 45.0 + (x as f32 - 60.0) * 0.07; // ~4 deg tilt
+        if (y as f32) < horizon {
+            Rgb([140, 185, 235])
+        } else {
+            Rgb([42, 68, 48])
+        }
+    });
+    let sug = detect_horizon_and_smart_crop(&tilted);
+    assert!(sug.straighten_deg.is_finite());
+    assert!(sug.crop_right > sug.crop_left && sug.crop_bottom > sug.crop_top);
+}
+
+#[test]
+fn phase2_deband_portrait_lens_blur_and_patchmatch_object_removal() {
+    use crate::ai_ops::inpaint_object_removal;
+    use crate::params::{BrushStroke, MaskCombineOp, OpticalLensBlurParams, PortraitParams};
+    use crate::vision::encode_alpha_rle_b64;
+
+    // 1. PatchMatch Object Removal seamlessly removes a black occluder block from a smooth sky gradient
+    let occluded = RgbImage::from_fn(96, 64, |x, y| {
+        if (40..56).contains(&x) && (24..40).contains(&y) {
+            Rgb([8, 8, 8])
+        } else {
+            let r = (120.0 + (x as f32 / 96.0) * 40.0) as u8;
+            let g = (160.0 + (y as f32 / 64.0) * 30.0) as u8;
+            Rgb([r, g, 215])
+        }
+    });
+    let mut hole_mask = vec![0u8; 96 * 64];
+    for y in 23..41usize {
+        for x in 39..57usize {
+            hole_mask[y * 96 + x] = 255;
+        }
+    }
+    let clean = inpaint_object_removal(&occluded, &hole_mask);
+    let center_px = clean.get_pixel(48, 32).0;
+    assert!(
+        center_px[0] > 90 && center_px[1] > 125 && center_px[2] > 175,
+        "PatchMatch must fill the dark occluder with surrounding sky gradient, got {center_px:?}"
+    );
+
+    // 2. Full Stage 1b/2b/2c/3c pipeline with RasterMask, Subtract combine_op, Deband, Portrait & Lens Blur
+    let portrait_img = RgbImage::from_fn(80, 80, |x, y| {
+        // Warm skin patch with a dark blemish dot + cool background with specular highlight
+        if (20..60).contains(&x) && (16..64).contains(&y) {
+            if (x as i32 - 40).abs() <= 1 && (y as i32 - 40).abs() <= 1 {
+                Rgb([120, 72, 60])
+            } else {
+                Rgb([214, 162, 134])
+            }
+        } else if x == 8 && y == 8 {
+            Rgb([255, 252, 240])
+        } else {
+            Rgb([36, 74, 128])
+        }
+    });
+    let mut alpha = vec![0u8; 40 * 40];
+    for y in 8..32usize {
+        for x in 10..30usize {
+            alpha[y * 40 + x] = 255;
+        }
+    }
+    let rle = encode_alpha_rle_b64(&alpha);
+    let mut params = DevelopParams::default();
+    params.detail.deband = 48.0;
+    params.portrait = PortraitParams {
+        skin_smooth_low: 65.0,
+        skin_texture_keep: 60.0,
+        blemish_remove: 75.0,
+        dark_circle_remove: 40.0,
+        skin_tone_even: 50.0,
+        shine_remove: 45.0,
+        teeth_whiten: 35.0,
+        eye_enhance: 45.0,
+        face_boxes: vec![[0.2, 0.18, 0.6, 0.62]],
+    };
+    params.lens_blur = OpticalLensBlurParams {
+        enabled: true,
+        blur_amount: 55.0,
+        focal_distance: 0.88,
+        blade_count: 7,
+        cats_eye: 30.0,
+        specular_bloom: 45.0,
+        depth_mask_rle_b64: rle.clone(),
+        depth_mask_w: 40,
+        depth_mask_h: 40,
+    };
+    params.masks.push(LocalMask {
+        id: "r1".into(),
+        name: "Subject Raster".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 90.0,
+        combine_op: MaskCombineOp::Add,
+        shape: MaskShape::RasterMask {
+            width: 40,
+            height: 40,
+            alpha_rle_b64: rle,
+            feather: 12.0,
+        },
+        exposure: 0.35,
+        ..LocalMask::default()
+    });
+    params.masks.push(LocalMask {
+        id: "b1".into(),
+        name: "Subtract Brush".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 100.0,
+        combine_op: MaskCombineOp::Subtract,
+        shape: MaskShape::BrushStrokes {
+            strokes: vec![BrushStroke {
+                points: vec![[0.5, 0.5]],
+                radius: 0.12,
+                feather: 30.0,
+                flow: 100.0,
+                erase: false,
+                auto_mask: false,
+            }],
+        },
+        exposure: -0.25,
+        ..LocalMask::default()
+    });
+
+    let out = process_image(&portrait_img, &params).expect("phase 2 pipeline");
+    assert_eq!(out.dimensions(), (80, 80));
+    let blemish_before = portrait_img.get_pixel(40, 40).0[0];
+    let blemish_after = out.get_pixel(40, 40).0[0];
+    assert!(
+        blemish_after > blemish_before + 15,
+        "2-band portrait retouch must lift/blend dark skin blemish: before={blemish_before}, after={blemish_after}"
+    );
+}

@@ -3,6 +3,9 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AiEditSuggestion,
+  AiMaskResult,
+  AutoGeometrySuggestion,
+  BrushStroke,
   BuiltinLutInfo,
   CatalogCollection,
   CatalogPhoto,
@@ -10,11 +13,13 @@ import type {
   ExportColorSpace,
   ExportFormat,
   ExportOptions,
+  FaceStudioAnalysis,
   ImageAnalysis,
   LlmConfig,
   LlmDiscoveryResult,
   LlmTestResult,
   LocalAdobeScanResult,
+  LocalAiMemoryStatus,
   LocalLutFile,
   LutTexturePayload,
   McpHubInfo,
@@ -22,6 +27,7 @@ import type {
   PhotoSnapshot,
   PluginApplyResult,
   PluginInfo,
+  PortraitParams,
 } from "../types/photo";
 
 export type { ExportOptions };
@@ -98,6 +104,23 @@ export const api = {
     invoke<void>("remove_photo_from_collection", { collectionId, photoId }),
   listCollectionPhotoIds: (collectionId: string) =>
     invoke<string[]>("list_collection_photo_ids", { collectionId }),
+
+  aiGenerateMask: (
+    photoId: string,
+    kind: "subject" | "person" | "background" | "face_skin" | "face_eyes" | "face_lips" | "face_teeth",
+  ) => invoke<AiMaskResult>("ai_generate_mask", { photoId, kind }),
+  aiAutoStraightenAndCrop: (photoId: string) =>
+    invoke<AutoGeometrySuggestion>("ai_auto_straighten_and_crop", { photoId }),
+  aiAnalyzePortraitFaces: (photoId: string) =>
+    invoke<FaceStudioAnalysis>("ai_analyze_portrait_faces", { photoId }),
+  aiRemoveObjectBrush: (photoId: string, strokes: BrushStroke[]) =>
+    invoke<CatalogPhoto>("ai_remove_object_brush", { photoId, strokes }),
+  aiSyncPortraitBatch: (sourcePortrait: PortraitParams, targetPhotoIds: string[]) =>
+    invoke<number>("ai_sync_portrait_batch", { sourcePortrait, targetPhotoIds }),
+  getLocalAiModelsStatus: () => invoke<LocalAiMemoryStatus>("get_local_ai_models_status"),
+  acquireLocalAiModel: (modelId: string) =>
+    invoke<LocalAiMemoryStatus>("acquire_local_ai_model", { modelId }),
+  unloadLocalAiModels: () => invoke<LocalAiMemoryStatus>("unload_local_ai_models"),
   renderProcessedPreview: (photoId: string, params: DevelopParams, maxEdge?: number) =>
     invoke<PreviewPayload>("render_processed_preview", { photoId, params, maxEdge }),
   savePhotoDevelop: (photoId: string, params: DevelopParams) =>

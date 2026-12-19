@@ -3,6 +3,7 @@
 
 pub mod director;
 pub mod llm_bridge;
+pub mod models;
 
 #[cfg(test)]
 mod tests;
@@ -12,4 +13,8 @@ pub use llm_bridge::{
     derive_models_url, direct_photo_edit, discover_llm_models, normalize_completions_url,
     sanitize_recommended_preset_ids, test_llm_bridge, LlmConfig, LlmDiscoveryResult, LlmTestResult,
     CURATED_LLM_PRESET_IDS,
+};
+pub use models::{
+    commercial_safe_model_catalog, is_license_commercial_safe, LocalAiMemoryStatus,
+    LocalAiModelManager, LocalAiModelSpec, MAX_AI_RAM_BUDGET_MB,
 };

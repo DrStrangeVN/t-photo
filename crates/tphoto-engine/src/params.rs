@@ -225,6 +225,7 @@ pub struct DetailParams {
     pub noise_luminance: f32, // 0..=100
     pub noise_color: f32,     // 0..=100
     pub skin_smooth: f32,     // 0..=100 (frequency-separated portrait skin retouch)
+    pub deband: f32,          // 0..=100 (edge-preserving gradient deband / deposterize)
 }
 
 impl Default for DetailParams {
@@ -237,6 +238,7 @@ impl Default for DetailParams {
             noise_luminance: 0.0,
             noise_color: 0.0,
             skin_smooth: 0.0,
+            deband: 0.0,
         }
     }
 }
@@ -384,7 +386,138 @@ impl CropTransform {
     }
 }
 
-/// Local Mask kind (Lightroom Masking parity).
+/// Mask boolean combination operator against the preceding active mask layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaskCombineOp {
+    #[default]
+    Add,
+    Subtract,
+    Intersect,
+}
+
+/// Freehand brush stroke for local masking or AI Object Removal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BrushStroke {
+    pub points: Vec<[f32; 2]>, // normalized 0..=1 points
+    pub radius: f32,           // brush radius relative to image height (0.005..=0.25)
+    pub feather: f32,          // 0..=100
+    pub flow: f32,             // 0..=100
+    pub erase: bool,
+    pub auto_mask: bool,
+}
+
+impl Default for BrushStroke {
+    fn default() -> Self {
+        Self {
+            points: Vec::new(),
+            radius: 0.045,
+            feather: 55.0,
+            flow: 100.0,
+            erase: false,
+            auto_mask: false,
+        }
+    }
+}
+
+/// Optical AI Lens Blur (Bokeh) parameters — 5/7/9-blade aperture, Cat's Eye, Specular Bloom & Subject Depth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpticalLensBlurParams {
+    pub enabled: bool,
+    pub blur_amount: f32,    // 0..=100
+    pub focal_distance: f32, // 0..=1 (0.15 = foreground subject, 0.85 = background)
+    pub blade_count: u8,     // 5, 7, or 9 polygonal aperture blades
+    pub cats_eye: f32,       // 0..=100 mechanical corner bokeh squeeze
+    pub specular_bloom: f32, // 0..=100 specular highlight disc boost
+    pub depth_mask_rle_b64: String,
+    pub depth_mask_w: u32,
+    pub depth_mask_h: u32,
+}
+
+impl Default for OpticalLensBlurParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            blur_amount: 0.0,
+            focal_distance: 0.15,
+            blade_count: 7,
+            cats_eye: 25.0,
+            specular_bloom: 35.0,
+            depth_mask_rle_b64: String::new(),
+            depth_mask_w: 0,
+            depth_mask_h: 0,
+        }
+    }
+}
+
+impl OpticalLensBlurParams {
+    pub fn scale(&self, factor: f32) -> Self {
+        let mut next = self.clone();
+        next.blur_amount = (self.blur_amount * factor).clamp(0.0, 100.0);
+        next
+    }
+}
+
+/// Evoto-Class 2-Band Frequency Separation AI Portrait Studio (0đ/photo, 100% offline).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortraitParams {
+    pub skin_smooth_low: f32,    // 0..=100 low-frequency tone evening
+    pub skin_texture_keep: f32,  // 0..=100 high-frequency micro-pore retention
+    pub blemish_remove: f32,     // 0..=100 auto acne/blemish suppression
+    pub dark_circle_remove: f32, // 0..=100 under-eye shadow lift & color neutralize
+    pub skin_tone_even: f32,     // 0..=100 unify reddish/blotchy skin hues
+    pub shine_remove: f32,       // 0..=100 specular oil shine attenuation
+    pub teeth_whiten: f32,       // 0..=100 yellow teeth desaturation & bright lift
+    pub eye_enhance: f32,        // 0..=100 iris clarity & catchlight sparkle
+    pub face_boxes: Vec<[f32; 4]>,
+}
+
+impl Default for PortraitParams {
+    fn default() -> Self {
+        Self {
+            skin_smooth_low: 0.0,
+            skin_texture_keep: 75.0,
+            blemish_remove: 0.0,
+            dark_circle_remove: 0.0,
+            skin_tone_even: 0.0,
+            shine_remove: 0.0,
+            teeth_whiten: 0.0,
+            eye_enhance: 0.0,
+            face_boxes: Vec::new(),
+        }
+    }
+}
+
+impl PortraitParams {
+    pub fn is_identity(&self) -> bool {
+        self.skin_smooth_low <= 0.5
+            && self.blemish_remove <= 0.5
+            && self.dark_circle_remove <= 0.5
+            && self.skin_tone_even <= 0.5
+            && self.shine_remove <= 0.5
+            && self.teeth_whiten <= 0.5
+            && self.eye_enhance <= 0.5
+    }
+
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            skin_smooth_low: (self.skin_smooth_low * factor).clamp(0.0, 100.0),
+            skin_texture_keep: self.skin_texture_keep,
+            blemish_remove: (self.blemish_remove * factor).clamp(0.0, 100.0),
+            dark_circle_remove: (self.dark_circle_remove * factor).clamp(0.0, 100.0),
+            skin_tone_even: (self.skin_tone_even * factor).clamp(0.0, 100.0),
+            shine_remove: (self.shine_remove * factor).clamp(0.0, 100.0),
+            teeth_whiten: (self.teeth_whiten * factor).clamp(0.0, 100.0),
+            eye_enhance: (self.eye_enhance * factor).clamp(0.0, 100.0),
+            face_boxes: self.face_boxes.clone(),
+        }
+    }
+}
+
+/// Local Mask kind (Lightroom Masking + Apple Vision ANE Raster & Brush parity).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MaskShape {
@@ -421,6 +554,15 @@ pub enum MaskShape {
         radius: f32,
         feather: f32,
     },
+    RasterMask {
+        width: u32,
+        height: u32,
+        alpha_rle_b64: String,
+        feather: f32,
+    },
+    BrushStrokes {
+        strokes: Vec<BrushStroke>,
+    },
 }
 
 /// Non-destructive local adjustment mask layer.
@@ -432,6 +574,7 @@ pub struct LocalMask {
     pub enabled: bool,
     pub inverted: bool,
     pub opacity: f32, // 0..=100
+    pub combine_op: MaskCombineOp,
     pub shape: MaskShape,
     pub exposure: f32,   // -4..=4
     pub contrast: f32,   // -100..=100
@@ -453,6 +596,7 @@ impl Default for LocalMask {
             enabled: true,
             inverted: false,
             opacity: 100.0,
+            combine_op: MaskCombineOp::Add,
             shape: MaskShape::RadialGradient {
                 center_x: 0.5,
                 center_y: 0.5,
@@ -555,6 +699,10 @@ pub struct DevelopParams {
     pub linear_color_science: bool,
     pub point_colors: Vec<PointColorSwatch>,
     pub lens_profile_name: Option<String>,
+
+    // Phase 2 Apple Silicon Local AI Studio (Optical Lens Blur Bokeh + Evoto-Class AI Portrait Studio)
+    pub lens_blur: OpticalLensBlurParams,
+    pub portrait: PortraitParams,
 }
 
 impl Default for DevelopParams {
@@ -589,6 +737,8 @@ impl Default for DevelopParams {
             linear_color_science: false,
             point_colors: Vec::new(),
             lens_profile_name: None,
+            lens_blur: OpticalLensBlurParams::default(),
+            portrait: PortraitParams::default(),
         }
     }
 }
@@ -643,6 +793,7 @@ impl DevelopParams {
                 noise_luminance: (self.detail.noise_luminance * f).clamp(0.0, 100.0),
                 noise_color: (self.detail.noise_color * f).clamp(0.0, 100.0),
                 skin_smooth: (self.detail.skin_smooth * f).clamp(0.0, 100.0),
+                deband: (self.detail.deband * f).clamp(0.0, 100.0),
             },
             effects: EffectsParams {
                 vignette_amount: (self.effects.vignette_amount * f).clamp(-100.0, 100.0),
@@ -675,14 +826,26 @@ impl DevelopParams {
             linear_color_science: self.linear_color_science,
             point_colors: self.point_colors.iter().map(|s| s.scale(f)).collect(),
             lens_profile_name: self.lens_profile_name.clone(),
+            lens_blur: self.lens_blur.scale(f),
+            portrait: self.portrait.scale(f),
         }
     }
 
-    /// Merge non-crop develop look onto existing photo while preserving user's crop, geometry & heal spots.
+    /// Merge non-crop develop look onto existing photo while preserving user's crop, geometry, heal spots & detected face/depth maps.
     pub fn apply_look_preserving_crop(&self, look: &DevelopParams, amount_percent: f32) -> Self {
         let mut next = look.scaled(amount_percent);
         next.crop = self.crop;
         next.heal_spots = self.heal_spots.clone();
+        if next.portrait.face_boxes.is_empty() && !self.portrait.face_boxes.is_empty() {
+            next.portrait.face_boxes = self.portrait.face_boxes.clone();
+        }
+        if next.lens_blur.depth_mask_rle_b64.is_empty()
+            && !self.lens_blur.depth_mask_rle_b64.is_empty()
+        {
+            next.lens_blur.depth_mask_rle_b64 = self.lens_blur.depth_mask_rle_b64.clone();
+            next.lens_blur.depth_mask_w = self.lens_blur.depth_mask_w;
+            next.lens_blur.depth_mask_h = self.lens_blur.depth_mask_h;
+        }
         next
     }
 }

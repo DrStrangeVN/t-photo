@@ -15,14 +15,16 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 use tphoto_ai::{
     direct_photo_edit, discover_llm_models, test_llm_bridge, AiEditSuggestion, LlmConfig,
-    LlmDiscoveryResult, LlmTestResult,
+    LlmDiscoveryResult, LlmTestResult, LocalAiMemoryStatus,
 };
 use tphoto_engine::{
-    analyze_image, builtin_luts, color_match_lab, compute_auto_enhance, encode_jpeg_data_url,
-    export_image, export_image_f32, is_supported_photo_path, load_image, load_image_f32,
-    probe_image_dimensions, process_image, process_image_f32, read_exif, resize_fit, resolve_lut,
-    BuiltinLutInfo, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions, ImageAnalysis,
-    Lut3D,
+    analyze_faces_and_parts, analyze_image, builtin_luts, color_match_lab, compute_auto_enhance,
+    detect_horizon_and_smart_crop, encode_jpeg_data_url, export_image, export_image_f32,
+    generate_vision_raster_mask, inpaint_object_removal, is_supported_photo_path, load_image,
+    load_image_f32, probe_image_dimensions, process_image, process_image_f32,
+    rasterize_brush_strokes, read_exif, resize_fit, resolve_lut, AutoGeometrySuggestion,
+    BrushStroke, BuiltinLutInfo, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions,
+    FaceStudioAnalysis, ImageAnalysis, LocalMask, Lut3D, MaskCombineOp, PortraitParams,
 };
 use tphoto_plugins::{
     apply_any_plugin, list_all_plugins, save_user_plugin, PluginApplyResult, PluginInfo,
@@ -1069,6 +1071,322 @@ pub fn list_collection_photo_ids(
 ) -> Result<Vec<String>, String> {
     let db = state.db.lock().map_err(|e| e.to_string())?;
     db.list_collection_photo_ids(&collection_id)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiMaskResult {
+    pub mask: LocalMask,
+    pub used_vision: bool,
+    pub face_boxes: Vec<[f32; 4]>,
+}
+
+/// Generate a crisp Apple Vision ANE + Guided-Filter raster mask (Subject / Person / Background / Face Parts).
+#[tauri::command]
+pub fn ai_generate_mask(
+    photo_id: String,
+    kind: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AiMaskResult, String> {
+    let photo = state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_photo(&photo_id)?
+        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
+    let cropped = tphoto_engine::apply_geometry(&preview, &photo.develop.crop)
+        .unwrap_or_else(|_| preview.clone());
+
+    let k = kind.to_ascii_lowercase();
+    let id = format!("ai-mask-{}", Utc::now().timestamp_millis());
+    let mut face_boxes = Vec::new();
+    let (shape, name, used_vision) = match k.as_str() {
+        "person" => {
+            let (s, uv) = generate_vision_raster_mask(&cropped, true, false, 320);
+            (s, "AI Person (ANE)".to_string(), uv)
+        }
+        "background" => {
+            let (s, uv) = generate_vision_raster_mask(&cropped, false, true, 320);
+            (s, "AI Background (ANE)".to_string(), uv)
+        }
+        "face_skin" | "face_eyes" | "face_lips" | "face_teeth" => {
+            let analysis = analyze_faces_and_parts(&cropped, 512);
+            face_boxes = analysis.face_boxes;
+            let picked = match k.as_str() {
+                "face_skin" => (analysis.skin_mask, "AI Face Skin"),
+                "face_eyes" => (analysis.eyes_mask, "AI Eyes / Iris"),
+                "face_lips" => (analysis.lips_mask, "AI Lips"),
+                _ => (analysis.teeth_mask, "AI Teeth"),
+            };
+            if let Some(s) = picked.0 {
+                (s, picked.1.to_string(), true)
+            } else {
+                let (s, uv) = generate_vision_raster_mask(&cropped, true, false, 320);
+                (s, format!("{} (Subject fallback)", picked.1), uv)
+            }
+        }
+        _ => {
+            let (s, uv) = generate_vision_raster_mask(&cropped, false, false, 320);
+            (s, "AI Subject (ANE)".to_string(), uv)
+        }
+    };
+
+    let mask = LocalMask {
+        id,
+        name,
+        enabled: true,
+        inverted: false,
+        opacity: 100.0,
+        combine_op: MaskCombineOp::Add,
+        shape,
+        ..LocalMask::default()
+    };
+
+    Ok(AiMaskResult {
+        mask,
+        used_vision,
+        face_boxes,
+    })
+}
+
+/// 1-click AI Horizon Straighten + Attention-Saliency Rule-of-Thirds Smart Crop via Apple Vision ANE.
+#[tauri::command]
+pub fn ai_auto_straighten_and_crop(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<AutoGeometrySuggestion, String> {
+    let photo = state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_photo(&photo_id)?
+        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
+    Ok(detect_horizon_and_smart_crop(&preview))
+}
+
+/// Detect faces, anatomical masks, eye sharpness, and blink status via Apple Vision ANE.
+#[tauri::command]
+pub fn ai_analyze_portrait_faces(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<FaceStudioAnalysis, String> {
+    let photo = state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_photo(&photo_id)?
+        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+    let preview = load_cached_preview(&state, &photo_id, &photo.path, 640)?;
+    let cropped = tphoto_engine::apply_geometry(&preview, &photo.develop.crop)
+        .unwrap_or_else(|_| preview.clone());
+    Ok(analyze_faces_and_parts(&cropped, 512))
+}
+
+/// Multi-Band Seamless PatchMatch AI Object Removal on painted brush strokes.
+/// Saves a full-resolution lossless derivative in App Support and adds it non-destructively to the catalog.
+#[tauri::command]
+pub fn ai_remove_object_brush(
+    photo_id: String,
+    strokes: Vec<BrushStroke>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    if strokes.is_empty() {
+        return Err("Paint over an object before running AI Object Removal.".to_string());
+    }
+    let photo = state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_photo(&photo_id)?
+        .ok_or_else(|| format!("Photo not found: {photo_id}"))?;
+    let disk_src = Path::new(resolve_disk_path(&photo.path));
+    let full = load_image(disk_src).map_err(|e| e.to_string())?;
+    let mut working =
+        tphoto_engine::apply_geometry(&full, &photo.develop.crop).unwrap_or_else(|_| full.clone());
+
+    let w = working.width();
+    let h = working.height();
+    let aspect = w as f32 / h.max(1) as f32;
+
+    // Rasterize strokes into a compact mask, find ROI bounding box, and run localized PatchMatch fast
+    let mask_small = rasterize_brush_strokes(&strokes, 512, 512, aspect);
+    let (mut min_nx, mut max_nx) = (1.0f32, 0.0f32);
+    let (mut min_ny, mut max_ny) = (1.0f32, 0.0f32);
+    let mut any_painted = false;
+    for my in 0..512u32 {
+        for mx in 0..512u32 {
+            if mask_small[(my * 512 + mx) as usize] > 32 {
+                let nx = mx as f32 / 512.0;
+                let ny = my as f32 / 512.0;
+                min_nx = min_nx.min(nx);
+                max_nx = max_nx.max(nx);
+                min_ny = min_ny.min(ny);
+                max_ny = max_ny.max(ny);
+                any_painted = true;
+            }
+        }
+    }
+    if !any_painted {
+        return Err("Brush mask is empty.".to_string());
+    }
+
+    let pad_x = ((max_nx - min_nx) * 0.85).max(0.14);
+    let pad_y = ((max_ny - min_ny) * 0.85).max(0.14);
+    let rx0 =
+        (((min_nx - pad_x).clamp(0.0, 1.0) * w as f32).floor() as u32).min(w.saturating_sub(1));
+    let ry0 =
+        (((min_ny - pad_y).clamp(0.0, 1.0) * h as f32).floor() as u32).min(h.saturating_sub(1));
+    let rx1 = (((max_nx + pad_x).clamp(0.0, 1.0) * w as f32).ceil() as u32).clamp(rx0 + 1, w);
+    let ry1 = (((max_ny + pad_y).clamp(0.0, 1.0) * h as f32).ceil() as u32).clamp(ry0 + 1, h);
+    let rw = rx1 - rx0;
+    let rh = ry1 - ry0;
+
+    let roi_img = image::imageops::crop_imm(&working, rx0, ry0, rw, rh).to_image();
+    // Cap PatchMatch internal working edge at 768px for crisp < 1s synthesis on large 40MP files
+    let work_roi = resize_fit(&roi_img, 768);
+    let ww = work_roi.width();
+    let wh = work_roi.height();
+    let mut roi_mask = vec![0u8; (ww as usize) * (wh as usize)];
+    for y in 0..wh {
+        let ny = (ry0 as f32 + (y as f32 + 0.5) * (rh as f32 / wh.max(1) as f32)) / h.max(1) as f32;
+        let smy = ((ny * 511.0).round() as u32).min(511);
+        for x in 0..ww {
+            let nx =
+                (rx0 as f32 + (x as f32 + 0.5) * (rw as f32 / ww.max(1) as f32)) / w.max(1) as f32;
+            let smx = ((nx * 511.0).round() as u32).min(511);
+            roi_mask[(y * ww + x) as usize] = mask_small[(smy * 512 + smx) as usize];
+        }
+    }
+
+    let inpainted_small = inpaint_object_removal(&work_roi, &roi_mask);
+    let inpainted_roi = if ww != rw || wh != rh {
+        image::imageops::resize(
+            &inpainted_small,
+            rw,
+            rh,
+            image::imageops::FilterType::CatmullRom,
+        )
+    } else {
+        inpainted_small
+    };
+
+    // Composite only painted pixels back onto full-res working image
+    for y in 0..rh {
+        let ny = (ry0 + y) as f32 / h.max(1) as f32;
+        let smy = ((ny * 511.0).round() as u32).min(511);
+        for x in 0..rw {
+            let nx = (rx0 + x) as f32 / w.max(1) as f32;
+            let smx = ((nx * 511.0).round() as u32).min(511);
+            let a = mask_small[(smy * 512 + smx) as usize] as f32 / 255.0;
+            if a <= 0.01 {
+                continue;
+            }
+            let orig = working.get_pixel(rx0 + x, ry0 + y).0;
+            let fill = inpainted_roi.get_pixel(x, y).0;
+            let blend = |o: u8, f: u8| -> u8 {
+                (o as f32 * (1.0 - a) + f as f32 * a)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            working.put_pixel(
+                rx0 + x,
+                ry0 + y,
+                image::Rgb([
+                    blend(orig[0], fill[0]),
+                    blend(orig[1], fill[1]),
+                    blend(orig[2], fill[2]),
+                ]),
+            );
+        }
+    }
+
+    let deriv_dir = state.data_dir.join("derivatives");
+    let _ = fs::create_dir_all(&deriv_dir);
+    let stem = Path::new(&photo.filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("photo");
+    let out_path = deriv_dir.join(format!(
+        "{stem}_clean_{}.png",
+        Utc::now().timestamp_millis()
+    ));
+    working.save(&out_path).map_err(|e| e.to_string())?;
+
+    let mut imported = import_single_path(&state, &out_path)?;
+    // Preserve non-crop develop look onto clean derivative
+    let mut preserved = photo.develop.clone();
+    preserved.crop = Default::default();
+    imported.develop = preserved.clone();
+    imported.edited = true;
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        let _ = db.update_develop(&imported.id, &preserved);
+    }
+    Ok(imported)
+}
+
+/// 1-click Batch Sync Portrait across selected photos — automatically re-detecting each photo's face boxes via Apple Vision ANE!
+#[tauri::command]
+pub fn ai_sync_portrait_batch(
+    source_portrait: PortraitParams,
+    target_photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let mut updated = 0usize;
+    for pid in target_photo_ids {
+        let photo_opt = state
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_photo(&pid)?;
+        let Some(mut photo) = photo_opt else {
+            continue;
+        };
+        let mut next_portrait = source_portrait.clone();
+        if let Ok(preview) = load_cached_preview(&state, &pid, &photo.path, 512) {
+            let analysis = analyze_faces_and_parts(&preview, 384);
+            next_portrait.face_boxes = analysis.face_boxes;
+        } else {
+            next_portrait.face_boxes.clear();
+        }
+        photo.develop.portrait = next_portrait;
+        state
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .update_develop(&pid, &photo.develop)?;
+        updated += 1;
+    }
+    Ok(updated)
+}
+
+/// Inspect Local Apple Silicon AI Models & `< 1.5 GB` Unified Memory RAM Budget.
+#[tauri::command]
+pub fn get_local_ai_models_status(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LocalAiMemoryStatus, String> {
+    let mgr = state.ai_models.lock().map_err(|e| e.to_string())?;
+    Ok(mgr.status())
+}
+
+#[tauri::command]
+pub fn acquire_local_ai_model(
+    model_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<LocalAiMemoryStatus, String> {
+    let mut mgr = state.ai_models.lock().map_err(|e| e.to_string())?;
+    let _ = mgr.acquire_model(&model_id)?;
+    Ok(mgr.status())
+}
+
+#[tauri::command]
+pub fn unload_local_ai_models(
+    state: State<'_, Arc<AppState>>,
+) -> Result<LocalAiMemoryStatus, String> {
+    let mut mgr = state.ai_models.lock().map_err(|e| e.to_string())?;
+    mgr.unload_optional_models();
+    Ok(mgr.status())
 }
 
 #[tauri::command]

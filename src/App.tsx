@@ -6,16 +6,19 @@ import { api, type ExportOptions } from "./engine/tauriApi";
 import type { LiveHistogram } from "./engine/webglPipeline";
 import {
   type AiEditSuggestion,
+  type BrushStroke,
   type BuiltinLutInfo,
   type CanvasBackdrop,
   type CatalogCollection,
   type CatalogPhoto,
   type CompareMode,
   type DevelopParams,
+  type FaceStudioAnalysis,
   type ImageAnalysis,
   type LlmConfig,
   type LlmDiscoveryResult,
   type LocalLutFile,
+  type LocalMask,
   type LutTexturePayload,
   type McpHubInfo,
   type PhotoPreset,
@@ -23,6 +26,8 @@ import {
   type PluginInfo,
   type StudioMode,
   defaultDevelopParams,
+  defaultOpticalLensBlur,
+  defaultPortraitParams,
   scaleDevelopParams,
 } from "./types/photo";
 import { TopBar } from "./components/TopBar";
@@ -103,6 +108,12 @@ const MainStudioApp: React.FC = () => {
   const [cropMode, setCropMode] = useState(false);
   const [wbPickerActive, setWbPickerActive] = useState(false);
   const [healMode, setHealMode] = useState(false);
+  const [showMaskOverlay, setShowMaskOverlay] = useState(false);
+  const [maskBrushMode, setMaskBrushMode] = useState(false);
+  const [objectRemoveMode, setObjectRemoveMode] = useState(false);
+  const [objectRemoveBusy, setObjectRemoveBusy] = useState(false);
+  const [aiMaskBusy, setAiMaskBusy] = useState(false);
+  const [faceAnalysis, setFaceAnalysis] = useState<FaceStudioAnalysis | null>(null);
   const [quickAiOpen, setQuickAiOpen] = useState(false);
   const [quickAiBusy, setQuickAiBusy] = useState(false);
   const [selectedMaskId, setSelectedMaskId] = useState<string | null>(null);
@@ -224,6 +235,9 @@ const MainStudioApp: React.FC = () => {
     }
     setActivePhotoId(photo.id);
     setSelectedMaskId(null);
+    setFaceAnalysis(null);
+    setMaskBrushMode(false);
+    setObjectRemoveMode(false);
     setParams(photo.develop);
     setActivePresetId(null);
     setActivePresetRaw(null);
@@ -560,6 +574,189 @@ const MainStudioApp: React.FC = () => {
     [activePhotoId, params, commitParams, notify],
   );
 
+  // Phase 2 Apple Vision ANE & Local AI Studio Handlers
+  const handleAiGenerateMask = useCallback(
+    async (
+      kind: "subject" | "person" | "background" | "face_skin" | "face_eyes" | "face_lips" | "face_teeth",
+    ) => {
+      if (!activePhotoId) return;
+      setAiMaskBusy(true);
+      try {
+        const res = await api.aiGenerateMask(activePhotoId, kind);
+        const nextMasks = [...params.masks, res.mask];
+        const nextPortrait =
+          res.face_boxes.length > 0
+            ? { ...(params.portrait ?? defaultPortraitParams()), face_boxes: res.face_boxes }
+            : params.portrait;
+        commitParams({ ...params, masks: nextMasks, portrait: nextPortrait }, `AI Mask: ${res.mask.name}`);
+        setSelectedMaskId(res.mask.id);
+        setShowMaskOverlay(true);
+        notify(
+          `Đã tạo mặt nạ "${res.mask.name}" (${res.used_vision ? "Apple Vision ANE" : "Optical Fallback"}) · Bấm O để tắt lớp đỏ.`,
+        );
+      } catch (err) {
+        notify(`Lỗi tạo AI Mask: ${String(err)}`);
+      } finally {
+        setAiMaskBusy(false);
+      }
+    },
+    [activePhotoId, params, commitParams, notify],
+  );
+
+  const handleToggleMaskBrushMode = useCallback(() => {
+    setCropMode(false);
+    setWbPickerActive(false);
+    setHealMode(false);
+    setObjectRemoveMode(false);
+    if (maskBrushMode) {
+      setMaskBrushMode(false);
+      return;
+    }
+    const existing = params.masks.find((m) => m.id === selectedMaskId);
+    if (!existing || existing.shape.type !== "brush_strokes") {
+      const id = `mask-brush-${Date.now().toString(36)}`;
+      const brushMask: LocalMask = {
+        id,
+        name: "Brush Mask",
+        enabled: true,
+        inverted: false,
+        opacity: 100,
+        combine_op: "add",
+        shape: { type: "brush_strokes", strokes: [] },
+        exposure: 0.25,
+        contrast: 8,
+        highlights: 0,
+        shadows: 12,
+        temp: 0,
+        tint: 0,
+        saturation: 0,
+        clarity: 12,
+        dehaze: 0,
+        sharpness: 0,
+      };
+      commitParams({ ...params, masks: [...params.masks, brushMask] }, "Tạo Brush Mask");
+      setSelectedMaskId(id);
+    }
+    setShowMaskOverlay(true);
+    setMaskBrushMode(true);
+  }, [maskBrushMode, params, selectedMaskId, commitParams]);
+
+  const handleAiAutoStraighten = useCallback(async () => {
+    if (!activePhotoId) return;
+    try {
+      const sug = await api.aiAutoStraightenAndCrop(activePhotoId);
+      commitParams(
+        {
+          ...params,
+          crop: {
+            ...params.crop,
+            straighten: Number(sug.straighten_deg.toFixed(1)),
+            left: Number(sug.crop_left.toFixed(4)),
+            top: Number(sug.crop_top.toFixed(4)),
+            right: Number(sug.crop_right.toFixed(4)),
+            bottom: Number(sug.crop_bottom.toFixed(4)),
+          },
+        },
+        "AI Auto Straighten & Crop",
+      );
+      notify(
+        `Đã tự căn đường chân trời ${sug.straighten_deg >= 0 ? "+" : ""}${sug.straighten_deg.toFixed(1)}° & bố cục 1/3.`,
+      );
+    } catch (err) {
+      notify(`Lỗi AI Auto Straighten: ${String(err)}`);
+    }
+  }, [activePhotoId, params, commitParams, notify]);
+
+  const handleAiDetectPortrait = useCallback(async () => {
+    if (!activePhotoId) return;
+    try {
+      const res = await api.aiAnalyzePortraitFaces(activePhotoId);
+      setFaceAnalysis(res);
+      const cur = params.portrait ?? defaultPortraitParams();
+      commitParams(
+        { ...params, portrait: { ...cur, face_boxes: res.face_boxes } },
+        "AI Portrait Face Detect (ANE)",
+      );
+      notify(
+        res.faces.length > 0
+          ? `ANE phát hiện ${res.faces.length} khuôn mặt · Độ nét mắt ${Math.round(res.eye_sharpness_score)}/100${res.blink_detected ? " · Cảnh báo nhắm mắt" : ""}.`
+          : "Không phát hiện khuôn mặt rõ ràng trong ảnh (vẫn có thể chỉnh mịn da toàn ảnh).",
+      );
+    } catch (err) {
+      notify(`Lỗi nhận diện khuôn mặt ANE: ${String(err)}`);
+    }
+  }, [activePhotoId, params, commitParams, notify]);
+
+  const handleAiSyncPortraitBatch = useCallback(async () => {
+    if (!activePhotoId) return;
+    const targets =
+      selectedIds.length > 0
+        ? selectedIds.filter((id) => id !== activePhotoId)
+        : photos.filter((p) => p.id !== activePhotoId).map((p) => p.id);
+    if (targets.length === 0) {
+      notify("Cần ít nhất 2 ảnh trong Catalog để chạy Batch Portrait Sync.");
+      return;
+    }
+    try {
+      const cur = params.portrait ?? defaultPortraitParams();
+      const count = await api.aiSyncPortraitBatch(cur, targets);
+      const fresh = await api.listCatalogPhotos();
+      setPhotos(fresh);
+      notify(`Đã đồng bộ công thức AI Portrait Studio lên ${count} ảnh (tự định vị mặt bằng ANE).`);
+    } catch (err) {
+      notify(`Lỗi Batch Portrait Sync: ${String(err)}`);
+    }
+  }, [activePhotoId, selectedIds, photos, params.portrait, notify]);
+
+  const handleAiLensBlurAutoDepth = useCallback(async () => {
+    if (!activePhotoId) return;
+    try {
+      const res = await api.aiGenerateMask(activePhotoId, "subject");
+      if (res.mask.shape.type === "raster_mask") {
+        const cur = params.lens_blur ?? defaultOpticalLensBlur();
+        commitParams(
+          {
+            ...params,
+            lens_blur: {
+              ...cur,
+              enabled: true,
+              blur_amount: Math.max(38, cur.blur_amount),
+              depth_mask_rle_b64: res.mask.shape.alpha_rle_b64,
+              depth_mask_w: res.mask.shape.width,
+              depth_mask_h: res.mask.shape.height,
+            },
+          },
+          "AI Optical Lens Blur (ANE Depth)",
+        );
+        notify("Đã tách bản đồ độ sâu chủ thể (Apple Vision ANE) cho Optical Bokeh.");
+      }
+    } catch (err) {
+      notify(`Lỗi tách Subject Depth: ${String(err)}`);
+    }
+  }, [activePhotoId, params, commitParams, notify]);
+
+  const handleCommitObjectRemoval = useCallback(
+    async (strokes: BrushStroke[]) => {
+      if (!activePhotoId || strokes.length === 0) return;
+      setObjectRemoveBusy(true);
+      notify("Đang xoá vật thể độ phân giải gốc bằng Multi-Band PatchMatch (Rust Rayon)...");
+      try {
+        const created = await api.aiRemoveObjectBrush(activePhotoId, strokes);
+        const fresh = await api.listCatalogPhotos();
+        setPhotos(fresh);
+        loadThumbnails([created]);
+        openPhoto(created);
+        setObjectRemoveMode(false);
+        notify(`Đã xoá vật thể & lưu bản gốc mới: ${created.filename}`);
+      } catch (err) {
+        notify(`Lỗi AI Object Removal: ${String(err)}`);
+      } finally {
+        setObjectRemoveBusy(false);
+      }
+    },
+    [activePhotoId, loadThumbnails, openPhoto, notify],
+  );
+
   // Keep mutable handlers in a ref so Tauri IPC event listeners mount ONCE and never thrash on slider drags!
   const eventHandlersRef = useRef({
     activePhotoId,
@@ -729,20 +926,32 @@ const MainStudioApp: React.FC = () => {
         setShowClipping((c) => !c);
       } else if (e.key.toLowerCase() === "r") {
         setHealMode(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
         setCropMode((c) => !c);
       } else if (e.key.toLowerCase() === "h") {
         setCropMode(false);
         setWbPickerActive(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
         setHealMode((h) => !h);
+      } else if (e.key.toLowerCase() === "o") {
+        setShowMaskOverlay((v) => !v);
+      } else if (e.key.toLowerCase() === "b") {
+        handleToggleMaskBrushMode();
       } else if (e.key === "Enter" && cropMode) {
         setCropMode(false);
       } else if (e.key.toLowerCase() === "w") {
         setHealMode(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
         setWbPickerActive((w) => !w);
       } else if (e.key === "Escape") {
         setWbPickerActive(false);
         setCropMode(false);
         setHealMode(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
         setQuickAiOpen(false);
         setShortcutsOpen(false);
         setExportOpen(false);
@@ -789,6 +998,7 @@ const MainStudioApp: React.FC = () => {
     openPhoto,
     notify,
     cropMode,
+    handleToggleMaskBrushMode,
   ]);
 
   const handleExportSingle = async (opts: ExportOptions) => {
@@ -1118,12 +1328,29 @@ const MainStudioApp: React.FC = () => {
               }
               hoverPresetName={hoverPreset?.name ?? null}
               activeMask={params.masks.find((m) => m.id === selectedMaskId) ?? null}
-              onUpdateMask={(updated) =>
-                commitParams({
-                  ...params,
-                  masks: params.masks.map((m) => (m.id === updated.id ? updated : m)),
-                })
+              onUpdateMask={(updated, commitLabel) =>
+                commitParams(
+                  {
+                    ...params,
+                    masks: params.masks.map((m) => (m.id === updated.id ? updated : m)),
+                  },
+                  commitLabel,
+                )
               }
+              showMaskOverlay={showMaskOverlay}
+              onToggleMaskOverlay={() => setShowMaskOverlay((v) => !v)}
+              maskBrushMode={maskBrushMode}
+              onToggleMaskBrushMode={handleToggleMaskBrushMode}
+              objectRemoveMode={objectRemoveMode}
+              onToggleObjectRemoveMode={() => {
+                setCropMode(false);
+                setWbPickerActive(false);
+                setHealMode(false);
+                setMaskBrushMode(false);
+                setObjectRemoveMode((v) => !v);
+              }}
+              onCommitObjectRemoval={handleCommitObjectRemoval}
+              objectRemoveBusy={objectRemoveBusy}
             />
 
             {showRightDock && (
@@ -1186,6 +1413,26 @@ const MainStudioApp: React.FC = () => {
                 }}
                 selectedMaskId={selectedMaskId}
                 onSelectMaskId={setSelectedMaskId}
+                activePhotoId={activePhotoId}
+                showMaskOverlay={showMaskOverlay}
+                onToggleMaskOverlay={() => setShowMaskOverlay((v) => !v)}
+                maskBrushMode={maskBrushMode}
+                onToggleMaskBrushMode={handleToggleMaskBrushMode}
+                objectRemoveMode={objectRemoveMode}
+                onToggleObjectRemoveMode={() => {
+                  setCropMode(false);
+                  setWbPickerActive(false);
+                  setHealMode(false);
+                  setMaskBrushMode(false);
+                  setObjectRemoveMode((v) => !v);
+                }}
+                aiMaskBusy={aiMaskBusy}
+                faceAnalysis={faceAnalysis}
+                onAiGenerateMask={handleAiGenerateMask}
+                onAiAutoStraighten={handleAiAutoStraighten}
+                onAiDetectPortrait={handleAiDetectPortrait}
+                onAiSyncPortraitBatch={handleAiSyncPortraitBatch}
+                onAiLensBlurAutoDepth={handleAiLensBlurAutoDepth}
               />
             )}
           </div>

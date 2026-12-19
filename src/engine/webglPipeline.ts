@@ -1,11 +1,13 @@
 // language: TypeScript, file: src/engine/webglPipeline.ts, target: WebGL2 Multi-Pass FBO GPU Develop Engine (Full Stage 1-5 Parity)
 import type {
+  BrushStroke,
   CompareMode,
   CropTransform,
   CurvePoint,
   DevelopParams,
   LocalMask,
   LutTexturePayload,
+  PortraitParams,
   ToneCurve,
 } from "../types/photo";
 
@@ -605,6 +607,9 @@ in vec2 v_fboUv;
 out vec4 outColor;
 
 uniform sampler2D u_src;
+uniform sampler2D u_rasterMask;
+uniform sampler2D u_prevMask;
+uniform float u_hasPrevMask;
 uniform vec4 u_effectCropRect;
 uniform float u_inCropMode;
 
@@ -613,8 +618,19 @@ uniform vec4 u_maskMeta[${MASK_BATCH_SIZE}];
 uniform vec4 u_maskGeom[${MASK_BATCH_SIZE}];
 uniform vec4 u_maskTone[${MASK_BATCH_SIZE}];
 uniform vec4 u_maskColor[${MASK_BATCH_SIZE}];
+uniform int u_combineOp[${MASK_BATCH_SIZE}];
 
 ${SHARED_GLSL}
+
+float evalMaskAny(int idx, vec2 uv, vec3 col) {
+  int kind = int(u_maskMeta[idx].x + 0.5);
+  if (kind == 6) {
+    float raw = texture(u_rasterMask, clamp(uv, 0.0, 1.0)).r;
+    if (u_maskMeta[idx].y > 0.5) raw = 1.0 - raw;
+    return raw * clamp(u_maskMeta[idx].z / 100.0, 0.0, 1.0);
+  }
+  return evalMaskWeightShared(idx, uv, col, u_maskMeta, u_maskGeom);
+}
 
 void main() {
   vec4 sample0 = texture(u_src, v_fboUv);
@@ -627,9 +643,15 @@ void main() {
     ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
     : v_uv;
 
+  float prevW = u_hasPrevMask > 0.5 ? texture(u_prevMask, v_fboUv).r : 0.0;
   for (int i = 0; i < ${MASK_BATCH_SIZE}; i++) {
     if (i >= u_maskCount) break;
-    float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
+    float rawW = evalMaskAny(i, effectUv, c);
+    float mw = rawW;
+    int op = u_combineOp[i];
+    if (op == 1) mw = clamp(rawW * (1.0 - prevW), 0.0, 1.0);
+    else if (op == 2) mw = clamp(rawW * prevW, 0.0, 1.0);
+    prevW = mw;
     if (mw <= 1e-4) continue;
     vec3 mc = c;
     float mt = u_maskColor[i].x / 100.0;
@@ -679,8 +701,11 @@ out vec4 outColor;
 
 uniform sampler2D u_curColor;
 uniform sampler2D u_prevAccum;
+uniform sampler2D u_rasterMask;
+uniform sampler2D u_prevMask;
 uniform float u_hasPrev;
-uniform int u_channelMode; // 0 = clarity, 1 = sharpness
+uniform float u_hasPrevMask;
+uniform int u_channelMode; // 0 = clarity, 1 = sharpness, 2 = export final mask alpha
 uniform vec4 u_effectCropRect;
 uniform float u_inCropMode;
 
@@ -688,26 +713,44 @@ uniform int u_maskCount;
 uniform vec4 u_maskMeta[${MASK_BATCH_SIZE}];
 uniform vec4 u_maskGeom[${MASK_BATCH_SIZE}];
 uniform vec4 u_maskDetail[${MASK_BATCH_SIZE}]; // (clarity, sharpness, 0, 0)
+uniform int u_combineOp[${MASK_BATCH_SIZE}];
 
 ${SHARED_GLSL}
+
+float evalMaskAnyAcc(int idx, vec2 uv, vec3 col) {
+  int kind = int(u_maskMeta[idx].x + 0.5);
+  if (kind == 6) {
+    float raw = texture(u_rasterMask, clamp(uv, 0.0, 1.0)).r;
+    if (u_maskMeta[idx].y > 0.5) raw = 1.0 - raw;
+    return raw * clamp(u_maskMeta[idx].z / 100.0, 0.0, 1.0);
+  }
+  return evalMaskWeightShared(idx, uv, col, u_maskMeta, u_maskGeom);
+}
 
 void main() {
   vec3 c = texture(u_curColor, v_fboUv).rgb;
   float acc = u_hasPrev > 0.5 ? texture(u_prevAccum, v_fboUv).r : 0.0;
+  float prevW = u_hasPrevMask > 0.5 ? texture(u_prevMask, v_fboUv).r : 0.0;
   vec2 effectUv = u_inCropMode > 0.5
     ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
     : v_uv;
 
   for (int i = 0; i < ${MASK_BATCH_SIZE}; i++) {
     if (i >= u_maskCount) break;
+    float rawW = evalMaskAnyAcc(i, effectUv, c);
+    float mw = rawW;
+    int op = u_combineOp[i];
+    if (op == 1) mw = clamp(rawW * (1.0 - prevW), 0.0, 1.0);
+    else if (op == 2) mw = clamp(rawW * prevW, 0.0, 1.0);
+    prevW = mw;
+    if (u_channelMode == 2) continue;
     float amt = u_channelMode == 0 ? u_maskDetail[i].x : u_maskDetail[i].y;
     if (abs(amt) <= 1e-3) continue;
-    float mw = evalMaskWeightShared(i, effectUv, c, u_maskMeta, u_maskGeom);
     float gain = u_channelMode == 0 ? 0.55 : 0.65;
     acc += (amt / 100.0) * gain * mw;
   }
 
-  outColor = vec4(acc, 0.0, 0.0, 1.0);
+  outColor = vec4(u_channelMode == 2 ? prevW : acc, prevW, 0.0, 1.0);
 }
 `;
 
@@ -789,6 +832,278 @@ void main() {
   }
 
   outColor = vec4(clamp(c, 0.0, 1.0), s.a);
+}
+`;
+
+// STAGE 2b: Edge-Preserving Smart Deband / Deposterize (bit-exact uint hash match to Rust apply_deband_buf!)
+const DEBAND_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform vec4 u_deband; // amount (0..100), width, height, 0
+
+float debandHash(uint x, uint y, uint seed) {
+  uint h = x * 374761393u + y * 668265263u + seed * 1442695041u;
+  h = (h ^ (h >> 13u)) * 1274126177u;
+  h ^= h >> 16u;
+  return float(h) / 4294967295.0;
+}
+
+vec3 fetchTopDown(int x, int y, int w, int h) {
+  int cx = clamp(x, 0, w - 1);
+  int cy = clamp(y, 0, h - 1);
+  return texelFetch(u_src, ivec2(cx, h - 1 - cy), 0).rgb;
+}
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  int w = max(int(u_deband.y + 0.5), 1);
+  int h = max(int(u_deband.z + 0.5), 1);
+  int xi = clamp(int(floor(gl_FragCoord.x)), 0, w - 1);
+  int yi = clamp(h - 1 - int(floor(gl_FragCoord.y)), 0, h - 1);
+  uint ux = uint(xi);
+  uint uy = uint(yi);
+
+  float strength = clamp(u_deband.x / 100.0, 0.0, 1.0);
+  float threshold = 0.012 + strength * 0.032;
+  int radius = int(floor(4.0 + strength * 10.0 + 0.5));
+  float r1 = debandHash(ux, uy, 17u);
+  float r2 = debandHash(ux, uy, 53u);
+  int dx = int(floor((r1 * 2.0 - 1.0) * float(radius) + 0.5));
+  int dy = int(floor((r2 * 2.0 - 1.0) * float(radius) + 0.5));
+
+  vec3 c = fetchTopDown(xi, yi, w, h);
+  vec3 p1 = fetchTopDown(xi + dx, yi + dy, w, h);
+  vec3 p2 = fetchTopDown(xi - dx, yi - dy, w, h);
+  vec3 p3 = fetchTopDown(xi - dy, yi + dx, w, h);
+  vec3 p4 = fetchTopDown(xi + dy, yi - dx, w, h);
+  vec3 avg = 0.25 * (p1 + p2 + p3 + p4);
+  vec3 diff = abs(c - avg);
+  float maxDiff = max(max(diff.r, diff.g), diff.b);
+  if (maxDiff < threshold) {
+    float t = (1.0 - maxDiff / threshold) * strength;
+    float dither = (debandHash(ux, uy, 97u) - debandHash(ux, uy, 131u)) * (0.003 * strength);
+    c = clamp(c + (avg - c) * t + vec3(dither), 0.0, 1.0);
+  }
+  outColor = vec4(c, s.a);
+}
+`;
+
+// STAGE 2c: Evoto-Class 2-Band Frequency Separation AI Portrait Studio (60fps GPU preview)
+const PORTRAIT_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 v_uv;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_lowBand;
+uniform sampler2D u_midBand;
+uniform vec4 u_portraitA; // smooth_k, tex_keep, blemish_k, dark_k
+uniform vec4 u_portraitB; // even_k, shine_k, teeth_k, eye_k
+uniform vec4 u_targetSkin; // r, g, b, faceCount
+uniform vec4 u_faceBoxes[8]; // x, y, w, h
+
+${SHARED_GLSL}
+
+float skinLikelihood(vec3 rgb) {
+  vec3 hsl = rgb2hsl(rgb);
+  float hd = abs(hsl.x - 24.0);
+  hd = min(hd, 360.0 - hd);
+  float hw = clamp(1.0 - hd / 36.0, 0.0, 1.0);
+  float sw = (hsl.y >= 0.08 && hsl.y <= 0.78) ? 1.0 : 0.0;
+  float lw = (hsl.z >= 0.14 && hsl.z <= 0.92) ? 1.0 : 0.0;
+  return hw * hw * sw * lw;
+}
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  vec3 orig = s.rgb;
+  vec3 lo = texture(u_lowBand, v_fboUv).rgb;
+  vec3 mid = texture(u_midBand, v_fboUv).rgb;
+  float sk = skinLikelihood(orig);
+  int faceCount = int(u_targetSkin.w + 0.5);
+
+  float faceW = faceCount == 0 ? 1.0 : 0.0;
+  float eyeZone = 0.0;
+  float underEyeZone = 0.0;
+  float mouthZone = 0.0;
+
+  for (int i = 0; i < 8; i++) {
+    if (i >= faceCount) break;
+    vec4 fb = u_faceBoxes[i];
+    float fx = (v_uv.x - fb.x) / max(fb.z, 0.01);
+    float fy = (v_uv.y - fb.y) / max(fb.w, 0.01);
+    if (fx >= -0.18 && fx <= 1.18 && fy >= -0.18 && fy <= 1.25) {
+      float dx = (fx - 0.5) / 0.62;
+      float dy = (fy - 0.52) / 0.68;
+      float d = length(vec2(dx, dy));
+      faceW = max(faceW, max(1.0 - clamp((d - 0.65) / 0.45, 0.0, 1.0), 0.0));
+      for (int e = 0; e < 2; e++) {
+        float ecx = e == 0 ? 0.32 : 0.68;
+        float ed = length(vec2((fx - ecx) / 0.14, (fy - 0.38) / 0.08));
+        eyeZone = max(eyeZone, clamp(1.0 - ed, 0.0, 1.0));
+        float ud = length(vec2((fx - ecx) / 0.16, (fy - 0.49) / 0.07));
+        underEyeZone = max(underEyeZone, clamp(1.0 - ud, 0.0, 1.0));
+      }
+      float md = length(vec2((fx - 0.50) / 0.19, (fy - 0.76) / 0.09));
+      mouthZone = max(mouthZone, clamp(1.0 - md, 0.0, 1.0));
+    }
+  }
+
+  vec3 cur = orig;
+  float smoothK = u_portraitA.x;
+  float texKeep = u_portraitA.y;
+  float blemishK = u_portraitA.z;
+  float darkK = u_portraitA.w;
+  float evenK = u_portraitB.x;
+  float shineK = u_portraitB.y;
+  float teethK = u_portraitB.z;
+  float eyeK = u_portraitB.w;
+
+  if (blemishK > 0.0 && sk * faceW > 0.15) {
+    float dLuma = luma(lo) - luma(orig);
+    float redness = (orig.r - orig.g) - (lo.r - lo.g);
+    if (dLuma > 0.025 || redness > 0.035) {
+      float bWt = clamp(dLuma * 10.0 + redness * 8.0, 0.0, 1.0) * blemishK * sk * faceW * (1.0 - eyeZone);
+      cur = mix(cur, lo, bWt);
+    }
+  }
+
+  if (smoothK > 0.0 && sk * faceW > 0.08) {
+    vec3 hiFreq = cur - mid;
+    float edgeMag = abs(cur.r - lo.r) + abs(cur.g - lo.g) + abs(cur.b - lo.b);
+    float edgeProtect = clamp(1.0 - edgeMag * 3.8, 0.0, 1.0);
+    float maskW = smoothK * sk * faceW * edgeProtect * (1.0 - eyeZone) * (1.0 - mouthZone * 0.7);
+    vec3 smoothed = mix(cur, lo, maskW);
+    cur = clamp(smoothed + hiFreq * (texKeep * maskW * 0.85), 0.0, 1.0);
+  }
+
+  if (darkK > 0.0 && underEyeZone > 0.05) {
+    float wDc = darkK * underEyeZone * max(sk, 0.25);
+    float lift = max(luma(lo) - luma(cur), 0.0) * 1.4 + 0.045;
+    cur = clamp(cur + vec3(lift * wDc * 0.95, lift * wDc * 0.85, lift * wDc * 0.62), 0.0, 1.0);
+  }
+
+  if (evenK > 0.0 && sk * faceW > 0.12) {
+    vec3 targetHsl = rgb2hsl(u_targetSkin.rgb);
+    vec3 curHsl = rgb2hsl(cur);
+    float dh = targetHsl.x - curHsl.x;
+    if (dh > 180.0) dh -= 360.0;
+    else if (dh < -180.0) dh += 360.0;
+    float ew = evenK * sk * faceW * 0.45 * (1.0 - mouthZone);
+    float h1 = mod(curHsl.x + dh * ew + 360.0, 360.0);
+    float s1 = clamp(curHsl.y + (targetHsl.y - curHsl.y) * (ew * 0.6), 0.0, 1.0);
+    cur = hsl2rgb(vec3(h1, s1, curHsl.z));
+  }
+
+  if (shineK > 0.0 && sk * faceW > 0.08) {
+    float lum = luma(cur);
+    if (lum > 0.72) {
+      float sh = clamp((lum - 0.72) / 0.28, 0.0, 1.0) * shineK * sk * faceW;
+      float atten = 1.0 - sh * 0.22;
+      cur = clamp(cur * atten + u_targetSkin.rgb * vec3(sh * 0.14, sh * 0.14, sh * 0.12), 0.0, 1.0);
+    }
+  }
+
+  if (teethK > 0.0 && (mouthZone > 0.08 || faceCount == 0)) {
+    vec3 thsl = rgb2hsl(cur);
+    if (thsl.z > 0.48 && thsl.y < 0.46 && thsl.x >= 18.0 && thsl.x <= 72.0) {
+      float tw = teethK * (faceCount == 0 ? 0.4 : mouthZone);
+      cur = hsl2rgb(vec3(thsl.x, thsl.y * (1.0 - 0.72 * tw), min(thsl.z + 0.09 * tw, 0.98)));
+    }
+  }
+
+  if (eyeK > 0.0 && eyeZone > 0.08) {
+    float ew = eyeK * eyeZone;
+    cur = clamp(cur + (cur - mid) * (0.95 * ew), 0.0, 1.0);
+    if (luma(cur) > 0.65) {
+      cur = clamp(cur * (1.0 + 0.14 * ew), 0.0, 1.0);
+    }
+  }
+
+  outColor = vec4(clamp(cur, 0.0, 1.0), s.a);
+}
+`;
+
+// STAGE 3c: Optical AI Lens Blur (5/7/9-blade polygonal Bokeh + Cat's Eye + Specular Bloom)
+const LENS_BLUR_FRAG_SRC = `#version 300 es
+precision highp float;
+precision highp int;
+in vec2 v_uv;
+in vec2 v_fboUv;
+out vec4 outColor;
+
+uniform sampler2D u_src;
+uniform sampler2D u_depthMask;
+uniform vec4 u_blurA; // maxRadPx, focalDist, blades, catsEye
+uniform vec4 u_blurB; // specBloom, hasDepth, invW, invH
+
+${SHARED_GLSL}
+
+void main() {
+  vec4 s = texture(u_src, v_fboUv);
+  if (s.a < 0.5) {
+    outColor = s;
+    return;
+  }
+  float depth;
+  if (u_blurB.y > 0.5) {
+    depth = 1.0 - texture(u_depthMask, clamp(v_uv, 0.0, 1.0)).r * 0.85;
+  } else {
+    vec2 dd = vec2((v_uv.x - 0.5) * 1.45, (v_uv.y - 0.48) * 1.45);
+    depth = clamp(length(dd), 0.0, 1.0);
+  }
+  float coc = max(abs(depth - u_blurA.y) - 0.10, 0.0) / 0.72;
+  float rad = min(clamp(coc, 0.0, 1.0) * u_blurA.x, u_blurA.x);
+  if (rad < 0.65) {
+    outColor = s;
+    return;
+  }
+
+  vec2 rn = v_uv - vec2(0.5);
+  float rCorner = min(length(rn), 0.75);
+  float squeeze = 1.0 - u_blurA.w * rCorner * 0.75;
+  float angleC = atan(rn.y, rn.x);
+  float ca = cos(angleC);
+  float sa = sin(angleC);
+  float sector = 6.2831853 / max(u_blurA.z, 5.0);
+  float halfSec = sector * 0.5;
+
+  vec3 acc = vec3(0.0);
+  float wSum = 0.0;
+  for (int i = 0; i < 24; i++) {
+    float rNorm = sqrt((float(i) + 0.5) / 24.0);
+    float theta = float(i) * 2.3999632;
+    float localA = mod(theta, sector) - halfSec;
+    float polyScale = clamp(cos(halfSec) / max(cos(localA), 0.25), 0.72, 1.0);
+    float rShaped = rNorm * (0.4 + 0.6 * polyScale);
+    float tx = rShaped * cos(theta);
+    float ty = rShaped * sin(theta);
+    float projR = tx * ca + ty * sa;
+    float projT = -tx * sa + ty * ca;
+    float sr = projR * squeeze;
+    vec2 offPx = vec2(sr * ca - projT * sa, sr * sa + projT * ca) * rad;
+    vec2 suv = clamp(v_fboUv + vec2(offPx.x * u_blurB.z, -offPx.y * u_blurB.w), 0.0, 1.0);
+    vec3 sp = texture(u_src, suv).rgb;
+    float sl = luma(sp);
+    float wt = 1.0 + (sl > 0.72 ? (sl - 0.72) * 14.0 * u_blurB.x : 0.0);
+    acc += sp * wt;
+    wSum += wt;
+  }
+  outColor = vec4(clamp(acc / max(wSum, 1e-5), 0.0, 1.0), s.a);
 }
 `;
 
@@ -926,8 +1241,11 @@ out vec4 outColor;
 
 uniform sampler2D u_image;
 uniform sampler2D u_finalSrc;
+uniform sampler2D u_overlayRaster;
 
 uniform vec4 u_cropRect;
+uniform vec4 u_effectCropRect;
+uniform float u_inCropMode;
 uniform vec4 u_geom;
 uniform int u_rot90;
 uniform int u_flipH;
@@ -936,7 +1254,9 @@ uniform float u_rotAspect;
 
 uniform vec4 u_vignette; // amount, midpoint, roundness, feather
 uniform vec4 u_grain;    // amount, size, roughness, resScale
-uniform vec4 u_outMeta;  // outW, outH, showClipping, 0
+uniform vec4 u_outMeta;  // outW, outH, showClipping, showMaskOverlay
+uniform vec4 u_overlayMeta;
+uniform vec4 u_overlayGeom;
 uniform int u_compareMode; // 0=off, 1=before, 2=split-v, 3=split-h
 uniform float u_splitPos;
 
@@ -1017,6 +1337,27 @@ void main() {
     } else if (c.r <= 0.008 && c.g <= 0.008 && c.b <= 0.008) {
       c = vec3(0.15, 0.48, 1.0);
     }
+  }
+
+  // Ruby Mask Overlay (Lightroom O key — works for AI Vision Raster, Brush & Analytic masks!)
+  if (u_outMeta.w > 0.5) {
+    vec2 ovUv = u_inCropMode > 0.5
+      ? (v_uv - u_effectCropRect.xy) / max(u_effectCropRect.zw - u_effectCropRect.xy, vec2(1e-4))
+      : v_uv;
+    int ovKind = int(u_overlayMeta.x + 0.5);
+    float ovW = 0.0;
+    if (ovKind == 6) {
+      ovW = texture(u_overlayRaster, clamp(ovUv, 0.0, 1.0)).r;
+      if (u_overlayMeta.y > 0.5) ovW = 1.0 - ovW;
+      ovW *= clamp(u_overlayMeta.z / 100.0, 0.0, 1.0);
+    } else {
+      vec4 mArr[${MASK_BATCH_SIZE}];
+      vec4 gArr[${MASK_BATCH_SIZE}];
+      mArr[0] = u_overlayMeta;
+      gArr[0] = u_overlayGeom;
+      ovW = evalMaskWeightShared(0, ovUv, c, mArr, gArr);
+    }
+    c = mix(c, vec3(0.95, 0.22, 0.36), clamp(ovW, 0.0, 1.0) * 0.48);
   }
 
   outColor = vec4(c, 1.0);
@@ -1238,12 +1579,164 @@ interface FboTarget {
   floatFormat: boolean;
 }
 
+/** Decode PackBits-style RLE + Base64 R8 alpha mask (exact mirror of Rust vision::decode_alpha_rle_b64). */
+export function decodeAlphaRleB64(b64: string, expectedLen: number): Uint8Array | null {
+  if (!b64 || expectedLen <= 0) return null;
+  try {
+    const bin = atob(b64);
+    const out = new Uint8Array(expectedLen);
+    let i = 0;
+    let o = 0;
+    const n = bin.length;
+    while (i < n && o < expectedLen) {
+      const hdr = bin.charCodeAt(i++) & 0xff;
+      if ((hdr & 0x80) !== 0) {
+        const count = (hdr & 0x7f) + 1;
+        if (i >= n) break;
+        const val = bin.charCodeAt(i++) & 0xff;
+        const take = Math.min(count, expectedLen - o);
+        out.fill(val, o, o + take);
+        o += take;
+      } else {
+        const count = hdr + 1;
+        const take = Math.min(count, n - i, expectedLen - o);
+        for (let k = 0; k < take; k++) {
+          out[o++] = bin.charCodeAt(i++) & 0xff;
+        }
+        if (take < count) i += count - take;
+      }
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+/** Rasterize vector freehand brush strokes into R8 alpha matte (exact mirror of Rust vision::rasterize_brush_strokes). */
+export function rasterizeBrushStrokes(
+  strokes: BrushStroke[],
+  width: number,
+  height: number,
+  aspect: number,
+): Uint8Array {
+  const w = Math.max(1, width);
+  const h = Math.max(1, height);
+  const alpha = new Float32Array(w * h);
+  const asp = Math.max(0.1, aspect);
+
+  for (const stroke of strokes) {
+    if (!stroke.points || stroke.points.length === 0) continue;
+    const rad = Math.max(0.004, Math.min(0.35, stroke.radius));
+    const feather = Math.max(0.02, Math.min(1.0, stroke.feather / 100));
+    const flow = Math.max(0, Math.min(1, stroke.flow / 100));
+    const inner = 1.0 - feather;
+
+    let minX = 1, maxX = 0, minY = 1, maxY = 0;
+    for (const pt of stroke.points) {
+      if (pt[0] < minX) minX = pt[0];
+      if (pt[0] > maxX) maxX = pt[0];
+      if (pt[1] < minY) minY = pt[1];
+      if (pt[1] > maxY) maxY = pt[1];
+    }
+    const padX = rad / asp + 0.01;
+    const padY = rad + 0.01;
+    const x0 = Math.max(0, Math.min(w - 1, Math.floor((minX - padX) * w)));
+    const x1 = Math.max(0, Math.min(w - 1, Math.ceil((maxX + padX) * w)));
+    const y0 = Math.max(0, Math.min(h - 1, Math.floor((minY - padY) * h)));
+    const y1 = Math.max(0, Math.min(h - 1, Math.ceil((maxY + padY) * h)));
+
+    const pts = stroke.points;
+    for (let y = y0; y <= y1; y++) {
+      const ny = (y + 0.5) / h;
+      const row = y * w;
+      for (let x = x0; x <= x1; x++) {
+        const nx = (x + 0.5) / w;
+        let minD = 1e9;
+        if (pts.length === 1) {
+          const dx = (nx - pts[0][0]) * asp;
+          const dy = ny - pts[0][1];
+          minD = Math.hypot(dx, dy);
+        } else {
+          for (let s = 0; s < pts.length - 1; s++) {
+            const ax = pts[s][0], ay = pts[s][1];
+            const bx = pts[s + 1][0], by = pts[s + 1][1];
+            const pax = (nx - ax) * asp;
+            const pay = ny - ay;
+            const bax = (bx - ax) * asp;
+            const bay = by - ay;
+            const l2 = bax * bax + bay * bay;
+            const t = l2 <= 1e-8 ? 0 : Math.max(0, Math.min(1, (pax * bax + pay * bay) / l2));
+            const d = Math.hypot(pax - bax * t, pay - bay * t);
+            if (d < minD) minD = d;
+          }
+        }
+        const nd = minD / rad;
+        if (nd >= 1.0) continue;
+        const raw = Math.max(0, Math.min(1, 1.0 - (nd - inner) / feather));
+        const ws = raw * raw * (3.0 - 2.0 * raw) * flow;
+        const idx = row + x;
+        if (stroke.erase) {
+          alpha[idx] *= 1.0 - ws;
+        } else if (ws > alpha[idx]) {
+          alpha[idx] = ws;
+        }
+      }
+    }
+  }
+
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Math.round(Math.max(0, Math.min(1, alpha[i])) * 255);
+  }
+  return out;
+}
+
+function isPortraitIdentity(p?: PortraitParams): boolean {
+  if (!p) return true;
+  return (
+    p.skin_smooth_low <= 0.5 &&
+    p.blemish_remove <= 0.5 &&
+    p.dark_circle_remove <= 0.5 &&
+    p.skin_tone_even <= 0.5 &&
+    p.shine_remove <= 0.5 &&
+    p.teeth_whiten <= 0.5 &&
+    p.eye_enhance <= 0.5
+  );
+}
+
+function isRasterBackedMask(m: LocalMask): boolean {
+  return m.shape.type === "raster_mask" || m.shape.type === "brush_strokes";
+}
+
+function splitMaskBatches(masks: LocalMask[]): LocalMask[][] {
+  const batches: LocalMask[][] = [];
+  let cur: LocalMask[] = [];
+  for (const m of masks) {
+    if (isRasterBackedMask(m)) {
+      if (cur.length > 0) {
+        batches.push(cur);
+        cur = [];
+      }
+      batches.push([m]);
+    } else {
+      cur.push(m);
+      if (cur.length >= MASK_BATCH_SIZE) {
+        batches.push(cur);
+        cur = [];
+      }
+    }
+  }
+  if (cur.length > 0) batches.push(cur);
+  return batches;
+}
+
 function packMaskBatch(batch: LocalMask[]): {
   meta: Float32Array;
   geom: Float32Array;
   tone: Float32Array;
   color: Float32Array;
   detail: Float32Array;
+  combineOp: Int32Array;
 } {
   const n = MASK_BATCH_SIZE * 4;
   const meta = new Float32Array(n);
@@ -1251,6 +1744,7 @@ function packMaskBatch(batch: LocalMask[]): {
   const tone = new Float32Array(n);
   const color = new Float32Array(n);
   const detail = new Float32Array(n);
+  const combineOp = new Int32Array(MASK_BATCH_SIZE);
 
   batch.forEach((m, i) => {
     const o = i * 4;
@@ -1289,6 +1783,8 @@ function packMaskBatch(batch: LocalMask[]): {
       geom[o + 1] = m.shape.center_y;
       geom[o + 2] = m.shape.radius;
       geom[o + 3] = m.shape.feather;
+    } else {
+      kind = 6;
     }
     meta[o] = kind;
     meta[o + 1] = m.inverted ? 1 : 0;
@@ -1304,9 +1800,10 @@ function packMaskBatch(batch: LocalMask[]): {
     color[o + 3] = m.dehaze;
     detail[o] = m.clarity;
     detail[o + 1] = m.sharpness;
+    combineOp[i] = m.combine_op === "subtract" ? 1 : m.combine_op === "intersect" ? 2 : 0;
   });
 
-  return { meta, geom, tone, color, detail };
+  return { meta, geom, tone, color, detail, combineOp };
 }
 
 export class WebGLPhotoEngine {
@@ -1318,6 +1815,9 @@ export class WebGLPhotoEngine {
   private maskAccumProg: WebGLProgram;
   private blurProg: WebGLProgram;
   private stage2Prog: WebGLProgram;
+  private debandProg: WebGLProgram;
+  private portraitProg: WebGLProgram;
+  private lensBlurProg: WebGLProgram;
   private stage3aProg: WebGLProgram;
   private stage3bProg: WebGLProgram;
   private halThreshProg: WebGLProgram;
@@ -1328,6 +1828,11 @@ export class WebGLPhotoEngine {
   private imgTex: WebGLTexture;
   private curveTex: WebGLTexture;
   private lutTex: WebGLTexture;
+  private rasterMaskTex: WebGLTexture;
+  private depthMaskTex: WebGLTexture;
+  private overlayRasterTex: WebGLTexture;
+  private rasterCache = new Map<string, { w: number; h: number; data: Uint8Array }>();
+  private lastDepthKey = "";
   private hasLut = false;
   private lutSize = 2;
   private loadedLutId: string | null = null;
@@ -1374,6 +1879,9 @@ export class WebGLPhotoEngine {
     this.maskAccumProg = this.linkProgram(VERT_SRC, MASK_DETAIL_ACCUM_FRAG_SRC);
     this.blurProg = this.linkProgram(VERT_SRC, BLUR_FRAG_SRC);
     this.stage2Prog = this.linkProgram(VERT_SRC, STAGE2_DETAIL_FRAG_SRC);
+    this.debandProg = this.linkProgram(VERT_SRC, DEBAND_FRAG_SRC);
+    this.portraitProg = this.linkProgram(VERT_SRC, PORTRAIT_FRAG_SRC);
+    this.lensBlurProg = this.linkProgram(VERT_SRC, LENS_BLUR_FRAG_SRC);
     this.stage3aProg = this.linkProgram(VERT_SRC, STAGE3A_CLARITY_FRAG_SRC);
     this.stage3bProg = this.linkProgram(VERT_SRC, STAGE3B_SHARPEN_FRAG_SRC);
     this.halThreshProg = this.linkProgram(VERT_SRC, HALATION_THRESH_FRAG_SRC);
@@ -1383,6 +1891,9 @@ export class WebGLPhotoEngine {
 
     this.imgTex = this.createTex2D(gl.LINEAR);
     this.curveTex = this.createTex2D(gl.LINEAR);
+    this.rasterMaskTex = this.createR8Tex();
+    this.depthMaskTex = this.createR8Tex();
+    this.overlayRasterTex = this.createR8Tex();
 
     const lutTex = gl.createTexture();
     if (!lutTex) throw new Error("Failed to create 3D LUT texture");
@@ -1453,6 +1964,51 @@ export class WebGLPhotoEngine {
     return tex;
   }
 
+  private createR8Tex(): WebGLTexture {
+    const gl = this.gl;
+    const tex = this.createTex2D(gl.LINEAR);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array([0]));
+    return tex;
+  }
+
+  private resolveMaskRaster(mask: LocalMask, aspect: number): { w: number; h: number; data: Uint8Array } | null {
+    if (mask.shape.type === "raster_mask") {
+      const { width, height, alpha_rle_b64 } = mask.shape;
+      if (width <= 0 || height <= 0 || !alpha_rle_b64) return null;
+      const key = `r:${width}x${height}:${alpha_rle_b64.length}:${alpha_rle_b64.slice(0, 48)}:${alpha_rle_b64.slice(-24)}`;
+      const hit = this.rasterCache.get(key);
+      if (hit) return hit;
+      const decoded = decodeAlphaRleB64(alpha_rle_b64, width * height);
+      if (!decoded) return null;
+      const entry = { w: width, h: height, data: decoded };
+      if (this.rasterCache.size > 32) this.rasterCache.clear();
+      this.rasterCache.set(key, entry);
+      return entry;
+    }
+    if (mask.shape.type === "brush_strokes") {
+      const strokes = mask.shape.strokes;
+      const key = `b:${aspect.toFixed(3)}:${JSON.stringify(strokes)}`;
+      const hit = this.rasterCache.get(key);
+      if (hit) return hit;
+      const data = rasterizeBrushStrokes(strokes, 256, 256, aspect);
+      const entry = { w: 256, h: 256, data };
+      if (this.rasterCache.size > 32) this.rasterCache.clear();
+      this.rasterCache.set(key, entry);
+      return entry;
+    }
+    return null;
+  }
+
+  private uploadMaskToTex(tex: WebGLTexture, mask: LocalMask, aspect: number): void {
+    const resolved = this.resolveMaskRaster(mask, aspect);
+    if (!resolved) return;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, resolved.w, resolved.h, 0, gl.RED, gl.UNSIGNED_BYTE, resolved.data);
+  }
+
   private allocFboStorage(tex: WebGLTexture, w: number, h: number, useFloat: boolean): void {
     const gl = this.gl;
     gl.bindTexture(gl.TEXTURE_2D, tex);
@@ -1492,7 +2048,7 @@ export class WebGLPhotoEngine {
 
   private unbindTexUnits(): void {
     const gl = this.gl;
-    for (let unit = 0; unit <= 4; unit++) {
+    for (let unit = 0; unit <= 5; unit++) {
       gl.activeTexture(gl.TEXTURE0 + unit);
       gl.bindTexture(gl.TEXTURE_2D, null);
     }
@@ -1651,6 +2207,7 @@ export class WebGLPhotoEngine {
     cropMode: boolean,
     outW: number,
     outH: number,
+    aspect: number,
   ): WebGLTexture {
     const gl = this.gl;
     this.resizeFboIfNeeded(this.fboMaskA, outW, outH);
@@ -1660,15 +2217,18 @@ export class WebGLPhotoEngine {
     let writeTarget = this.fboMaskA;
     let hasPrev = false;
 
+    const batches = splitMaskBatches(masks);
     gl.useProgram(this.maskAccumProg);
     gl.viewport(0, 0, outW, outH);
     gl.uniform1i(this.loc(this.maskAccumProg, "u_channelMode"), channelMode);
     gl.uniform4f(this.loc(this.maskAccumProg, "u_effectCropRect"), effL, effT, effR, effB);
     gl.uniform1f(this.loc(this.maskAccumProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
 
-    for (let offset = 0; offset < masks.length; offset += MASK_BATCH_SIZE) {
-      const batch = masks.slice(offset, offset + MASK_BATCH_SIZE);
+    for (const batch of batches) {
       const packed = packMaskBatch(batch);
+      if (batch.length === 1 && isRasterBackedMask(batch[0])) {
+        this.uploadMaskToTex(this.rasterMaskTex, batch[0], aspect);
+      }
 
       this.unbindTexUnits();
       gl.bindFramebuffer(gl.FRAMEBUFFER, writeTarget.fbo);
@@ -1681,10 +2241,20 @@ export class WebGLPhotoEngine {
       gl.uniform1i(this.loc(this.maskAccumProg, "u_prevAccum"), 1);
       gl.uniform1f(this.loc(this.maskAccumProg, "u_hasPrev"), hasPrev ? 1.0 : 0.0);
 
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, this.rasterMaskTex);
+      gl.uniform1i(this.loc(this.maskAccumProg, "u_rasterMask"), 2);
+
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, hasPrev ? readTarget.tex : this.rasterMaskTex);
+      gl.uniform1i(this.loc(this.maskAccumProg, "u_prevMask"), 3);
+      gl.uniform1f(this.loc(this.maskAccumProg, "u_hasPrevMask"), hasPrev ? 1.0 : 0.0);
+
       gl.uniform1i(this.loc(this.maskAccumProg, "u_maskCount"), batch.length);
       gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskMeta"), packed.meta);
       gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskGeom"), packed.geom);
       gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskDetail"), packed.detail);
+      gl.uniform1iv(this.loc(this.maskAccumProg, "u_combineOp"), packed.combineOp);
 
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
@@ -1703,6 +2273,7 @@ export class WebGLPhotoEngine {
     splitPos: number,
     showClipping: boolean,
     cropMode = false,
+    overlayMask: LocalMask | null = null,
   ): void {
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement;
@@ -1722,24 +2293,27 @@ export class WebGLPhotoEngine {
     this.resizeFboIfNeeded(this.fboStateA, outW, outH);
     this.resizeFboIfNeeded(this.fboStateB, outW, outH);
 
-    // ALL active masks (unlimited — no 6-mask cap!)
+    // ALL active masks (unlimited — analytic + Apple Vision ANE raster + freehand brush!)
     const activeMasks = params.masks.filter((m) => m.enabled);
-    const clarityMasks = activeMasks.filter((m) => Math.abs(m.clarity) > 1e-3);
-    const sharpnessMasks = activeMasks.filter((m) => Math.abs(m.sharpness) > 1e-3);
+    const hasMaskClarity = activeMasks.some((m) => Math.abs(m.clarity) > 1e-3);
+    const hasMaskSharpness = activeMasks.some((m) => Math.abs(m.sharpness) > 1e-3);
 
     const needStage2 =
       params.detail.noise_luminance > 1e-3 ||
       params.detail.noise_color > 1e-3 ||
       params.detail.skin_smooth > 1e-3 ||
       params.effects.chromatic_fix > 1e-3;
-    const needClarity = Math.abs(params.clarity) > 1e-3 || clarityMasks.length > 0;
+    const needDeband = (params.detail.deband ?? 0) > 0.5;
+    const needPortrait = !isPortraitIdentity(params.portrait);
+    const needLensBlur = Boolean(params.lens_blur?.enabled && params.lens_blur.blur_amount > 0.5);
+    const needClarity = Math.abs(params.clarity) > 1e-3 || hasMaskClarity;
     const needTexture = Math.abs(params.texture) > 1e-3;
-    const needSharpen = params.detail.sharpen_amount > 1e-3 || sharpnessMasks.length > 0;
+    const needSharpen = params.detail.sharpen_amount > 1e-3 || hasMaskSharpness;
     const needStage3b = needTexture || needSharpen;
     const needHalation = params.effects.halation > 1e-3;
     const needOrton = params.effects.orton_glow > 1e-3;
 
-    if (needStage2 || needClarity || needStage3b || needHalation || needOrton) {
+    if (needStage2 || needPortrait || needClarity || needStage3b || needHalation || needOrton) {
       this.resizeFboIfNeeded(this.fboBlurA, outW, outH);
       this.resizeFboIfNeeded(this.fboBlurB, outW, outH);
     }
@@ -1903,29 +2477,91 @@ export class WebGLPhotoEngine {
     gl.uniform4fv(this.loc(this.baseProg, "u_healMeta"), healMeta);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
-    // ─── STAGE 1b: Unlimited Local Mask Tone/Color (batches of 8) ───
+    // ─── STAGE 1b: Unlimited Local Mask Tone/Color (Analytic + AI Vision Raster + Brush + Add/Sub/Int) ───
     if (activeMasks.length > 0) {
-      gl.useProgram(this.maskToneProg);
-      gl.viewport(0, 0, outW, outH);
-      gl.uniform4f(this.loc(this.maskToneProg, "u_effectCropRect"), effL, effT, effR, effB);
-      gl.uniform1f(this.loc(this.maskToneProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+      const batches = splitMaskBatches(activeMasks);
+      const anyCombine = activeMasks.some((m) => m.combine_op === "subtract" || m.combine_op === "intersect");
+      if (anyCombine && batches.length > 1) {
+        this.resizeFboIfNeeded(this.fboMaskA, outW, outH);
+        this.resizeFboIfNeeded(this.fboMaskB, outW, outH);
+      }
+      let prevMaskFbo = this.fboMaskA;
+      let prevMaskWrite = this.fboMaskB;
+      let hasPrevMask = false;
 
-      for (let offset = 0; offset < activeMasks.length; offset += MASK_BATCH_SIZE) {
-        const batch = activeMasks.slice(offset, offset + MASK_BATCH_SIZE);
+      for (let bIdx = 0; bIdx < batches.length; bIdx++) {
+        const batch = batches[bIdx];
         const packed = packMaskBatch(batch);
+        if (batch.length === 1 && isRasterBackedMask(batch[0])) {
+          this.uploadMaskToTex(this.rasterMaskTex, batch[0], healAspect);
+        }
+
+        // If the NEXT batch starts with subtract/intersect, capture this batch's trailing mask weight first
+        const needExportPrev =
+          anyCombine &&
+          bIdx + 1 < batches.length &&
+          (batches[bIdx + 1][0].combine_op === "subtract" || batches[bIdx + 1][0].combine_op === "intersect");
+        if (needExportPrev) {
+          this.unbindTexUnits();
+          gl.bindFramebuffer(gl.FRAMEBUFFER, prevMaskWrite.fbo);
+          gl.viewport(0, 0, outW, outH);
+          gl.useProgram(this.maskAccumProg);
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_curColor"), 0);
+          gl.activeTexture(gl.TEXTURE1);
+          gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_prevAccum"), 1);
+          gl.uniform1f(this.loc(this.maskAccumProg, "u_hasPrev"), 0.0);
+          gl.activeTexture(gl.TEXTURE2);
+          gl.bindTexture(gl.TEXTURE_2D, this.rasterMaskTex);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_rasterMask"), 2);
+          gl.activeTexture(gl.TEXTURE3);
+          gl.bindTexture(gl.TEXTURE_2D, hasPrevMask ? prevMaskFbo.tex : this.rasterMaskTex);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_prevMask"), 3);
+          gl.uniform1f(this.loc(this.maskAccumProg, "u_hasPrevMask"), hasPrevMask ? 1.0 : 0.0);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_channelMode"), 2);
+          gl.uniform4f(this.loc(this.maskAccumProg, "u_effectCropRect"), effL, effT, effR, effB);
+          gl.uniform1f(this.loc(this.maskAccumProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+          gl.uniform1i(this.loc(this.maskAccumProg, "u_maskCount"), batch.length);
+          gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskMeta"), packed.meta);
+          gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskGeom"), packed.geom);
+          gl.uniform4fv(this.loc(this.maskAccumProg, "u_maskDetail"), packed.detail);
+          gl.uniform1iv(this.loc(this.maskAccumProg, "u_combineOp"), packed.combineOp);
+          gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        }
 
         this.unbindTexUnits();
         gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+        gl.viewport(0, 0, outW, outH);
+        gl.useProgram(this.maskToneProg);
+        gl.uniform4f(this.loc(this.maskToneProg, "u_effectCropRect"), effL, effT, effR, effB);
+        gl.uniform1f(this.loc(this.maskToneProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, cur.tex);
         gl.uniform1i(this.loc(this.maskToneProg, "u_src"), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.rasterMaskTex);
+        gl.uniform1i(this.loc(this.maskToneProg, "u_rasterMask"), 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, hasPrevMask ? prevMaskFbo.tex : this.rasterMaskTex);
+        gl.uniform1i(this.loc(this.maskToneProg, "u_prevMask"), 2);
+        gl.uniform1f(this.loc(this.maskToneProg, "u_hasPrevMask"), hasPrevMask ? 1.0 : 0.0);
         gl.uniform1i(this.loc(this.maskToneProg, "u_maskCount"), batch.length);
         gl.uniform4fv(this.loc(this.maskToneProg, "u_maskMeta"), packed.meta);
         gl.uniform4fv(this.loc(this.maskToneProg, "u_maskGeom"), packed.geom);
         gl.uniform4fv(this.loc(this.maskToneProg, "u_maskTone"), packed.tone);
         gl.uniform4fv(this.loc(this.maskToneProg, "u_maskColor"), packed.color);
+        gl.uniform1iv(this.loc(this.maskToneProg, "u_combineOp"), packed.combineOp);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
         swap();
+
+        if (needExportPrev) {
+          const t = prevMaskFbo;
+          prevMaskFbo = prevMaskWrite;
+          prevMaskWrite = t;
+          hasPrevMask = true;
+        }
       }
     }
 
@@ -1955,17 +2591,87 @@ export class WebGLPhotoEngine {
       swap();
     }
 
+    // ─── STAGE 2b: Edge-Preserving Smart Deband / Deposterize (bit-exact Rust match!) ───
+    if (needDeband) {
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.debandProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.debandProg, "u_src"), 0);
+      gl.uniform4f(this.loc(this.debandProg, "u_deband"), params.detail.deband ?? 0, outW, outH, 0);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
+    // ─── STAGE 2c: Evoto-Class 2-Band Frequency Separation AI Portrait Studio ───
+    if (needPortrait && params.portrait) {
+      const p = params.portrait;
+      const lowRad = Math.max(2, Math.min(16, Math.round(minDim * 0.012)));
+      const fineRad = Math.max(1, Math.floor(lowRad / 3));
+      this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, lowRad, 1);
+
+      let midTex = this.fboBlurB.tex;
+      if (p.blemish_remove > 0.5 || p.eye_enhance > 0.5 || p.skin_smooth_low > 0.5) {
+        this.resizeFboIfNeeded(this.fboMaskA, outW, outH);
+        this.resizeFboIfNeeded(this.fboMaskB, outW, outH);
+        this.runSeparableBlur(cur.tex, this.fboMaskA, this.fboMaskB, fineRad, 1);
+        midTex = this.fboMaskB.tex;
+      }
+
+      const faces = (p.face_boxes ?? []).slice(0, 8);
+      const faceArr = new Float32Array(32);
+      faces.forEach((fb, i) => {
+        faceArr[i * 4] = fb[0];
+        faceArr[i * 4 + 1] = fb[1];
+        faceArr[i * 4 + 2] = fb[2];
+        faceArr[i * 4 + 3] = fb[3];
+      });
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.portraitProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.portraitProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboBlurB.tex);
+      gl.uniform1i(this.loc(this.portraitProg, "u_lowBand"), 1);
+      gl.activeTexture(gl.TEXTURE2);
+      gl.bindTexture(gl.TEXTURE_2D, midTex);
+      gl.uniform1i(this.loc(this.portraitProg, "u_midBand"), 2);
+      gl.uniform4f(
+        this.loc(this.portraitProg, "u_portraitA"),
+        Math.max(0, Math.min(1, p.skin_smooth_low / 100)),
+        Math.max(0, Math.min(1, p.skin_texture_keep / 100)),
+        Math.max(0, Math.min(1, p.blemish_remove / 100)),
+        Math.max(0, Math.min(1, p.dark_circle_remove / 100)),
+      );
+      gl.uniform4f(
+        this.loc(this.portraitProg, "u_portraitB"),
+        Math.max(0, Math.min(1, p.skin_tone_even / 100)),
+        Math.max(0, Math.min(1, p.shine_remove / 100)),
+        Math.max(0, Math.min(1, p.teeth_whiten / 100)),
+        Math.max(0, Math.min(1, p.eye_enhance / 100)),
+      );
+      gl.uniform4f(this.loc(this.portraitProg, "u_targetSkin"), 0.76, 0.58, 0.48, faces.length);
+      gl.uniform4fv(this.loc(this.portraitProg, "u_faceBoxes"), faceArr);
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
     // ─── STAGE 3a: Global + Unlimited Local Mask Clarity ───
     if (needClarity) {
       const clarityR = Math.max(2.5, Math.min(48.0, minDim * 0.014));
       this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, clarityR, 2);
 
       let maskClarityTex = cur.tex;
-      const hasMaskClar = clarityMasks.length > 0;
-      if (hasMaskClar) {
+      if (hasMaskClarity) {
         maskClarityTex = this.accumulateMaskDetail(
           cur.tex,
-          clarityMasks,
+          activeMasks,
           0,
           effL,
           effT,
@@ -1974,6 +2680,7 @@ export class WebGLPhotoEngine {
           cropMode,
           outW,
           outH,
+          healAspect,
         );
       }
 
@@ -1991,7 +2698,7 @@ export class WebGLPhotoEngine {
       gl.bindTexture(gl.TEXTURE_2D, maskClarityTex);
       gl.uniform1i(this.loc(this.stage3aProg, "u_maskAccum"), 2);
       gl.uniform1f(this.loc(this.stage3aProg, "u_globalClarity"), (params.clarity / 100.0) * 0.62);
-      gl.uniform1f(this.loc(this.stage3aProg, "u_hasMaskAccum"), hasMaskClar ? 1.0 : 0.0);
+      gl.uniform1f(this.loc(this.stage3aProg, "u_hasMaskAccum"), hasMaskClarity ? 1.0 : 0.0);
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       swap();
     }
@@ -2004,11 +2711,10 @@ export class WebGLPhotoEngine {
       this.runSeparableBlur(cur.tex, this.fboBlurA, this.fboBlurB, fineR, 1);
 
       let maskSharpTex = cur.tex;
-      const hasMaskSharp = sharpnessMasks.length > 0;
-      if (hasMaskSharp) {
+      if (hasMaskSharpness) {
         maskSharpTex = this.accumulateMaskDetail(
           cur.tex,
-          sharpnessMasks,
+          activeMasks,
           1,
           effL,
           effT,
@@ -2017,6 +2723,7 @@ export class WebGLPhotoEngine {
           cropMode,
           outW,
           outH,
+          healAspect,
         );
       }
 
@@ -2043,7 +2750,68 @@ export class WebGLPhotoEngine {
         texAmt,
         shAmt,
         maskThresh,
-        hasMaskSharp ? 1.0 : 0.0,
+        hasMaskSharpness ? 1.0 : 0.0,
+      );
+      gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      swap();
+    }
+
+    // ─── STAGE 3c: Optical AI Lens Blur (5/7/9-blade Bokeh + Cat's Eye + Specular Bloom) ───
+    if (needLensBlur && params.lens_blur) {
+      const lb = params.lens_blur;
+      let hasDepth = false;
+      if (lb.depth_mask_rle_b64 && lb.depth_mask_w > 0 && lb.depth_mask_h > 0) {
+        hasDepth = true;
+        const dKey = `${lb.depth_mask_w}x${lb.depth_mask_h}:${lb.depth_mask_rle_b64.length}:${lb.depth_mask_rle_b64.slice(0, 32)}`;
+        if (dKey !== this.lastDepthKey) {
+          const decoded = decodeAlphaRleB64(lb.depth_mask_rle_b64, lb.depth_mask_w * lb.depth_mask_h);
+          if (decoded) {
+            gl.bindTexture(gl.TEXTURE_2D, this.depthMaskTex);
+            gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+            gl.texImage2D(
+              gl.TEXTURE_2D,
+              0,
+              gl.R8,
+              lb.depth_mask_w,
+              lb.depth_mask_h,
+              0,
+              gl.RED,
+              gl.UNSIGNED_BYTE,
+              decoded,
+            );
+            this.lastDepthKey = dKey;
+          } else {
+            hasDepth = false;
+          }
+        }
+      }
+
+      const maxRad = Math.max(1.5, Math.min(18.0, (lb.blur_amount / 100.0) * (minDim * 0.022)));
+      const blades = lb.blade_count === 5 ? 5 : lb.blade_count === 7 ? 7 : 9;
+
+      this.unbindTexUnits();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, next.fbo);
+      gl.viewport(0, 0, outW, outH);
+      gl.useProgram(this.lensBlurProg);
+      gl.activeTexture(gl.TEXTURE0);
+      gl.bindTexture(gl.TEXTURE_2D, cur.tex);
+      gl.uniform1i(this.loc(this.lensBlurProg, "u_src"), 0);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.depthMaskTex);
+      gl.uniform1i(this.loc(this.lensBlurProg, "u_depthMask"), 1);
+      gl.uniform4f(
+        this.loc(this.lensBlurProg, "u_blurA"),
+        maxRad,
+        Math.max(0, Math.min(1, lb.focal_distance)),
+        blades,
+        Math.max(0, Math.min(1, lb.cats_eye / 100.0)),
+      );
+      gl.uniform4f(
+        this.loc(this.lensBlurProg, "u_blurB"),
+        Math.max(0, Math.min(1, lb.specular_bloom / 100.0)),
+        hasDepth ? 1.0 : 0.0,
+        1.0 / Math.max(1, outW),
+        1.0 / Math.max(1, outH),
       );
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       swap();
@@ -2111,7 +2879,16 @@ export class WebGLPhotoEngine {
     gl.bindTexture(gl.TEXTURE_2D, cur.tex);
     gl.uniform1i(this.loc(this.finalProg, "u_finalSrc"), 1);
 
+    if (overlayMask && isRasterBackedMask(overlayMask)) {
+      this.uploadMaskToTex(this.overlayRasterTex, overlayMask, healAspect);
+    }
+    gl.activeTexture(gl.TEXTURE2);
+    gl.bindTexture(gl.TEXTURE_2D, this.overlayRasterTex);
+    gl.uniform1i(this.loc(this.finalProg, "u_overlayRaster"), 2);
+
     gl.uniform4f(this.loc(this.finalProg, "u_cropRect"), cropL, cropT, cropR, cropB);
+    gl.uniform4f(this.loc(this.finalProg, "u_effectCropRect"), effL, effT, effR, effB);
+    gl.uniform1f(this.loc(this.finalProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
     gl.uniform4f(
       this.loc(this.finalProg, "u_geom"),
       straightenRad,
@@ -2139,7 +2916,33 @@ export class WebGLPhotoEngine {
       params.effects.grain_roughness,
       grainResScale,
     );
-    gl.uniform4f(this.loc(this.finalProg, "u_outMeta"), outW, outH, showClipping ? 1.0 : 0.0, 0);
+    gl.uniform4f(
+      this.loc(this.finalProg, "u_outMeta"),
+      outW,
+      outH,
+      showClipping ? 1.0 : 0.0,
+      overlayMask ? 1.0 : 0.0,
+    );
+    if (overlayMask) {
+      const ovPack = packMaskBatch([overlayMask]);
+      gl.uniform4f(
+        this.loc(this.finalProg, "u_overlayMeta"),
+        ovPack.meta[0],
+        ovPack.meta[1],
+        ovPack.meta[2],
+        ovPack.meta[3],
+      );
+      gl.uniform4f(
+        this.loc(this.finalProg, "u_overlayGeom"),
+        ovPack.geom[0],
+        ovPack.geom[1],
+        ovPack.geom[2],
+        ovPack.geom[3],
+      );
+    } else {
+      gl.uniform4f(this.loc(this.finalProg, "u_overlayMeta"), 0, 0, 0, 0);
+      gl.uniform4f(this.loc(this.finalProg, "u_overlayGeom"), 0, 0, 0, 0);
+    }
 
     const cmpNum =
       compareMode === "before" ? 1 : compareMode === "split-v" ? 2 : compareMode === "split-h" ? 3 : 0;
@@ -2208,6 +3011,9 @@ export class WebGLPhotoEngine {
     gl.deleteTexture(this.imgTex);
     gl.deleteTexture(this.curveTex);
     gl.deleteTexture(this.lutTex);
+    gl.deleteTexture(this.rasterMaskTex);
+    gl.deleteTexture(this.depthMaskTex);
+    gl.deleteTexture(this.overlayRasterTex);
     this.disposeFbo(this.fboStateA);
     this.disposeFbo(this.fboStateB);
     this.disposeFbo(this.fboBlurA);
@@ -2220,6 +3026,9 @@ export class WebGLPhotoEngine {
     gl.deleteProgram(this.maskAccumProg);
     gl.deleteProgram(this.blurProg);
     gl.deleteProgram(this.stage2Prog);
+    gl.deleteProgram(this.debandProg);
+    gl.deleteProgram(this.portraitProg);
+    gl.deleteProgram(this.lensBlurProg);
     gl.deleteProgram(this.stage3aProg);
     gl.deleteProgram(this.stage3bProg);
     gl.deleteProgram(this.halThreshProg);

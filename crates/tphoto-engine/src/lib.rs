@@ -1,6 +1,7 @@
 // language: Rust, file: crates/tphoto-engine/src/lib.rs, target: macOS aarch64
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+pub mod ai_ops;
 pub mod analysis;
 pub mod color;
 pub mod error;
@@ -9,10 +10,15 @@ pub mod lut;
 pub mod macos_native;
 pub mod params;
 pub mod pipeline;
+pub mod vision;
 
 #[cfg(test)]
 mod tests;
 
+pub use ai_ops::{
+    apply_deband_buf, apply_optical_lens_blur_buf, apply_portrait_studio_buf,
+    inpaint_object_removal,
+};
 pub use analysis::{
     analyze_image, color_match_lab, compute_auto_enhance, HistogramData, ImageAnalysis,
 };
@@ -25,10 +31,15 @@ pub use io::{
 pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, Lut3D};
 pub use macos_native::VisionFaceLandmarks;
 pub use params::{
-    CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint, DetailParams,
-    DevelopParams, EffectsParams, HealSpot, HslAdjustments, HslChannels, LocalMask, MaskShape,
-    PointColorSwatch, ToneCurve,
+    BrushStroke, CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint,
+    DetailParams, DevelopParams, EffectsParams, HealSpot, HslAdjustments, HslChannels, LocalMask,
+    MaskCombineOp, MaskShape, OpticalLensBlurParams, PointColorSwatch, PortraitParams, ToneCurve,
 };
 pub use pipeline::{
     apply_geometry, process_image, process_image_f32, resize_fit, upscale_2x_crisp,
+};
+pub use vision::{
+    analyze_faces_and_parts, decode_alpha_rle_b64, detect_horizon_and_smart_crop,
+    encode_alpha_rle_b64, generate_vision_raster_mask, rasterize_brush_strokes,
+    refine_alpha_guided_filter, AutoGeometrySuggestion, FaceStudioAnalysis,
 };

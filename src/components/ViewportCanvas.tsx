@@ -2,11 +2,14 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   Bandage,
+  Brush,
   Check,
   Columns2,
   Crop,
+  Eraser,
   Eye,
   Grid3x3,
+  Layers,
   Maximize2,
   Pipette,
   RotateCcw,
@@ -19,6 +22,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type {
+  BrushStroke,
   CanvasBackdrop,
   CompareMode,
   DevelopParams,
@@ -60,7 +64,15 @@ interface Props {
   onCropRectChange: (left: number, top: number, right: number, bottom: number, commit?: boolean) => void;
   hoverPresetName: string | null;
   activeMask: LocalMask | null;
-  onUpdateMask: (next: LocalMask) => void;
+  onUpdateMask: (next: LocalMask, commitLabel?: string) => void;
+  showMaskOverlay: boolean;
+  onToggleMaskOverlay: () => void;
+  maskBrushMode: boolean;
+  onToggleMaskBrushMode: () => void;
+  objectRemoveMode: boolean;
+  onToggleObjectRemoveMode: () => void;
+  onCommitObjectRemoval: (strokes: BrushStroke[]) => Promise<void>;
+  objectRemoveBusy: boolean;
 }
 
 const BACKDROP_COLOR: Record<CanvasBackdrop, string> = {
@@ -104,6 +116,14 @@ export const ViewportCanvas: React.FC<Props> = ({
   hoverPresetName,
   activeMask,
   onUpdateMask,
+  showMaskOverlay,
+  onToggleMaskOverlay,
+  maskBrushMode,
+  onToggleMaskBrushMode,
+  objectRemoveMode,
+  onToggleObjectRemoveMode,
+  onCommitObjectRemoval,
+  objectRemoveBusy,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -139,6 +159,19 @@ export const ViewportCanvas: React.FC<Props> = ({
   const [healSeamless, setHealSeamless] = useState<boolean>(true);
   const [selectedHealId, setSelectedHealId] = useState<string | null>(null);
   const healDragRef = useRef<HealDragState | null>(null);
+
+  // Freehand Mask Brush & AI Object Removal Brush state
+  const [brushRadius, setBrushRadius] = useState<number>(0.045);
+  const [brushFeather, setBrushFeather] = useState<number>(55);
+  const [brushFlow, setBrushFlow] = useState<number>(90);
+  const [brushErase, setBrushErase] = useState<boolean>(false);
+  const [brushAutoMask, setBrushAutoMask] = useState<boolean>(true);
+  const [removeStrokes, setRemoveStrokes] = useState<BrushStroke[]>([]);
+  const activeBrushRef = useRef<{ mode: "mask" | "remove"; active: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!objectRemoveMode) setRemoveStrokes([]);
+  }, [objectRemoveMode, photoId]);
 
   // Inline Quick AI Director prompt state
   const [quickPrompt, setQuickPrompt] = useState("");
@@ -217,7 +250,14 @@ export const ViewportCanvas: React.FC<Props> = ({
         engineRef.current.setImage(img);
         uploadedImgRef.current = img;
         engineRef.current.setLut3D(lutTexture);
-        engineRef.current.render(params, compareMode, splitPos, showClipping, cropMode);
+        engineRef.current.render(
+          params,
+          compareMode,
+          splitPos,
+          showClipping,
+          cropMode,
+          showMaskOverlay ? activeMask : null,
+        );
         onHistogramUpdate(engineRef.current.sampleHistogram());
       }
       setImageLoadedSeq((s) => s + 1);
@@ -245,7 +285,14 @@ export const ViewportCanvas: React.FC<Props> = ({
       uploadedImgRef.current = img;
     }
     engine.setLut3D(lutTexture);
-    engine.render(params, compareMode, splitPos, showClipping, cropMode);
+    engine.render(
+      params,
+      compareMode,
+      splitPos,
+      showClipping,
+      cropMode,
+      showMaskOverlay ? activeMask : null,
+    );
 
     if (histTimerRef.current !== null) {
       window.clearTimeout(histTimerRef.current);
@@ -255,7 +302,19 @@ export const ViewportCanvas: React.FC<Props> = ({
         onHistogramUpdate(engineRef.current.sampleHistogram());
       }
     }, 60);
-  }, [engineReady, imageLoadedSeq, params, compareMode, splitPos, showClipping, cropMode, lutTexture, onHistogramUpdate]);
+  }, [
+    engineReady,
+    imageLoadedSeq,
+    params,
+    compareMode,
+    splitPos,
+    showClipping,
+    cropMode,
+    lutTexture,
+    showMaskOverlay,
+    activeMask,
+    onHistogramUpdate,
+  ]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > 0) {
@@ -284,6 +343,42 @@ export const ViewportCanvas: React.FC<Props> = ({
         const iClamped = Math.max(-1, Math.min(1, iRaw));
         onWbPickAbsolute(Math.round(tClamped * 100), Math.round(iClamped * 100));
       }
+      return;
+    }
+
+    if (objectRemoveMode && !cropMode) {
+      const stroke: BrushStroke = {
+        points: [[Number(vx.toFixed(4)), Number(vy.toFixed(4))]],
+        radius: brushRadius,
+        feather: 25,
+        flow: 100,
+        erase: false,
+        auto_mask: false,
+      };
+      setRemoveStrokes((prev) => [...prev, stroke]);
+      activeBrushRef.current = { mode: "remove", active: true };
+      e.currentTarget.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    if (maskBrushMode && !cropMode && activeMask && activeMask.shape.type === "brush_strokes") {
+      const stroke: BrushStroke = {
+        points: [[Number(vx.toFixed(4)), Number(vy.toFixed(4))]],
+        radius: brushRadius,
+        feather: brushFeather,
+        flow: brushFlow,
+        erase: brushErase,
+        auto_mask: brushAutoMask,
+      };
+      onUpdateMask({
+        ...activeMask,
+        shape: {
+          type: "brush_strokes",
+          strokes: [...activeMask.shape.strokes, stroke],
+        },
+      });
+      activeBrushRef.current = { mode: "mask", active: true };
+      e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
 
@@ -318,6 +413,35 @@ export const ViewportCanvas: React.FC<Props> = ({
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (activeBrushRef.current?.active && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const vx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))).toFixed(4));
+      const vy = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))).toFixed(4));
+      if (activeBrushRef.current.mode === "remove") {
+        setRemoveStrokes((prev) => {
+          if (prev.length === 0) return prev;
+          const last = prev[prev.length - 1];
+          const tail = last.points[last.points.length - 1];
+          if (tail && Math.hypot(vx - tail[0], vy - tail[1]) < 0.004) return prev;
+          const updated = { ...last, points: [...last.points, [vx, vy] as [number, number]] };
+          return [...prev.slice(0, -1), updated];
+        });
+      } else if (activeBrushRef.current.mode === "mask" && activeMask && activeMask.shape.type === "brush_strokes") {
+        const strokes = activeMask.shape.strokes;
+        if (strokes.length > 0) {
+          const last = strokes[strokes.length - 1];
+          const tail = last.points[last.points.length - 1];
+          if (!tail || Math.hypot(vx - tail[0], vy - tail[1]) >= 0.004) {
+            const updated = { ...last, points: [...last.points, [vx, vy] as [number, number]] };
+            onUpdateMask({
+              ...activeMask,
+              shape: { type: "brush_strokes", strokes: [...strokes.slice(0, -1), updated] },
+            });
+          }
+        }
+      }
+      return;
+    }
     if (panning) {
       setPan({
         x: panStartRef.current.px + (e.clientX - panStartRef.current.x),
@@ -429,6 +553,13 @@ export const ViewportCanvas: React.FC<Props> = ({
   const handleStagePointerUp = () => {
     setDraggingSplit(false);
     setPanning(false);
+    if (activeBrushRef.current?.active) {
+      const finishedMode = activeBrushRef.current.mode;
+      activeBrushRef.current = null;
+      if (finishedMode === "mask" && activeMask) {
+        onUpdateMask(activeMask, brushErase ? "Tẩy Brush Mask" : "Vẽ Brush Mask");
+      }
+    }
     if (cropDragRef.current) {
       cropDragRef.current = null;
       onCropRectChange(params.crop.left, params.crop.top, params.crop.right, params.crop.bottom, true);
@@ -485,6 +616,8 @@ export const ViewportCanvas: React.FC<Props> = ({
       panning ||
       cropMode ||
       healMode ||
+      maskBrushMode ||
+      objectRemoveMode ||
       wbPickerActive ||
       compareMode !== "off" ||
       hoverPresetName
@@ -534,6 +667,8 @@ export const ViewportCanvas: React.FC<Props> = ({
     panning,
     cropMode,
     healMode,
+    maskBrushMode,
+    objectRemoveMode,
     wbPickerActive,
     compareMode,
     hoverPresetName,
@@ -637,7 +772,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       )}
 
       {/* Top Floating Status Pill */}
-      {!quickAiOpen && (hoverPresetName || wbPickerActive || cropMode || healMode || compareMode !== "off") && !webglError && (
+      {!quickAiOpen && (hoverPresetName || wbPickerActive || cropMode || healMode || maskBrushMode || objectRemoveMode || compareMode !== "off") && !webglError && (
         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 glass-pill text-xs">
           {hoverPresetName && (
             <span style={{ color: "var(--accent-text)" }}>
@@ -649,17 +784,27 @@ export const ViewportCanvas: React.FC<Props> = ({
               Chấm vùng xám/trắng trung tính (5×5 nguồn gốc) để cân bằng trắng · Esc để thoát
             </span>
           )}
-          {healMode && !wbPickerActive && !hoverPresetName && (
+          {objectRemoveMode && !wbPickerActive && !hoverPresetName && (
+            <span style={{ color: "#FDA4AF" }}>
+              AI Object Removal ({removeStrokes.length} nét) — Tô phủ vật cần xoá rồi bấm Xoá vật thể (PatchMatch Full-Res)
+            </span>
+          )}
+          {maskBrushMode && !objectRemoveMode && !wbPickerActive && !hoverPresetName && (
+            <span style={{ color: "var(--accent-text)" }}>
+              Mask Brush ({brushErase ? "Tẩy" : "Vẽ"} · Phím O để xem lớp đỏ Ruby) — Kéo cọ trực tiếp trên ảnh
+            </span>
+          )}
+          {healMode && !wbPickerActive && !hoverPresetName && !objectRemoveMode && !maskBrushMode && (
             <span style={{ color: "var(--accent-text)" }}>
               Spot Healing ({healSpots.length}) — Bấm vào mụn/vật thừa để xoá, kéo vòng tròn để chỉnh vùng lấy mẫu
             </span>
           )}
-          {cropMode && !wbPickerActive && !hoverPresetName && !healMode && (
+          {cropMode && !wbPickerActive && !hoverPresetName && !healMode && !objectRemoveMode && !maskBrushMode && (
             <span style={{ color: "var(--accent-text)" }}>
               Chế độ Cắt ảnh — Kéo 8 góc/cạnh hoặc chọn tỷ lệ bên dưới · Enter để áp dụng
             </span>
           )}
-          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && !healMode && (
+          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && !healMode && !objectRemoveMode && !maskBrushMode && (
             <span style={{ color: "var(--ink-2)" }}>
               {compareMode === "before"
                 ? "Ảnh gốc (Before)"
@@ -690,7 +835,7 @@ export const ViewportCanvas: React.FC<Props> = ({
           onPointerUp={() => setPanning(false)}
           className="w-full h-full block rounded-sm"
           style={{
-            cursor: wbPickerActive || healMode
+            cursor: wbPickerActive || healMode || maskBrushMode || objectRemoveMode
               ? "crosshair"
               : zoom > 1.02 && !cropMode
                 ? panning
@@ -699,6 +844,42 @@ export const ViewportCanvas: React.FC<Props> = ({
                 : "default",
           }}
         />
+        {objectRemoveMode && removeStrokes.length > 0 && (
+          <svg
+            className="absolute inset-0 w-full h-full pointer-events-none z-20"
+            viewBox={`0 0 ${stageW} ${stageH}`}
+            preserveAspectRatio="none"
+          >
+            {removeStrokes.map((st, idx) => {
+              const sw = Math.max(4, st.radius * 2 * Math.min(stageW, stageH));
+              if (st.points.length === 1) {
+                return (
+                  <circle
+                    key={idx}
+                    cx={st.points[0][0] * stageW}
+                    cy={st.points[0][1] * stageH}
+                    r={sw * 0.5}
+                    fill="rgba(244, 63, 94, 0.45)"
+                    stroke="rgba(253, 164, 175, 0.9)"
+                    strokeWidth="1.5"
+                  />
+                );
+              }
+              const pts = st.points.map(([px, py]) => `${(px * stageW).toFixed(1)},${(py * stageH).toFixed(1)}`).join(" ");
+              return (
+                <polyline
+                  key={idx}
+                  points={pts}
+                  fill="none"
+                  stroke="rgba(244, 63, 94, 0.5)"
+                  strokeWidth={sw}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              );
+            })}
+          </svg>
+        )}
         {loupeTile && (
           <img
             src={loupeTile.url}
@@ -1115,6 +1296,149 @@ export const ViewportCanvas: React.FC<Props> = ({
         </div>
       )}
 
+      {/* AI Object Removal Brush Floating Bar */}
+      {objectRemoveMode && !cropMode && (
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-1.5 glass-pill text-xs">
+          <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Cỡ cọ
+            <input
+              type="range"
+              className="lr-slider w-16"
+              min={10}
+              max={150}
+              value={Math.round(brushRadius * 1000)}
+              onChange={(e) => setBrushRadius(Number(e.target.value) / 1000)}
+            />
+          </label>
+          {removeStrokes.length > 0 && (
+            <button
+              type="button"
+              disabled={objectRemoveBusy}
+              onClick={() => setRemoveStrokes([])}
+              className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer"
+              style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+            >
+              Xoá nét ({removeStrokes.length})
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={objectRemoveBusy || removeStrokes.length === 0}
+            onClick={async () => {
+              await onCommitObjectRemoval(removeStrokes);
+              setRemoveStrokes([]);
+            }}
+            className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+            style={{ background: "var(--accent)", color: "#FFFFFF" }}
+          >
+            <Sparkles className="w-3 h-3" /> {objectRemoveBusy ? "Đang Inpaint..." : "Xoá vật thể (AI)"}
+          </button>
+          <button
+            type="button"
+            onClick={onToggleObjectRemoveMode}
+            className="p-1 rounded-full cursor-pointer"
+            style={{ color: "var(--ink-3)" }}
+            title="Huỷ (Esc)"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Freehand Mask Brush Floating Bar */}
+      {maskBrushMode && !cropMode && !objectRemoveMode && (
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-1.5 glass-pill text-xs">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setBrushErase(false)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: !brushErase ? "var(--accent-soft)" : "var(--control-bg)",
+                color: !brushErase ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              Vẽ
+            </button>
+            <button
+              type="button"
+              onClick={() => setBrushErase(true)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: brushErase ? "var(--accent-soft)" : "var(--control-bg)",
+                color: brushErase ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+            >
+              Tẩy
+            </button>
+          </div>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Cỡ
+            <input
+              type="range"
+              className="lr-slider w-14"
+              min={8}
+              max={150}
+              value={Math.round(brushRadius * 1000)}
+              onChange={(e) => setBrushRadius(Number(e.target.value) / 1000)}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Mềm
+            <input
+              type="range"
+              className="lr-slider w-12"
+              min={0}
+              max={100}
+              value={brushFeather}
+              onChange={(e) => setBrushFeather(Number(e.target.value))}
+            />
+          </label>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Flow
+            <input
+              type="range"
+              className="lr-slider w-12"
+              min={10}
+              max={100}
+              value={brushFlow}
+              onChange={(e) => setBrushFlow(Number(e.target.value))}
+            />
+          </label>
+          <button
+            type="button"
+            onClick={() => setBrushAutoMask((v) => !v)}
+            className="px-2 py-0.5 rounded-full text-[10px] cursor-pointer"
+            style={{
+              background: brushAutoMask ? "rgba(52,211,153,0.18)" : "var(--control-bg)",
+              color: brushAutoMask ? "var(--ok)" : "var(--ink-2)",
+            }}
+            title="Auto-Mask bám biên tự động"
+          >
+            Auto-Mask
+          </button>
+          <button
+            type="button"
+            onClick={onToggleMaskOverlay}
+            className="px-2 py-0.5 rounded-full text-[10px] font-mono-num cursor-pointer"
+            style={{
+              background: showMaskOverlay ? "rgba(244,63,94,0.25)" : "var(--control-bg)",
+              color: showMaskOverlay ? "#FDA4AF" : "var(--ink-2)",
+            }}
+          >
+            [O] Ruby
+          </button>
+          <button
+            type="button"
+            onClick={onToggleMaskBrushMode}
+            className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer"
+            style={{ background: "var(--accent)", color: "#FFFFFF" }}
+          >
+            <Check className="w-3 h-3" /> Xong
+          </button>
+        </div>
+      )}
+
       {/* Spot Healing Controls Bar */}
       {healMode && !cropMode && (
         <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-1.5 glass-pill text-xs">
@@ -1296,6 +1620,42 @@ export const ViewportCanvas: React.FC<Props> = ({
               {healSpots.length}
             </span>
           )}
+        </button>
+        <button
+          type="button"
+          onClick={onToggleObjectRemoveMode}
+          title="Xoá vật thể AI Object Removal Brush (PatchMatch Full-Res)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors"
+          style={{
+            background: objectRemoveMode ? "var(--accent-soft)" : "transparent",
+            color: objectRemoveMode ? "var(--accent-text)" : "var(--ink-2)",
+          }}
+        >
+          <Eraser className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleMaskBrushMode}
+          title="Cọ vẽ mặt nạ cục bộ Freehand Brush (Phím B)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors"
+          style={{
+            background: maskBrushMode ? "var(--accent-soft)" : "transparent",
+            color: maskBrushMode ? "var(--accent-text)" : "var(--ink-2)",
+          }}
+        >
+          <Brush className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleMaskOverlay}
+          title="Hiện/Ẩn lớp phủ đỏ Ruby Mask Overlay (Phím O)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors"
+          style={{
+            background: showMaskOverlay ? "rgba(244,63,94,0.22)" : "transparent",
+            color: showMaskOverlay ? "#FDA4AF" : "var(--ink-2)",
+          }}
+        >
+          <Layers className="w-3.5 h-3.5" />
         </button>
         <button
           type="button"

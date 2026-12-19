@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use tauri::image::Image;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, PhysicalPosition, WindowEvent};
+use tphoto_ai::LocalAiModelManager;
 
 /// Bounded LRU cache for decoded preview images (prevents thundering clear & RAM spikes).
 pub struct LruPreviewCache {
@@ -66,6 +67,7 @@ impl LruPreviewCache {
 pub struct AppState {
     pub db: Mutex<CatalogDb>,
     pub preview_cache: Mutex<LruPreviewCache>,
+    pub ai_models: Mutex<LocalAiModelManager>,
     pub active_photo_id: Mutex<Option<String>>,
     pub tray_status: Mutex<String>,
     pub data_dir: PathBuf,
@@ -132,9 +134,11 @@ pub fn run() {
     };
 
     let bridge_token = bridge::load_or_create_bridge_token(&data_dir);
+    let models_dir = data_dir.join("models");
     let state = Arc::new(AppState {
         db: Mutex::new(db),
         preview_cache: Mutex::new(LruPreviewCache::new(48)),
+        ai_models: Mutex::new(LocalAiModelManager::new(models_dir)),
         active_photo_id: Mutex::new(None),
         tray_status: Mutex::new("initializing".to_string()),
         data_dir,
@@ -318,6 +322,14 @@ pub fn run() {
             commands::add_photos_to_collection,
             commands::remove_photo_from_collection,
             commands::list_collection_photo_ids,
+            commands::ai_generate_mask,
+            commands::ai_auto_straighten_and_crop,
+            commands::ai_analyze_portrait_faces,
+            commands::ai_remove_object_brush,
+            commands::ai_sync_portrait_batch,
+            commands::get_local_ai_models_status,
+            commands::acquire_local_ai_model,
+            commands::unload_local_ai_models,
             commands::get_mcp_hub_info,
             commands::get_app_setting,
             commands::set_app_setting,

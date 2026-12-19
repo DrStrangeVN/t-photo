@@ -291,6 +291,7 @@ fn extract_adaptive_masks(content: &str) -> Vec<LocalMask> {
                 enabled: true,
                 inverted,
                 opacity,
+                combine_op: Default::default(),
                 shape,
                 exposure,
                 contrast,
@@ -1245,6 +1246,20 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
                     out.push_str("          crs:What=\"Mask/RangeMask\"\n");
                     out.push_str(&format!(
                         "          crs:MaskActive=\"true\" crs:MaskName=\"Range {}\" crs:MaskInverted=\"{inv}\"/>\n",
+                        idx + 1
+                    ));
+                }
+                MaskShape::RasterMask { .. } => {
+                    out.push_str("          crs:What=\"Mask/Image\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"AI Raster {}\" crs:MaskSubType=\"1\" crs:MaskInverted=\"{inv}\"/>\n",
+                        idx + 1
+                    ));
+                }
+                MaskShape::BrushStrokes { .. } => {
+                    out.push_str("          crs:What=\"Mask/Paint\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Brush {}\" crs:MaskInverted=\"{inv}\"/>\n",
                         idx + 1
                     ));
                 }

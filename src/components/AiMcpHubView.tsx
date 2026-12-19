@@ -1,16 +1,19 @@
 // language: TypeScript, file: src/components/AiMcpHubView.tsx, target: React 19
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Activity,
   Bot,
   Check,
   Copy,
   Cpu,
+  HardDrive,
   PlugZap,
   RefreshCw,
   Send,
+  ShieldCheck,
   Sparkles,
   Terminal,
+  Trash2,
 } from "lucide-react";
 import { api } from "../engine/tauriApi";
 import type {
@@ -19,6 +22,7 @@ import type {
   LlmConfig,
   LlmDiscoveryResult,
   LlmTestResult,
+  LocalAiMemoryStatus,
   McpHubInfo,
 } from "../types/photo";
 
@@ -70,6 +74,41 @@ export const AiMcpHubView: React.FC<Props> = ({
   const [testResult, setTestResult] = useState<LlmTestResult | null>(null);
   const [lastResult, setLastResult] = useState<AiEditSuggestion | null>(null);
   const [copied, setCopied] = useState(false);
+  const [aiMem, setAiMem] = useState<LocalAiMemoryStatus | null>(null);
+  const [aiModelBusy, setAiModelBusy] = useState<string | null>(null);
+
+  const refreshAiModels = async () => {
+    try {
+      const status = await api.getLocalAiModelsStatus();
+      setAiMem(status);
+    } catch {
+      // ignore
+    }
+  };
+
+  useEffect(() => {
+    refreshAiModels();
+  }, []);
+
+  const handleAcquireModel = async (modelId: string) => {
+    setAiModelBusy(modelId);
+    try {
+      const status = await api.acquireLocalAiModel(modelId);
+      setAiMem(status);
+    } finally {
+      setAiModelBusy(null);
+    }
+  };
+
+  const handleUnloadModels = async () => {
+    setAiModelBusy("__unload__");
+    try {
+      const status = await api.unloadLocalAiModels();
+      setAiMem(status);
+    } finally {
+      setAiModelBusy(null);
+    }
+  };
 
   const submit = async (text?: string) => {
     const q = (text ?? prompt).trim();
@@ -386,6 +425,103 @@ export const AiMcpHubView: React.FC<Props> = ({
               <p className="text-xs" style={{ color: "var(--ink-3)" }}>
                 Bấm nút làm mới để phân tích chi tiết ảnh đang chọn.
               </p>
+            )}
+          </div>
+
+          {/* Apple Silicon Local AI Models & < 1.5 GB RAM Budget */}
+          <div className="glass-card p-5 space-y-3" style={{ border: "1px solid var(--hairline)" }}>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-sm font-semibold flex items-center gap-2">
+                <HardDrive className="w-4 h-4" style={{ color: "var(--accent-text)" }} />
+                Apple Silicon Local AI Studio (&lt; 1.5 GB RAM)
+              </h3>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={aiModelBusy !== null}
+                  onClick={handleUnloadModels}
+                  className="px-2 py-1 rounded-lg text-[10px] font-medium flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                  style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+                  title="Giải phóng RAM các mô hình AI không dùng (LRU)"
+                >
+                  <Trash2 className="w-3 h-3" /> Unload RAM
+                </button>
+                <button
+                  type="button"
+                  onClick={refreshAiModels}
+                  className="p-1 rounded-lg cursor-pointer"
+                  style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            {aiMem && (
+              <>
+                <div className="space-y-1">
+                  <div className="flex items-center justify-between text-[11px] font-mono-num">
+                    <span className="flex items-center gap-1" style={{ color: "var(--ok)" }}>
+                      <ShieldCheck className="w-3.5 h-3.5" /> 100% Commercial-Safe (Apache-2.0 / MIT / BSD / ANE)
+                    </span>
+                    <span style={{ color: "var(--ink-1)" }}>
+                      {aiMem.active_ram_mb} / {aiMem.max_ram_budget_mb} MB RAM
+                    </span>
+                  </div>
+                  <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ background: "var(--well-bg)" }}>
+                    <div
+                      className="h-full rounded-full transition-all"
+                      style={{
+                        width: `${Math.min(100, Math.round((aiMem.active_ram_mb / Math.max(1, aiMem.max_ram_budget_mb)) * 100))}%`,
+                        background: "var(--accent)",
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+                  {aiMem.models.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl"
+                      style={{ background: "var(--well-bg)" }}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold truncate">{m.name}</span>
+                          <span
+                            className="px-1.5 py-0.5 rounded text-[9px] font-mono-num shrink-0"
+                            style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+                          >
+                            {m.license}
+                          </span>
+                        </div>
+                        <div className="text-[10px] truncate" style={{ color: "var(--ink-3)" }}>
+                          {m.task} · {m.runtime} · ~{m.ram_mb} MB RAM
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={m.builtin || aiModelBusy === m.id}
+                        onClick={() => handleAcquireModel(m.id)}
+                        className="px-2.5 py-1 rounded-lg text-[10px] font-semibold shrink-0 cursor-pointer disabled:opacity-60"
+                        style={{
+                          background: m.active_in_ram || m.builtin ? "rgba(52,211,153,0.16)" : "var(--accent-soft)",
+                          color: m.active_in_ram || m.builtin ? "var(--ok)" : "var(--accent-text)",
+                        }}
+                      >
+                        {m.builtin
+                          ? "ANE Built-in"
+                          : m.active_in_ram
+                            ? "Active RAM"
+                            : aiModelBusy === m.id
+                              ? "Loading..."
+                              : "Warm RAM"}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </>
             )}
           </div>
         </div>
