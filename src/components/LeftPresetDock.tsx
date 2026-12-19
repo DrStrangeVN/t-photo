@@ -1,5 +1,5 @@
 // language: TypeScript, file: src/components/LeftPresetDock.tsx, target: React 19
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Camera,
   ChevronDown,
@@ -7,6 +7,8 @@ import {
   Clock,
   FolderDown,
   Heart,
+  LayoutGrid,
+  List,
   Plus,
   ScanSearch,
   Search,
@@ -19,6 +21,7 @@ import type {
   PhotoPreset,
   PhotoSnapshot,
 } from "../types/photo";
+import { WebGLPhotoEngine } from "../engine/webglPipeline";
 
 export interface HistoryEntry {
   id: string;
@@ -29,6 +32,7 @@ export interface HistoryEntry {
 
 interface Props {
   presets: PhotoPreset[];
+  previewImageUrl?: string | null;
   activePresetId: string | null;
   presetAmount: number;
   onPresetAmountChange: (v: number) => void;
@@ -152,6 +156,7 @@ function computePresetSwatch(p: DevelopParams): [string, string, string, string]
 
 export const LeftPresetDock: React.FC<Props> = ({
   presets,
+  previewImageUrl = null,
   activePresetId,
   presetAmount,
   onPresetAmountChange,
@@ -177,11 +182,15 @@ export const LeftPresetDock: React.FC<Props> = ({
   const [search, setSearch] = useState("");
   const [lutSearch, setLutSearch] = useState("");
   const [onlyFav, setOnlyFav] = useState(false);
+  const [viewMode, setViewMode] = useState<"list" | "cards">("list");
   const [quickFilter, setQuickFilter] = useState<QuickFilterId>("all");
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [showNewPresetForm, setShowNewPresetForm] = useState(false);
   const [newPresetName, setNewPresetName] = useState("");
   const [newSnapName, setNewSnapName] = useState("");
+  const [cardThumbs, setCardThumbs] = useState<Record<string, string>>({});
+  const thumbImgRef = useRef<HTMLImageElement | null>(null);
+  const thumbSourceUrlRef = useRef<string | null>(null);
 
   const swatchMap = useMemo(() => {
     const m = new Map<string, [string, string, string, string]>();
@@ -222,6 +231,96 @@ export const LeftPresetDock: React.FC<Props> = ({
     }
     return Array.from(map.entries());
   }, [presets, search, onlyFav, quickFilter]);
+
+  // Lazily render real WebGL2 live mini-previews of active photo for Visual Preset Cards
+  useEffect(() => {
+    if (viewMode !== "cards" || tab !== "presets" || !previewImageUrl) return;
+    let cancelled = false;
+
+    const renderVisibleCards = (img: HTMLImageElement) => {
+      if (cancelled) return;
+      const visiblePresets: PhotoPreset[] = [];
+      for (const [cat, items] of groupedPresets) {
+        if (collapsedCats[cat]) continue;
+        for (const it of items) {
+          if (visiblePresets.length < 48) visiblePresets.push(it);
+        }
+      }
+      const pending = visiblePresets.filter((p) => !cardThumbs[p.id]);
+      if (pending.length === 0) return;
+
+      const offCanvas = document.createElement("canvas");
+      offCanvas.width = 144;
+      offCanvas.height = 96;
+      let engine: WebGLPhotoEngine | null = null;
+      try {
+        engine = new WebGLPhotoEngine(offCanvas);
+        engine.setImage(img);
+      } catch {
+        return;
+      }
+
+      let idx = 0;
+      const batch: Record<string, string> = {};
+      const step = () => {
+        if (cancelled || !engine) {
+          engine?.dispose();
+          return;
+        }
+        const limit = Math.min(pending.length, idx + 4);
+        for (; idx < limit; idx++) {
+          const p = pending[idx];
+          engine.setLut3D(null);
+          engine.render(p.params, "off", 0.5, false, false);
+          try {
+            batch[p.id] = offCanvas.toDataURL("image/jpeg", 0.72);
+          } catch {
+            // ignore
+          }
+        }
+        if (Object.keys(batch).length > 0) {
+          const snapshot = { ...batch };
+          setCardThumbs((prev) => ({ ...prev, ...snapshot }));
+        }
+        if (idx < pending.length) {
+          window.requestAnimationFrame(step);
+        } else {
+          engine.dispose();
+        }
+      };
+      window.requestAnimationFrame(step);
+    };
+
+    if (thumbSourceUrlRef.current !== previewImageUrl) {
+      thumbSourceUrlRef.current = previewImageUrl;
+      setCardThumbs({});
+      const img = new Image();
+      img.onload = () => {
+        if (cancelled) return;
+        // Downscale once to 160px offscreen for ultra-fast batch WebGL2 upload
+        const tmp = document.createElement("canvas");
+        const aspect = (img.naturalWidth || 3) / Math.max(1, img.naturalHeight || 2);
+        tmp.width = 160;
+        tmp.height = Math.max(64, Math.round(160 / aspect));
+        const ctx = tmp.getContext("2d");
+        ctx?.drawImage(img, 0, 0, tmp.width, tmp.height);
+        const small = new Image();
+        small.onload = () => {
+          thumbImgRef.current = small;
+          renderVisibleCards(small);
+        };
+        small.src = tmp.toDataURL("image/jpeg", 0.85);
+      };
+      img.src = previewImageUrl;
+    } else if (thumbImgRef.current) {
+      renderVisibleCards(thumbImgRef.current);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [viewMode, tab, previewImageUrl, groupedPresets, collapsedCats]);
 
   const filteredLuts = useMemo(() => {
     const q = lutSearch.trim().toLowerCase();
@@ -285,6 +384,18 @@ export const LeftPresetDock: React.FC<Props> = ({
                   style={{ color: "var(--ink-1)" }}
                 />
               </div>
+              <button
+                type="button"
+                onClick={() => setViewMode((m) => (m === "list" ? "cards" : "list"))}
+                className="p-1.5 rounded-lg cursor-pointer"
+                style={{
+                  background: viewMode === "cards" ? "var(--accent-soft)" : "var(--control-bg)",
+                  color: viewMode === "cards" ? "var(--accent-text)" : "var(--ink-2)",
+                }}
+                title={viewMode === "cards" ? "Chuyển sang danh sách gọn" : "Xem trước Visual Preset Cards trực tiếp trên ảnh"}
+              >
+                {viewMode === "cards" ? <List className="w-3.5 h-3.5" /> : <LayoutGrid className="w-3.5 h-3.5" />}
+              </button>
               <button
                 type="button"
                 onClick={() => setOnlyFav((f) => !f)}
@@ -424,7 +535,60 @@ export const LeftPresetDock: React.FC<Props> = ({
                     </span>
                   </button>
 
-                  {!isCollapsed && (
+                  {!isCollapsed && viewMode === "cards" && (
+                    <div className="grid grid-cols-2 gap-1.5 px-1 pt-1 pb-1.5">
+                      {items.map((preset) => {
+                        const isActive = activePresetId === preset.id;
+                        const swatch = swatchMap.get(preset.id);
+                        const thumbUrl = cardThumbs[preset.id];
+                        return (
+                          <div
+                            key={preset.id}
+                            onMouseEnter={() => onHoverPreset(preset)}
+                            onMouseLeave={() => onHoverPreset(null)}
+                            onClick={() => onSelectPreset(preset)}
+                            title={preset.description}
+                            className="group rounded-lg overflow-hidden cursor-pointer border transition-transform hover:scale-[1.02]"
+                            style={{
+                              borderColor: isActive ? "var(--accent)" : "var(--hairline)",
+                              background: isActive ? "var(--accent-soft)" : "var(--well-bg)",
+                            }}
+                          >
+                            <div className="relative aspect-[3/2] overflow-hidden" style={{ background: "#0C0E13" }}>
+                              {thumbUrl ? (
+                                <img src={thumbUrl} alt={preset.name} className="w-full h-full object-cover" />
+                              ) : swatch ? (
+                                <div className="w-full h-full flex">
+                                  {swatch.map((hex, i) => (
+                                    <span key={i} className="flex-1 h-full" style={{ background: hex }} />
+                                  ))}
+                                </div>
+                              ) : null}
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onToggleFavorite(preset.id);
+                                }}
+                                className="absolute top-1 right-1 p-0.5 rounded bg-black/50 cursor-pointer"
+                                style={{ color: preset.favorite ? "var(--accent)" : "#FFFFFF" }}
+                              >
+                                <Heart className="w-2.5 h-2.5" fill={preset.favorite ? "currentColor" : "none"} />
+                              </button>
+                            </div>
+                            <div
+                              className="px-1.5 py-1 text-[10px] font-medium truncate"
+                              style={{ color: isActive ? "var(--accent-text)" : "var(--ink-1)" }}
+                            >
+                              {preset.name}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {!isCollapsed && viewMode === "list" && (
                     <div className="pl-1.5 space-y-0.5 mt-0.5">
                       {items.map((preset) => {
                         const isActive = activePresetId === preset.id;

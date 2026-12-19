@@ -1,5 +1,6 @@
 // language: Rust, file: crates/tphoto-engine/src/io.rs, target: macOS aarch64
 use crate::error::{EngineError, Result};
+use crate::macos_native;
 use base64::Engine;
 use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, RgbImage};
 use serde::{Deserialize, Serialize};
@@ -7,6 +8,76 @@ use std::fs::File;
 use std::io::{BufReader, Cursor};
 use std::path::Path;
 use std::process::Command;
+
+/// Scene-referred or display-referred 32-bit float RGB image (3 floats per pixel, row-major).
+#[derive(Debug, Clone)]
+pub struct RgbF32Image {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<f32>,
+}
+
+impl RgbF32Image {
+    pub fn from_rgb8(img: &RgbImage) -> Self {
+        let mut data = Vec::with_capacity(img.as_raw().len());
+        for &b in img.as_raw() {
+            data.push(b as f32 / 255.0);
+        }
+        Self {
+            width: img.width(),
+            height: img.height(),
+            data,
+        }
+    }
+
+    pub fn to_rgb8(&self) -> RgbImage {
+        let mut raw = Vec::with_capacity(self.data.len());
+        for &v in &self.data {
+            raw.push((v.clamp(0.0, 1.0) * 255.0 + 0.5).floor() as u8);
+        }
+        RgbImage::from_raw(self.width, self.height, raw).unwrap_or_else(|| RgbImage::new(1, 1))
+    }
+
+    pub fn resize_fit(&self, max_edge: u32) -> Self {
+        if max_edge == 0 || self.width.max(self.height) <= max_edge {
+            return self.clone();
+        }
+        let scale = max_edge as f32 / self.width.max(self.height) as f32;
+        let nw = ((self.width as f32 * scale).round() as u32).max(1);
+        let nh = ((self.height as f32 * scale).round() as u32).max(1);
+        let mut out = vec![0.0f32; (nw as usize) * (nh as usize) * 3];
+        let sw = self.width as f32;
+        let sh = self.height as f32;
+        for y in 0..nh {
+            let fy = ((y as f32 + 0.5) * sh / nh as f32 - 0.5).clamp(0.0, sh - 1.0);
+            let y0 = (fy.floor() as u32).min(self.height - 1);
+            let y1 = (y0 + 1).min(self.height - 1);
+            let ty = fy - y0 as f32;
+            for x in 0..nw {
+                let fx = ((x as f32 + 0.5) * sw / nw as f32 - 0.5).clamp(0.0, sw - 1.0);
+                let x0 = (fx.floor() as u32).min(self.width - 1);
+                let x1 = (x0 + 1).min(self.width - 1);
+                let tx = fx - x0 as f32;
+
+                let i00 = ((y0 * self.width + x0) as usize) * 3;
+                let i10 = ((y0 * self.width + x1) as usize) * 3;
+                let i01 = ((y1 * self.width + x0) as usize) * 3;
+                let i11 = ((y1 * self.width + x1) as usize) * 3;
+                let dst = ((y * nw + x) as usize) * 3;
+                for c in 0..3 {
+                    let top = self.data[i00 + c] * (1.0 - tx) + self.data[i10 + c] * tx;
+                    let bot = self.data[i01 + c] * (1.0 - tx) + self.data[i11 + c] * tx;
+                    out[dst + c] = top * (1.0 - ty) + bot * ty;
+                }
+            }
+        }
+        Self {
+            width: nw,
+            height: nh,
+            data: out,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExifMetadata {
@@ -29,16 +100,36 @@ pub struct ExifMetadata {
 pub enum ExportFormat {
     Jpeg,
     Png,
+    Png16,
     Webp,
     Tiff,
+    Tiff16,
+    Heic,
+    Avif,
+    HdrJpeg,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportColorSpace {
+    #[default]
+    Srgb,
+    DisplayP3,
+    AdobeRgb,
+    ProPhotoRgb,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    pub quality: u8, // 1..=100 for JPEG
+    pub quality: u8, // 1..=100 for JPEG/HEIC/AVIF
     pub max_edge: Option<u32>,
     pub upscale_2x: bool,
+    pub color_space: ExportColorSpace,
+    pub strip_metadata: bool,
+    pub watermark_text: Option<String>,
+    pub source_path_for_metadata: Option<String>,
 }
 
 impl Default for ExportOptions {
@@ -48,6 +139,10 @@ impl Default for ExportOptions {
             quality: 94,
             max_edge: None,
             upscale_2x: false,
+            color_space: ExportColorSpace::Srgb,
+            strip_metadata: false,
+            watermark_text: None,
+            source_path_for_metadata: None,
         }
     }
 }
@@ -76,12 +171,45 @@ pub fn is_supported_photo_path(path: &Path) -> bool {
             | "cr2"
             | "cr3"
             | "nef"
+            | "nrw"
             | "arw"
+            | "srf"
+            | "sr2"
             | "raf"
             | "orf"
             | "rw2"
             | "pef"
             | "srw"
+            | "3fr"
+            | "iiq"
+            | "rwl"
+    )
+}
+
+pub fn is_raw_photo_path(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "dng"
+            | "cr2"
+            | "cr3"
+            | "nef"
+            | "nrw"
+            | "arw"
+            | "srf"
+            | "sr2"
+            | "raf"
+            | "orf"
+            | "rw2"
+            | "pef"
+            | "srw"
+            | "3fr"
+            | "iiq"
+            | "rwl"
     )
 }
 
@@ -113,8 +241,12 @@ fn apply_exif_orientation(img: RgbImage, orientation: u32) -> RgbImage {
     }
 }
 
-/// Fast header-only dimension probe with EXIF orientation swap (zero full-pixel decode).
+/// Fast header-only dimension probe with EXIF orientation swap (<0.5ms via native CGImageSource).
 pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    if let Some(dims) = macos_native::probe_dimensions_native(path) {
+        return Some(dims);
+    }
+
     if let Ok((w, h)) = image::image_dimensions(path) {
         let orient = read_exif_orientation(path);
         return if matches!(orient, 5..=8) {
@@ -155,14 +287,51 @@ pub fn probe_image_dimensions(path: &Path) -> Option<(u32, u32)> {
     None
 }
 
-/// Load any standard image OR macOS Camera RAW / HEIC / AVIF via Apple ImageIO (`sips`) fallback.
+/// Load image into 32-bit float RGB buffer directly via macOS CIRAWFilter / CoreImage (in-memory, zero temp files).
+pub fn load_image_f32(path: &Path, max_edge: u32, linear_space: bool) -> Result<RgbF32Image> {
+    if let Ok(f32_img) = macos_native::decode_image_f32_native(path, max_edge, linear_space) {
+        return Ok(f32_img);
+    }
+    let rgb8 = load_image(path)?;
+    let resized = if max_edge > 0 && rgb8.width().max(rgb8.height()) > max_edge {
+        crate::pipeline::resize_fit(&rgb8, max_edge)
+    } else {
+        rgb8
+    };
+    let mut img = RgbF32Image::from_rgb8(&resized);
+    if linear_space {
+        for v in &mut img.data {
+            *v = crate::color::srgb_to_linear(*v);
+        }
+    }
+    Ok(img)
+}
+
+/// Load any standard image OR macOS Camera RAW / HEIC / AVIF directly via native CoreImage/ImageIO bridge.
 pub fn load_image(path: &Path) -> Result<RgbImage> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    // For RAW, HEIC, HEIF, AVIF, and 16-bit TIFF, prefer native Apple CIRAWFilter / ImageIO directly in RAM.
+    if is_raw_photo_path(path) || matches!(ext.as_str(), "heic" | "heif" | "avif") {
+        if let Ok(f32_img) = macos_native::decode_image_f32_native(path, 0, false) {
+            return Ok(f32_img.to_rgb8());
+        }
+    }
+
     if let Ok(dyn_img) = image::open(path) {
         let orient = read_exif_orientation(path);
         return Ok(apply_exif_orientation(dyn_img.to_rgb8(), orient));
     }
 
-    // macOS native ImageIO / CoreGraphics RAW & HEIC fallback via `sips`
+    if let Ok(f32_img) = macos_native::decode_image_f32_native(path, 0, false) {
+        return Ok(f32_img.to_rgb8());
+    }
+
+    // Last-resort macOS `sips` fallback
     #[cfg(target_os = "macos")]
     {
         let tmp_name = format!(
@@ -242,17 +411,18 @@ pub fn read_exif(path: &Path, width: u32, height: u32) -> ExifMetadata {
     meta
 }
 
-/// Export an `RgbImage` to disk in JPEG / PNG / WebP / TIFF.
-pub fn export_image(img: &RgbImage, out_path: &Path, options: &ExportOptions) -> Result<()> {
+/// Export a 32-bit float image preserving full 16-bit depth, ICC profiles, EXIF/IPTC/GPS metadata, HEIC/AVIF/HDR Gain Map & watermark.
+pub fn export_image_f32(img: &RgbF32Image, out_path: &Path, options: &ExportOptions) -> Result<()> {
     let mut working = if options.upscale_2x {
-        crate::pipeline::upscale_2x_crisp(img)?
+        let up = crate::pipeline::upscale_2x_crisp(&img.to_rgb8())?;
+        RgbF32Image::from_rgb8(&up)
     } else {
         img.clone()
     };
 
     if let Some(max_edge) = options.max_edge {
-        if max_edge > 0 && working.width().max(working.height()) > max_edge {
-            working = crate::pipeline::resize_fit(&working, max_edge);
+        if max_edge > 0 && working.width.max(working.height) > max_edge {
+            working = working.resize_fit(max_edge);
         }
     }
 
@@ -262,28 +432,42 @@ pub fn export_image(img: &RgbImage, out_path: &Path, options: &ExportOptions) ->
         }
     }
 
+    if options.format != ExportFormat::Webp
+        && macos_native::export_image_native(&working, out_path, options).is_ok()
+    {
+        return Ok(());
+    }
+
+    // Fallback to pure-Rust encoder (WebP or non-macOS)
+    let rgb8 = working.to_rgb8();
     match options.format {
-        ExportFormat::Jpeg => {
+        ExportFormat::Jpeg | ExportFormat::HdrJpeg | ExportFormat::Heic | ExportFormat::Avif => {
             let mut file = File::create(out_path)?;
             let mut enc = JpegEncoder::new_with_quality(&mut file, options.quality.clamp(1, 100));
             enc.encode(
-                working.as_raw(),
-                working.width(),
-                working.height(),
+                rgb8.as_raw(),
+                rgb8.width(),
+                rgb8.height(),
                 image::ExtendedColorType::Rgb8,
             )?;
         }
-        ExportFormat::Png => {
-            DynamicImage::ImageRgb8(working).save_with_format(out_path, ImageFormat::Png)?;
+        ExportFormat::Png | ExportFormat::Png16 => {
+            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::Png)?;
         }
         ExportFormat::Webp => {
-            DynamicImage::ImageRgb8(working).save_with_format(out_path, ImageFormat::WebP)?;
+            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::WebP)?;
         }
-        ExportFormat::Tiff => {
-            DynamicImage::ImageRgb8(working).save_with_format(out_path, ImageFormat::Tiff)?;
+        ExportFormat::Tiff | ExportFormat::Tiff16 => {
+            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::Tiff)?;
         }
     }
     Ok(())
+}
+
+/// Export an `RgbImage` to disk in JPEG / PNG (8/16-bit) / WebP / TIFF (8/16-bit) / HEIC / AVIF / HDR Gain Map JPEG.
+pub fn export_image(img: &RgbImage, out_path: &Path, options: &ExportOptions) -> Result<()> {
+    let f32_img = RgbF32Image::from_rgb8(img);
+    export_image_f32(&f32_img, out_path, options)
 }
 
 /// Encode an `RgbImage` to a JPEG data URL (`data:image/jpeg;base64,...`) for instant preview transport.

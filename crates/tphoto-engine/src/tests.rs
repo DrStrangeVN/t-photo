@@ -572,3 +572,198 @@ fn newly_wired_params_and_heal_spots_produce_visible_expected_changes() {
         center
     );
 }
+
+#[test]
+fn phase1_linear_cat16_agx_and_point_color_and_lens_work() {
+    // 1. CAT16 Linear WB + AgX highlight shoulder protects highlights without clipping channels abruptly
+    let bright = RgbImage::from_fn(32, 32, |x, _| {
+        let v = (140 + (x * 3).min(115)) as u8;
+        Rgb([v, (v as f32 * 0.92) as u8, (v as f32 * 0.80) as u8])
+    });
+    let linear_p = DevelopParams {
+        linear_color_science: true,
+        temperature: 26.0,
+        tint: -10.0,
+        exposure: 1.1,
+        ..DevelopParams::default()
+    };
+    let out_lin = process_image(&bright, &linear_p).expect("linear cat16");
+    let px_hi = out_lin.get_pixel(30, 16).0;
+    assert!(
+        px_hi[0] >= px_hi[1] && px_hi[1] >= px_hi[2],
+        "AgX linear highlight rolloff should preserve warm hue order, got {:?}",
+        px_hi
+    );
+
+    // 2. Point Color selectively shifts warm orange patch while leaving cool blue patch untouched
+    let split = RgbImage::from_fn(32, 16, |x, _| {
+        if x < 16 {
+            Rgb([220, 128, 64]) // warm orange ~25 deg
+        } else {
+            Rgb([42, 118, 224]) // cool blue ~215 deg
+        }
+    });
+    let mut pc_p = DevelopParams::default();
+    pc_p.point_colors.push(crate::params::PointColorSwatch {
+        src_hue: 25.0,
+        src_sat: 0.70,
+        src_lum: 0.56,
+        hue_shift: 45.0,
+        sat_shift: 20.0,
+        lum_shift: 10.0,
+        range: 35.0,
+        ..crate::params::PointColorSwatch::default()
+    });
+    let out_pc = process_image(&split, &pc_p).expect("point color");
+    let orig_orange = split.get_pixel(4, 8).0;
+    let new_orange = out_pc.get_pixel(4, 8).0;
+    let orig_blue = split.get_pixel(24, 8).0;
+    let new_blue = out_pc.get_pixel(24, 8).0;
+    let orange_delta: i32 = (0..3)
+        .map(|c| (orig_orange[c] as i32 - new_orange[c] as i32).abs())
+        .sum();
+    let blue_delta: i32 = (0..3)
+        .map(|c| (orig_blue[c] as i32 - new_blue[c] as i32).abs())
+        .sum();
+    assert!(
+        orange_delta > 25,
+        "Point Color must visibly shift targeted orange swatch, delta={orange_delta}"
+    );
+    assert!(
+        blue_delta <= 2,
+        "Point Color must not leak into untargeted blue swatch, delta={blue_delta}"
+    );
+
+    // 3. Lens distortion & optical vignette modify image cleanly without NaNs or out-of-bounds
+    let mut lens_p = DevelopParams::default();
+    lens_p.effects.lens_distortion = 48.0;
+    lens_p.effects.lens_vignette = 65.0;
+    let out_lens = process_image(&gradient_test_image(48, 36), &lens_p).expect("lens");
+    assert_eq!(out_lens.dimensions(), (48, 36));
+    let corner_base = gradient_test_image(48, 36).get_pixel(0, 0).0[0];
+    let corner_corr = out_lens.get_pixel(0, 0).0[0];
+    assert!(corner_corr >= corner_base);
+}
+
+#[test]
+fn phase1_adobe_xmp_rgbtable_and_looktable_decode_real_files() {
+    let artistic = std::path::Path::new(
+        "/Library/Application Support/Adobe/CameraRaw/Settings/Artistic 01.xmp",
+    );
+    if artistic.exists() {
+        let xml = std::fs::read_to_string(artistic).expect("read Artistic 01.xmp");
+        let lut = Lut3D::from_adobe_xmp_table(&xml, "Artistic 01")
+            .expect("decode Adobe RGBTable from Artistic 01.xmp");
+        assert_eq!(lut.size, 32);
+        let (r, g, b) = lut.sample(0.5, 0.5, 0.5);
+        assert!(r.is_finite() && g.is_finite() && b.is_finite());
+        assert!((0.0..=1.0).contains(&r) && (0.0..=1.0).contains(&g) && (0.0..=1.0).contains(&b));
+        // Also verify resolve_lut("xmp-table:<path>") works end-to-end
+        let resolved =
+            resolve_lut(&format!("xmp-table:{}", artistic.display())).expect("resolve xmp-table");
+        assert_eq!(resolved.size, 32);
+    }
+
+    let adaptive = std::path::Path::new(
+        "/Library/Application Support/Adobe/CameraRaw/Settings/Adaptive Color.xmp",
+    );
+    if adaptive.exists() {
+        let xml = std::fs::read_to_string(adaptive).expect("read Adaptive Color.xmp");
+        let lut = Lut3D::from_adobe_xmp_table(&xml, "Adaptive Color")
+            .expect("decode Adobe LookTable from Adaptive Color.xmp");
+        assert!(lut.size >= 17);
+        let (r, g, b) = lut.sample(0.65, 0.42, 0.28);
+        assert!(r.is_finite() && g.is_finite() && b.is_finite());
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn phase1_native_macos_f32_decode_and_16bit_icc_export() {
+    use crate::io::{
+        export_image_f32, load_image_f32, probe_image_dimensions, ExportColorSpace, ExportFormat,
+        ExportOptions,
+    };
+    use crate::pipeline::process_image_f32;
+
+    let tmp_dir = std::env::temp_dir().join(format!("tphoto_p1_io_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let src_path = tmp_dir.join("src.png");
+    gradient_test_image(64, 48)
+        .save(&src_path)
+        .expect("save src");
+
+    // 1. Zero-decode dimension probe via CGImageSource
+    let (pw, ph) = probe_image_dimensions(&src_path).expect("probe dims");
+    assert_eq!((pw, ph), (64, 48));
+
+    // 2. Native CoreImage float32 decode -> float32 pipeline
+    let f32_img = load_image_f32(&src_path, 0, false).expect("load f32");
+    assert_eq!((f32_img.width, f32_img.height), (64, 48));
+    let params = DevelopParams {
+        linear_color_science: true,
+        exposure: 0.25,
+        ..DevelopParams::default()
+    };
+    let out_f32 = process_image_f32(&f32_img, &params).expect("process f32");
+
+    // 3. Export 16-bit PNG with Display P3 ICC + Watermark
+    let png16_path = tmp_dir.join("out_16bit_p3.png");
+    export_image_f32(
+        &out_f32,
+        &png16_path,
+        &ExportOptions {
+            format: ExportFormat::Png16,
+            color_space: ExportColorSpace::DisplayP3,
+            watermark_text: Some("T-Photo 16b".into()),
+            ..ExportOptions::default()
+        },
+    )
+    .expect("export png16");
+    let png_bytes = std::fs::read(&png16_path).expect("read png16");
+    assert!(png_bytes.len() > 100);
+    // PNG IHDR bit depth byte is at offset 24 (8-byte sig + 4 len + 4 "IHDR" + 4 w + 4 h = 24)
+    assert_eq!(png_bytes[24], 16, "PNG16 must encode true 16-bit depth");
+
+    // 4. Export 16-bit TIFF with AdobeRGB + HEIC + ISO HDR Gain Map JPEG
+    let tiff16_path = tmp_dir.join("out_16bit.tiff");
+    export_image_f32(
+        &out_f32,
+        &tiff16_path,
+        &ExportOptions {
+            format: ExportFormat::Tiff16,
+            color_space: ExportColorSpace::AdobeRgb,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("export tiff16");
+    assert!(std::fs::metadata(&tiff16_path).expect("tiff meta").len() > 100);
+
+    let heic_path = tmp_dir.join("out.heic");
+    export_image_f32(
+        &out_f32,
+        &heic_path,
+        &ExportOptions {
+            format: ExportFormat::Heic,
+            color_space: ExportColorSpace::DisplayP3,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("export heic");
+    assert!(std::fs::metadata(&heic_path).expect("heic meta").len() > 100);
+
+    let hdr_path = tmp_dir.join("out_hdr.jpg");
+    export_image_f32(
+        &out_f32,
+        &hdr_path,
+        &ExportOptions {
+            format: ExportFormat::HdrJpeg,
+            color_space: ExportColorSpace::DisplayP3,
+            ..ExportOptions::default()
+        },
+    )
+    .expect("export hdr jpeg");
+    assert!(std::fs::metadata(&hdr_path).expect("hdr meta").len() > 100);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

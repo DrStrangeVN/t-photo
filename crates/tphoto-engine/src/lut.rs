@@ -2,8 +2,10 @@
 use crate::error::{EngineError, Result};
 use crate::params::DevelopParams;
 use crate::pipeline::evaluate_pixel_color_grade;
+use flate2::read::ZlibDecoder;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 
 /// Standard 3D Color Lookup Table (Cube format, size^3 RGB entries in 0.0..=1.0).
@@ -351,6 +353,234 @@ impl Lut3D {
         })))
     }
 
+    /// Decode Adobe Camera Raw / Lightroom XMP embedded `crs:RGBTable` (32³ mod-65536 delta) or
+    /// `crs:LookTable` (HSV HueSatMap) encoded with Adobe's 85-char XML-safe Z85 + zlib stream.
+    pub fn from_adobe_xmp_table(xmp_content: &str, fallback_title: &str) -> Result<Self> {
+        const ACR_Z85_ALPH: &[u8; 85] =
+            b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?`'|()[]{}@%$#";
+
+        fn extract_attr<'a>(haystack: &'a str, key: &str) -> Option<&'a str> {
+            let needle = format!("{key}=\"");
+            let pos = haystack.find(&needle)? + needle.len();
+            let rest = &haystack[pos..];
+            let end = rest.find('"')?;
+            Some(&rest[..end])
+        }
+
+        fn decode_acr_z85_zlib(encoded: &str) -> Result<Vec<u8>> {
+            let mut lut = [255u8; 128];
+            for (i, &b) in ACR_Z85_ALPH.iter().enumerate() {
+                lut[b as usize] = i as u8;
+            }
+            let bytes = encoded.as_bytes();
+            let mut raw = Vec::with_capacity((bytes.len() / 5) * 4 + 4);
+            for chunk in bytes.chunks(5) {
+                if chunk.len() < 2 {
+                    break;
+                }
+                let mut v: u64 = 0;
+                for &ch in chunk.iter().rev() {
+                    if ch >= 128 || lut[ch as usize] == 255 {
+                        return Err(EngineError::InvalidLut(
+                            "Invalid character in Adobe Table Z85 stream".to_string(),
+                        ));
+                    }
+                    v = v * 85 + u64::from(lut[ch as usize]);
+                }
+                if v > u64::from(u32::MAX) {
+                    return Err(EngineError::InvalidLut(
+                        "Overflow in Adobe Table Z85 chunk".to_string(),
+                    ));
+                }
+                let le = (v as u32).to_le_bytes();
+                let take = chunk.len() - 1;
+                raw.extend_from_slice(&le[..take]);
+            }
+            if raw.len() < 6 {
+                return Err(EngineError::InvalidLut(
+                    "Truncated Adobe Table stream".to_string(),
+                ));
+            }
+            let mut decoder = ZlibDecoder::new(&raw[4..]);
+            let mut decomp = Vec::new();
+            decoder.read_to_end(&mut decomp).map_err(|e| {
+                EngineError::InvalidLut(format!("Adobe Table zlib inflate failed: {e}"))
+            })?;
+            Ok(decomp)
+        }
+
+        // Prefer RGBTable (true 3D RGB cube) if present, else fall back to LookTable (3D HSV HueSatMap)
+        if let Some(tid) = extract_attr(xmp_content, "crs:RGBTable") {
+            let key = format!("crs:Table_{tid}");
+            if let Some(encoded) = extract_attr(xmp_content, &key) {
+                let d = decode_acr_z85_zlib(encoded)?;
+                if d.len() >= 16 {
+                    let n = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                    let expected_bytes = 16 + n * n * n * 6;
+                    if (2..=65).contains(&n) && d.len() >= expected_bytes {
+                        let body = &d[16..expected_bytes];
+                        let denom = (n - 1) as f32;
+                        // Adobe RGBTable order is R outer, G middle, B inner -> transpose to .cube order (R fastest)
+                        let mut data = vec![[0.0f32; 3]; n * n * n];
+                        for r in 0..n {
+                            for g in 0..n {
+                                for b in 0..n {
+                                    let src_off = ((r * n + g) * n + b) * 6;
+                                    let dr = u16::from_le_bytes([body[src_off], body[src_off + 1]]);
+                                    let dg =
+                                        u16::from_le_bytes([body[src_off + 2], body[src_off + 3]]);
+                                    let db =
+                                        u16::from_le_bytes([body[src_off + 4], body[src_off + 5]]);
+                                    let br = ((r as f32 * 65535.0 / denom).round() as u32) as u16;
+                                    let bg = ((g as f32 * 65535.0 / denom).round() as u32) as u16;
+                                    let bb = ((b as f32 * 65535.0 / denom).round() as u32) as u16;
+                                    let dst = b * n * n + g * n + r;
+                                    data[dst] = [
+                                        f32::from(br.wrapping_add(dr)) / 65535.0,
+                                        f32::from(bg.wrapping_add(dg)) / 65535.0,
+                                        f32::from(bb.wrapping_add(db)) / 65535.0,
+                                    ];
+                                }
+                            }
+                        }
+                        return Ok(Self {
+                            title: fallback_title.to_string(),
+                            size: n,
+                            data,
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Some(tid) = extract_attr(xmp_content, "crs:LookTable") {
+            let key = format!("crs:Table_{tid}");
+            if let Some(encoded) = extract_attr(xmp_content, &key) {
+                let d = decode_acr_z85_zlib(encoded)?;
+                if d.len() >= 24 {
+                    let hue_divs = u32::from_le_bytes([d[8], d[9], d[10], d[11]]) as usize;
+                    let sat_divs = u32::from_le_bytes([d[12], d[13], d[14], d[15]]) as usize;
+                    let val_divs = u32::from_le_bytes([d[16], d[17], d[18], d[19]]) as usize;
+                    let entries = hue_divs.saturating_mul(sat_divs).saturating_mul(val_divs);
+                    if hue_divs >= 2
+                        && sat_divs >= 2
+                        && val_divs >= 1
+                        && entries > 0
+                        && d.len() >= 24 + entries * 12
+                    {
+                        let body = &d[24..24 + entries * 12];
+                        let mut table = Vec::with_capacity(entries);
+                        for chunk in body.as_chunks::<12>().0 {
+                            let dh = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let ds = f32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                            let dv = f32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+                            table.push([
+                                if dh.is_finite() { dh } else { 0.0 },
+                                if ds.is_finite() { ds } else { 1.0 },
+                                if dv.is_finite() { dv } else { 1.0 },
+                            ]);
+                        }
+                        // Bake DNG HSV HueSatMap (val outer, hue middle, sat inner) into a 33^3 RGB cube
+                        let cube_n = 33usize;
+                        let denom = (cube_n - 1) as f32;
+                        let mut data = Vec::with_capacity(cube_n * cube_n * cube_n);
+                        for bi in 0..cube_n {
+                            for gi in 0..cube_n {
+                                for ri in 0..cube_n {
+                                    let r = ri as f32 / denom;
+                                    let g = gi as f32 / denom;
+                                    let b = bi as f32 / denom;
+                                    let max_c = r.max(g).max(b);
+                                    let min_c = r.min(g).min(b);
+                                    let delta = max_c - min_c;
+                                    let v = max_c;
+                                    let s = if max_c > 1e-6 { delta / max_c } else { 0.0 };
+                                    let h_deg = if delta <= 1e-6 {
+                                        0.0
+                                    } else if (max_c - r).abs() < 1e-6 {
+                                        (60.0 * (((g - b) / delta).rem_euclid(6.0)))
+                                            .rem_euclid(360.0)
+                                    } else if (max_c - g).abs() < 1e-6 {
+                                        60.0 * ((b - r) / delta + 2.0)
+                                    } else {
+                                        60.0 * ((r - g) / delta + 4.0)
+                                    };
+
+                                    let hf = (h_deg / 360.0) * hue_divs as f32;
+                                    let h0 = (hf.floor() as usize) % hue_divs;
+                                    let h1 = (h0 + 1) % hue_divs;
+                                    let fh = hf - hf.floor();
+
+                                    let sf = s.clamp(0.0, 1.0) * (sat_divs - 1) as f32;
+                                    let s0 = (sf.floor() as usize).min(sat_divs - 1);
+                                    let s1 = (s0 + 1).min(sat_divs - 1);
+                                    let fs_t = sf - s0 as f32;
+
+                                    let vf =
+                                        v.clamp(0.0, 1.0) * (val_divs.saturating_sub(1)) as f32;
+                                    let v0 = (vf.floor() as usize).min(val_divs - 1);
+                                    let v1 = (v0 + 1).min(val_divs - 1);
+                                    let fv = vf - v0 as f32;
+
+                                    let fetch = |vi: usize, hi: usize, si: usize| -> [f32; 3] {
+                                        table[(vi * hue_divs + hi) * sat_divs + si]
+                                    };
+                                    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+                                        [
+                                            a[0] + (b[0] - a[0]) * t,
+                                            a[1] + (b[1] - a[1]) * t,
+                                            a[2] + (b[2] - a[2]) * t,
+                                        ]
+                                    };
+                                    let c00 = lerp3(fetch(v0, h0, s0), fetch(v0, h0, s1), fs_t);
+                                    let c10 = lerp3(fetch(v0, h1, s0), fetch(v0, h1, s1), fs_t);
+                                    let c01 = lerp3(fetch(v1, h0, s0), fetch(v1, h0, s1), fs_t);
+                                    let c11 = lerp3(fetch(v1, h1, s0), fetch(v1, h1, s1), fs_t);
+                                    let m = lerp3(lerp3(c00, c10, fh), lerp3(c01, c11, fh), fv);
+
+                                    let nh = (h_deg + m[0]).rem_euclid(360.0);
+                                    let ns = (s * m[1]).clamp(0.0, 1.0);
+                                    let nv = (v * m[2]).clamp(0.0, 1.0);
+                                    // HSV -> RGB
+                                    let c_val = nv * ns;
+                                    let x_val = c_val * (1.0 - ((nh / 60.0) % 2.0 - 1.0).abs());
+                                    let m_val = nv - c_val;
+                                    let (rr, gg, bb) = if nh < 60.0 {
+                                        (c_val, x_val, 0.0)
+                                    } else if nh < 120.0 {
+                                        (x_val, c_val, 0.0)
+                                    } else if nh < 180.0 {
+                                        (0.0, c_val, x_val)
+                                    } else if nh < 240.0 {
+                                        (0.0, x_val, c_val)
+                                    } else if nh < 300.0 {
+                                        (x_val, 0.0, c_val)
+                                    } else {
+                                        (c_val, 0.0, x_val)
+                                    };
+                                    data.push([
+                                        (rr + m_val).clamp(0.0, 1.0),
+                                        (gg + m_val).clamp(0.0, 1.0),
+                                        (bb + m_val).clamp(0.0, 1.0),
+                                    ]);
+                                }
+                            }
+                        }
+                        return Ok(Self {
+                            title: fallback_title.to_string(),
+                            size: cube_n,
+                            data,
+                        });
+                    }
+                }
+            }
+        }
+
+        Err(EngineError::InvalidLut(
+            "No crs:RGBTable or crs:LookTable found in XMP".to_string(),
+        ))
+    }
+
     pub fn from_file(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)?;
         let title = path
@@ -413,7 +643,8 @@ impl Lut3D {
         }
     }
 
-    /// High-precision trilinear sample.
+    /// DaVinci Resolve / Capture One grade 6-tetrahedra Tetrahedral 3D LUT interpolation.
+    /// Eliminates diagonal hue shifts on smooth skin-tone ramps vs trilinear sampling.
     #[inline]
     pub fn sample(&self, r: f32, g: f32, b: f32) -> (f32, f32, f32) {
         let max_idx = (self.size - 1) as f32;
@@ -437,30 +668,36 @@ impl Lut3D {
         };
 
         let c000 = at(r0, g0, b0);
-        let c100 = at(r1, g0, b0);
-        let c010 = at(r0, g1, b0);
-        let c110 = at(r1, g1, b0);
-        let c001 = at(r0, g0, b1);
-        let c101 = at(r1, g0, b1);
-        let c011 = at(r0, g1, b1);
         let c111 = at(r1, g1, b1);
 
-        let lerp = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
-            [
-                a[0] + (b[0] - a[0]) * t,
-                a[1] + (b[1] - a[1]) * t,
-                a[2] + (b[2] - a[2]) * t,
-            ]
+        let (c_a, c_b, w_a, w_b, w_c) = if fr >= fg {
+            if fg >= fb {
+                // T1: fr >= fg >= fb
+                (at(r1, g0, b0), at(r1, g1, b0), fr - fg, fg - fb, fb)
+            } else if fr >= fb {
+                // T2: fr >= fb > fg
+                (at(r1, g0, b0), at(r1, g0, b1), fr - fb, fb - fg, fg)
+            } else {
+                // T3: fb > fr >= fg
+                (at(r0, g0, b1), at(r1, g0, b1), fb - fr, fr - fg, fg)
+            }
+        } else if fb > fg {
+            // T4: fb > fg > fr
+            (at(r0, g0, b1), at(r0, g1, b1), fb - fg, fg - fr, fr)
+        } else if fb > fr {
+            // T5: fg >= fb > fr
+            (at(r0, g1, b0), at(r0, g1, b1), fg - fb, fb - fr, fr)
+        } else {
+            // T6: fg > fr >= fb
+            (at(r0, g1, b0), at(r1, g1, b0), fg - fr, fr - fb, fb)
         };
 
-        let c00 = lerp(c000, c100, fr);
-        let c10 = lerp(c010, c110, fr);
-        let c01 = lerp(c001, c101, fr);
-        let c11 = lerp(c011, c111, fr);
-        let c0 = lerp(c00, c10, fg);
-        let c1 = lerp(c01, c11, fg);
-        let out = lerp(c0, c1, fb);
-        (out[0], out[1], out[2])
+        let w0 = 1.0 - (w_a + w_b + w_c);
+        (
+            c000[0] * w0 + c_a[0] * w_a + c_b[0] * w_b + c111[0] * w_c,
+            c000[1] * w0 + c_a[1] * w_a + c_b[1] * w_b + c111[1] * w_c,
+            c000[2] * w0 + c_a[2] * w_a + c_b[2] * w_b + c111[2] * w_c,
+        )
     }
 }
 
@@ -542,10 +779,19 @@ pub fn builtin_luts() -> Vec<BuiltinLutInfo> {
     ]
 }
 
-/// Resolve a built-in LUT id (`lut:...`) or filesystem path to `.cube` / `.3dl`.
+/// Resolve a built-in LUT id (`lut:...`), Adobe XMP table (`xmp-table:<path>`), or filesystem path to `.cube`/`.3dl`/`.look`.
 pub fn resolve_lut(lut_id: &str) -> Result<Lut3D> {
     if let Some(builtin) = generate_builtin_lut(lut_id, 17) {
         return Ok(builtin);
+    }
+    if let Some(xmp_path) = lut_id.strip_prefix("xmp-table:") {
+        let p = Path::new(xmp_path);
+        let content = fs::read_to_string(p)?;
+        let title = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Adobe Profile LUT");
+        return Lut3D::from_adobe_xmp_table(&content, title);
     }
     Lut3D::from_file(Path::new(lut_id))
 }

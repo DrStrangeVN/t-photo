@@ -80,6 +80,23 @@ export interface EffectsParams {
   orton_glow: number;
   fade: number;
   chromatic_fix: number;
+  lens_distortion?: number;
+  lens_vignette?: number;
+}
+
+export interface PointColorSwatch {
+  id: string;
+  enabled: boolean;
+  src_hue: number;
+  src_sat: number;
+  src_lum: number;
+  hue_shift: number;
+  sat_shift: number;
+  lum_shift: number;
+  range: number;
+  hue_range: number;
+  sat_range: number;
+  lum_range: number;
 }
 
 export interface CropTransform {
@@ -161,6 +178,9 @@ export interface DevelopParams {
   lut_intensity: number;
   masks: LocalMask[];
   heal_spots: HealSpot[];
+  linear_color_science?: boolean;
+  point_colors?: PointColorSwatch[];
+  lens_profile_name?: string | null;
 }
 
 export interface ExifMetadata {
@@ -193,6 +213,41 @@ export interface CatalogPhoto {
   develop: DevelopParams;
   exif: ExifMetadata;
   imported_at: string;
+  stack_id?: string | null;
+  parent_photo_id?: string | null;
+  copy_name?: string | null;
+}
+
+export interface CatalogCollection {
+  id: string;
+  name: string;
+  kind: "manual" | "smart";
+  query_json: string | null;
+  photo_count: number;
+  created_at: string;
+}
+
+export type ExportFormat =
+  | "jpeg"
+  | "png"
+  | "png16"
+  | "webp"
+  | "tiff"
+  | "tiff16"
+  | "heic"
+  | "avif"
+  | "hdrjpeg";
+
+export type ExportColorSpace = "srgb" | "display_p3" | "adobe_rgb" | "pro_photo_rgb";
+
+export interface ExportOptions {
+  format: ExportFormat;
+  quality: number;
+  max_edge: number | null;
+  upscale_2x: boolean;
+  color_space: ExportColorSpace;
+  strip_metadata: boolean;
+  watermark_text: string | null;
 }
 
 export interface PhotoPreset {
@@ -415,6 +470,8 @@ export function defaultDevelopParams(): DevelopParams {
       orton_glow: 0,
       fade: 0,
       chromatic_fix: 0,
+      lens_distortion: 0,
+      lens_vignette: 0,
     },
     crop: {
       left: 0,
@@ -432,6 +489,9 @@ export function defaultDevelopParams(): DevelopParams {
     lut_intensity: 100,
     masks: [],
     heal_spots: [],
+    linear_color_science: false,
+    point_colors: [],
+    lens_profile_name: null,
   };
 }
 
@@ -519,9 +579,19 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
       orton_glow: clamp(src.effects.orton_glow * f, 0, 100),
       fade: clamp(src.effects.fade * f, 0, 100),
       chromatic_fix: clamp(src.effects.chromatic_fix * f, 0, 100),
+      lens_distortion: src.effects.lens_distortion ?? 0,
+      lens_vignette: clamp((src.effects.lens_vignette ?? 0) * f, -100, 100),
     },
     lut_intensity: clamp(src.lut_intensity * f, 0, 100),
     masks: src.masks.map((m) => ({ ...m, opacity: clamp(m.opacity * f, 0, 100) })),
     heal_spots: src.heal_spots ? [...src.heal_spots] : [],
+    linear_color_science: src.linear_color_science ?? false,
+    point_colors: (src.point_colors ?? []).map((sw) => ({
+      ...sw,
+      hue_shift: clamp(sw.hue_shift * f, -100, 100),
+      sat_shift: clamp(sw.sat_shift * f, -100, 100),
+      lum_shift: clamp(sw.lum_shift * f, -100, 100),
+    })),
+    lens_profile_name: src.lens_profile_name ?? null,
   };
 }

@@ -1,6 +1,7 @@
 // language: Rust, file: crates/tphoto-engine/src/color.rs, target: macOS aarch64
 use crate::params::{
-    CameraCalibration, ColorGrading, ColorWheel, CurvePoint, HslAdjustments, ToneCurve,
+    CameraCalibration, ColorGrading, ColorWheel, CurvePoint, HslAdjustments, PointColorSwatch,
+    ToneCurve,
 };
 
 #[inline]
@@ -21,6 +22,117 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     } else {
         1.055 * x.powf(1.0 / 2.4) - 0.055
     }
+}
+
+/// CAT16 / Bradford chromatic adaptation white balance in scene-referred Linear sRGB.
+/// Avoids magenta/cyan clipping of naive gamma RGB gain shifts.
+#[inline]
+pub fn apply_cat16_white_balance(
+    lr: f32,
+    lg: f32,
+    lb: f32,
+    temp_pct: f32,
+    tint_pct: f32,
+) -> (f32, f32, f32) {
+    if temp_pct.abs() <= 1e-4 && tint_pct.abs() <= 1e-4 {
+        return (lr, lg, lb);
+    }
+    let t = temp_pct / 100.0;
+    let g = tint_pct / 100.0;
+    // Linear sRGB -> Bradford LMS cone response
+    let l = 0.313_990_2 * lr + 0.639_512_9 * lg + 0.046_497_5 * lb;
+    let m = 0.155_372_4 * lr + 0.757_894_5 * lg + 0.086_701_4 * lb;
+    let s = 0.017_752_4 * lr + 0.109_442_1 * lg + 0.872_569_2 * lb;
+
+    // Von Kries cone gains calibrated to photographic Kelvin/Tint stops
+    let l_gain = 2.0f32.powf(t * 0.42 + g * 0.16);
+    let m_gain = 2.0f32.powf(-g * 0.24);
+    let s_gain = 2.0f32.powf(-t * 0.68 + g * 0.14);
+
+    let l2 = l * l_gain;
+    let m2 = m * m_gain;
+    let s2 = s * s_gain;
+
+    // Bradford LMS -> Linear sRGB
+    let out_r = (5.472_212 * l2 - 4.641_96 * m2 + 0.169_637_1 * s2).max(0.0);
+    let out_g = (-1.125_241_9 * l2 + 2.293_171 * m2 - 0.167_895_2 * s2).max(0.0);
+    let out_b = (0.029_801_6 * l2 - 0.193_180_7 * m2 + 1.163_647_9 * s2).max(0.0);
+    (out_r, out_g, out_b)
+}
+
+/// Filmic AgX-inspired highlight compression shoulder in scene-referred Linear RGB.
+/// Smoothly rolls bright speculars above 0.78 while naturally desaturating clipped highlights toward white.
+#[inline]
+pub fn agx_highlight_shoulder(lr: f32, lg: f32, lb: f32) -> (f32, f32, f32) {
+    let peak = lr.max(lg).max(lb);
+    if peak <= 0.78 {
+        return (lr.max(0.0), lg.max(0.0), lb.max(0.0));
+    }
+    let over = peak - 0.78;
+    let compressed_peak = 0.78 + over / (1.0 + over * 4.545_454_5);
+    let scale = compressed_peak / peak.max(1e-6);
+    let r1 = (lr * scale).max(0.0);
+    let g1 = (lg * scale).max(0.0);
+    let b1 = (lb * scale).max(0.0);
+    // Gentle highlight path-to-white desaturation matching optical film stock
+    let desat = (over / (over + 1.35)).clamp(0.0, 0.55);
+    let luma = 0.2126 * r1 + 0.7152 * g1 + 0.0722 * b1;
+    (
+        r1 + (luma - r1) * desat,
+        g1 + (luma - g1) * desat,
+        b1 + (luma - b1) * desat,
+    )
+}
+
+/// Targeted 3D HSL Point Color swatches (Lightroom Point Color / Capture One Color Editor).
+/// Matches GLSL `applyPointColors` bit-for-bit.
+pub fn apply_point_colors(
+    r_in: f32,
+    g_in: f32,
+    b_in: f32,
+    swatches: &[PointColorSwatch],
+) -> (f32, f32, f32) {
+    if swatches.is_empty() {
+        return (r_in, g_in, b_in);
+    }
+    let (mut r, mut g, mut b) = (r_in, g_in, b_in);
+    for sw in swatches {
+        if !sw.enabled
+            || (sw.hue_shift.abs() < 1e-4 && sw.sat_shift.abs() < 1e-4 && sw.lum_shift.abs() < 1e-4)
+        {
+            continue;
+        }
+        let (h, s, l) = rgb_to_hsl(r, g, b);
+        let master = (sw.range / 50.0).clamp(0.15, 2.5);
+        let h_rad = (12.0 + (sw.hue_range / 100.0) * 58.0) * master;
+        let s_rad = (0.10 + (sw.sat_range / 100.0) * 0.55) * master;
+        let l_rad = (0.12 + (sw.lum_range / 100.0) * 0.60) * master;
+
+        let dh = circular_hue_dist(h, sw.src_hue) / h_rad.max(4.0);
+        let ds = (s - sw.src_sat).abs() / s_rad.max(0.05);
+        let dl = (l - sw.src_lum).abs() / l_rad.max(0.05);
+
+        let d3 = (dh * dh + ds * ds * 0.75 + dl * dl * 0.55).sqrt();
+        if d3 >= 1.0 {
+            continue;
+        }
+        let w_raw = (1.0 - d3).clamp(0.0, 1.0);
+        let w = w_raw * w_raw * (3.0 - 2.0 * w_raw);
+        let chroma_guard = (s / 0.06).clamp(0.0, 1.0);
+        let eff = w * chroma_guard;
+
+        let nh = (h + (sw.hue_shift / 100.0) * 60.0 * eff).rem_euclid(360.0);
+        let ns = if sw.sat_shift >= 0.0 {
+            s + (1.0 - s) * s.sqrt() * (sw.sat_shift / 100.0) * 0.9 * eff
+        } else {
+            s * (1.0 + (sw.sat_shift / 100.0) * eff)
+        }
+        .clamp(0.0, 1.0);
+        let nl = (l + (sw.lum_shift / 100.0) * 0.34 * eff * (1.0 - (2.0 * l - 1.0).abs().powi(2)))
+            .clamp(0.0, 1.0);
+        (r, g, b) = hsl_to_rgb(nh, ns, nl);
+    }
+    (r, g, b)
 }
 
 #[inline]

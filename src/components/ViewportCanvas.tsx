@@ -31,8 +31,10 @@ import {
   WebGLPhotoEngine,
   computeCroppedDimensions,
 } from "../engine/webglPipeline";
+import { api } from "../engine/tauriApi";
 
 interface Props {
+  photoId?: string | null;
   imageDataUrl: string | null;
   params: DevelopParams;
   lutTexture: LutTexturePayload | null;
@@ -75,6 +77,7 @@ type HealDragState = { spotId: string; part: "target" | "source" };
 const MIN_CROP_SPAN = 0.08;
 
 export const ViewportCanvas: React.FC<Props> = ({
+  photoId = null,
   imageDataUrl,
   params,
   lutTexture,
@@ -122,6 +125,13 @@ export const ViewportCanvas: React.FC<Props> = ({
   const [imgSize, setImgSize] = useState<{ w: number; h: number }>({ w: 1200, h: 800 });
   const [webglError, setWebglError] = useState<string | null>(null);
   const histTimerRef = useRef<number | null>(null);
+  const [loupeTile, setLoupeTile] = useState<{
+    url: string;
+    leftPct: number;
+    topPct: number;
+    widthPct: number;
+    heightPct: number;
+  } | null>(null);
 
   // Spot Healing interactive state
   const [healRadius, setHealRadius] = useState<number>(0.038);
@@ -466,6 +476,70 @@ export const ViewportCanvas: React.FC<Props> = ({
   stageW = Math.max(80, Math.round(stageW));
   stageH = Math.max(80, Math.round(stageH));
 
+  // 1:1 / 2:1 / 4:1 Full-Res Tiled Loupe: fetch native full-res crop tile after zoom >= 1.5 settles
+  useEffect(() => {
+    setLoupeTile(null);
+    if (
+      !photoId ||
+      zoom < 1.5 ||
+      panning ||
+      cropMode ||
+      healMode ||
+      wbPickerActive ||
+      compareMode !== "off" ||
+      hoverPresetName
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      const scaledW = Math.max(1, stageW * zoom);
+      const scaledH = Math.max(1, stageH * zoom);
+      const halfViewW = containerSize.w * 0.5;
+      const halfViewH = containerSize.h * 0.5;
+      const cx = 0.5 - pan.x / scaledW;
+      const cy = 0.5 - pan.y / scaledH;
+      const nw = Math.min(1, (halfViewW * 2) / scaledW);
+      const nh = Math.min(1, (halfViewH * 2) / scaledH);
+      const nx = Math.max(0, Math.min(1 - nw, cx - nw * 0.5));
+      const ny = Math.max(0, Math.min(1 - nh, cy - nh * 0.5));
+      if (nw >= 0.98 && nh >= 0.98) return;
+      api
+        .getPhotoLoupeTile(photoId, nx, ny, nw, nh, params, 1400)
+        .then((res) => {
+          if (cancelled) return;
+          setLoupeTile({
+            url: res.data_url,
+            leftPct: nx * 100,
+            topPct: ny * 100,
+            widthPct: nw * 100,
+            heightPct: nh * 100,
+          });
+        })
+        .catch(() => {});
+    }, 280);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    photoId,
+    zoom,
+    pan.x,
+    pan.y,
+    stageW,
+    stageH,
+    containerSize.w,
+    containerSize.h,
+    panning,
+    cropMode,
+    healMode,
+    wbPickerActive,
+    compareMode,
+    hoverPresetName,
+    params,
+  ]);
+
   const applyAspectPreset = (targetRatio: number | null) => {
     if (targetRatio === null) {
       onCropRectChange(0, 0, 1, 1, true);
@@ -625,6 +699,20 @@ export const ViewportCanvas: React.FC<Props> = ({
                 : "default",
           }}
         />
+        {loupeTile && (
+          <img
+            src={loupeTile.url}
+            alt="Full-Res 1:1 Loupe Tile"
+            className="absolute pointer-events-none select-none"
+            style={{
+              left: `${loupeTile.leftPct}%`,
+              top: `${loupeTile.topPct}%`,
+              width: `${loupeTile.widthPct}%`,
+              height: `${loupeTile.heightPct}%`,
+              objectFit: "fill",
+            }}
+          />
+        )}
 
         {/* Interactive Spot Healing Pins (Target + Source Donor Circles) */}
         {healMode && !cropMode && healSpots.length > 0 && (

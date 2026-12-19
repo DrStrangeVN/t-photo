@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 use thiserror::Error;
-use tphoto_engine::params::{CurvePoint, DevelopParams, LocalMask, MaskShape};
+use tphoto_engine::params::{CurvePoint, DevelopParams, LocalMask, MaskShape, PointColorSwatch};
 
 #[derive(Debug, Error)]
 pub enum PresetError {
@@ -642,6 +642,73 @@ pub fn parse_xmp_preset(content: &str, fallback_name: &str, source: &str) -> Res
     if let Some(v) = attr_f32(content, "crs:GrainFrequency") {
         p.effects.grain_roughness = v;
     }
+    if let Some(v) = attr_f32(global_content, "crs:Distortion") {
+        p.effects.lens_distortion = v.clamp(-100.0, 100.0);
+    }
+    if let Some(v) = attr_f32(global_content, "crs:VignetteAmount") {
+        p.effects.lens_vignette = v.clamp(-100.0, 100.0);
+    }
+    if let Some(v) = attr_f32(global_content, "crs:AutoLateralCA") {
+        if v > 0.5 && p.effects.chromatic_fix < 1.0 {
+            p.effects.chromatic_fix = 65.0;
+        }
+    }
+
+    // Adobe Lightroom Classic Point Color (<crs:PointColors>)
+    if let Some(pc_start) = content.find("<crs:PointColors>") {
+        let rest = &content[pc_start + 17..];
+        let pc_end = rest.find("</crs:PointColors>").unwrap_or(rest.len());
+        let mut pc_cursor = &rest[..pc_end];
+        let mut pc_idx = 0usize;
+        while let Some(li) = pc_cursor.find("<rdf:li>") {
+            let after = &pc_cursor[li + 8..];
+            let Some(end) = after.find("</rdf:li>") else {
+                break;
+            };
+            let nums: Vec<f32> = after[..end]
+                .split(',')
+                .filter_map(|t| t.trim().parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 7 {
+                // Adobe stores srcHue (0..1 or 0..360), srcSat (0..1), srcLum (0..1), shiftH (-1..1), shiftS (-1..1), shiftL (-1..1), range (0..1)
+                let src_h = if nums[0] <= 1.0 {
+                    nums[0] * 360.0
+                } else {
+                    nums[0]
+                };
+                let scale_shift = |v: f32| -> f32 {
+                    if v.abs() <= 1.0 {
+                        (v * 100.0).clamp(-100.0, 100.0)
+                    } else {
+                        v.clamp(-100.0, 100.0)
+                    }
+                };
+                let scale_range = |v: f32| -> f32 {
+                    if v <= 1.0 {
+                        (v * 100.0).clamp(0.0, 100.0)
+                    } else {
+                        v.clamp(0.0, 100.0)
+                    }
+                };
+                p.point_colors.push(PointColorSwatch {
+                    id: format!("xmp-pc-{}", pc_idx + 1),
+                    enabled: true,
+                    src_hue: src_h.rem_euclid(360.0),
+                    src_sat: nums[1].clamp(0.0, 1.0),
+                    src_lum: nums[2].clamp(0.0, 1.0),
+                    hue_shift: scale_shift(nums[3]),
+                    sat_shift: scale_shift(nums[4]),
+                    lum_shift: scale_shift(nums[5]),
+                    range: scale_range(nums[6]),
+                    hue_range: nums.get(7).copied().map(scale_range).unwrap_or(50.0),
+                    sat_range: nums.get(8).copied().map(scale_range).unwrap_or(50.0),
+                    lum_range: nums.get(9).copied().map(scale_range).unwrap_or(50.0),
+                });
+                pc_idx += 1;
+            }
+            pc_cursor = &after[end + 9..];
+        }
+    }
 
     // Adaptive / Local Masks (Lightroom PV15+ MaskGroupBasedCorrections)
     p.masks = extract_adaptive_masks(content);
@@ -695,7 +762,19 @@ pub fn load_xmp_file(path: &Path, source: &str) -> Result<PhotoPreset> {
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Imported XMP");
-    parse_xmp_preset(&content, fallback, source)
+    let mut preset = parse_xmp_preset(&content, fallback, source)?;
+    // Wire embedded Adobe Camera Raw 3D RGBTable / HSV LookTable directly into T-Photo's 3D LUT engine!
+    if (content.contains("crs:RGBTable=\"") || content.contains("crs:LookTable=\""))
+        && content.contains("crs:Table_")
+    {
+        preset.params.lut_id = Some(format!("xmp-table:{}", path.display()));
+        let amount = attr_f32(&content, "crs:LookAmount").unwrap_or(1.0);
+        preset.params.lut_intensity = (amount * 100.0).clamp(0.0, 100.0);
+        if !preset.tags.iter().any(|t| t == "adobe-3dlut") {
+            preset.tags.push("adobe-3dlut".to_string());
+        }
+    }
+    Ok(preset)
 }
 
 /// Export any T-Photo `DevelopParams` as a 100% standards-compliant Adobe Lightroom `.xmp` preset!
@@ -1017,6 +1096,18 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
         "   crs:GrainFrequency=\"{:.0}\"\n",
         p.effects.grain_roughness
     ));
+    if p.effects.lens_distortion.abs() > 1e-3 {
+        out.push_str(&format!(
+            "   crs:Distortion=\"{:+.0}\"\n",
+            p.effects.lens_distortion
+        ));
+    }
+    if p.effects.lens_vignette.abs() > 1e-3 {
+        out.push_str(&format!(
+            "   crs:VignetteAmount=\"{:+.0}\"\n",
+            p.effects.lens_vignette
+        ));
+    }
     let safe_name = escape_xml(name);
     let safe_category = escape_xml(category);
     out.push_str("   crs:HasSettings=\"True\">\n");
@@ -1026,6 +1117,142 @@ pub fn export_xmp_preset(name: &str, category: &str, p: &DevelopParams) -> Strin
     out.push_str(&fmt_curve("crs:ToneCurvePV2012Red", &p.tone_curve.red));
     out.push_str(&fmt_curve("crs:ToneCurvePV2012Green", &p.tone_curve.green));
     out.push_str(&fmt_curve("crs:ToneCurvePV2012Blue", &p.tone_curve.blue));
+    if !p.point_colors.is_empty() {
+        out.push_str("   <crs:PointColors>\n    <rdf:Seq>\n");
+        for sw in p.point_colors.iter().filter(|s| s.enabled) {
+            out.push_str(&format!(
+                "     <rdf:li>{:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}, {:.4}</rdf:li>\n",
+                sw.src_hue / 360.0,
+                sw.src_sat,
+                sw.src_lum,
+                sw.hue_shift / 100.0,
+                sw.sat_shift / 100.0,
+                sw.lum_shift / 100.0,
+                sw.range / 100.0,
+                sw.hue_range / 100.0,
+                sw.sat_range / 100.0,
+                sw.lum_range / 100.0
+            ));
+        }
+        out.push_str("    </rdf:Seq>\n   </crs:PointColors>\n");
+    }
+    if !p.masks.is_empty() {
+        out.push_str("   <crs:MaskGroupBasedCorrections>\n    <rdf:Seq>\n");
+        for (idx, m) in p.masks.iter().enumerate() {
+            let safe_mname = escape_xml(&m.name);
+            out.push_str("     <rdf:li>\n      <rdf:Description\n");
+            out.push_str("       crs:What=\"Correction\"\n");
+            out.push_str(&format!(
+                "       crs:CorrectionAmount=\"{:.4}\"\n",
+                (m.opacity / 100.0).clamp(0.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:CorrectionActive=\"{}\"\n",
+                if m.enabled { "true" } else { "false" }
+            ));
+            out.push_str(&format!("       crs:CorrectionName=\"{safe_mname}\"\n"));
+            out.push_str(&format!(
+                "       crs:LocalExposure2012=\"{:.4}\"\n",
+                (m.exposure / 4.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalContrast2012=\"{:.4}\"\n",
+                (m.contrast / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalHighlights2012=\"{:.4}\"\n",
+                (m.highlights / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalShadows2012=\"{:.4}\"\n",
+                (m.shadows / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalTemperature=\"{:.4}\"\n",
+                (m.temp / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalTint=\"{:.4}\"\n",
+                (m.tint / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalSaturation=\"{:.4}\"\n",
+                (m.saturation / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalClarity2012=\"{:.4}\"\n",
+                (m.clarity / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalDehaze=\"{:.4}\"\n",
+                (m.dehaze / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str(&format!(
+                "       crs:LocalSharpness=\"{:.4}\">\n",
+                (m.sharpness / 100.0).clamp(-1.0, 1.0)
+            ));
+            out.push_str("       <crs:CorrectionMasks>\n        <rdf:Seq>\n         <rdf:li\n");
+            let inv = if m.inverted { "true" } else { "false" };
+            match m.shape {
+                MaskShape::LinearGradient {
+                    start_x,
+                    start_y,
+                    end_x,
+                    end_y,
+                } => {
+                    out.push_str("          crs:What=\"Mask/Gradient\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Linear {}\" crs:MaskInverted=\"{inv}\"\n",
+                        idx + 1
+                    ));
+                    out.push_str(&format!(
+                        "          crs:FullX=\"{start_x:.4}\" crs:FullY=\"{start_y:.4}\" crs:ZeroX=\"{end_x:.4}\" crs:ZeroY=\"{end_y:.4}\"/>\n"
+                    ));
+                }
+                MaskShape::RadialGradient {
+                    center_x,
+                    center_y,
+                    radius_x,
+                    radius_y,
+                    feather,
+                } => {
+                    let left = (center_x - radius_x).clamp(0.0, 1.0);
+                    let right = (center_x + radius_x).clamp(0.0, 1.0);
+                    let top = (center_y - radius_y).clamp(0.0, 1.0);
+                    let bottom = (center_y + radius_y).clamp(0.0, 1.0);
+                    out.push_str("          crs:What=\"Mask/CircularGradient\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Radial {}\" crs:MaskInverted=\"{inv}\"\n",
+                        idx + 1
+                    ));
+                    out.push_str(&format!(
+                        "          crs:Left=\"{left:.4}\" crs:Right=\"{right:.4}\" crs:Top=\"{top:.4}\" crs:Bottom=\"{bottom:.4}\" crs:Feather=\"{feather:.1}\"/>\n"
+                    ));
+                }
+                MaskShape::SkyAuto { .. } => {
+                    out.push_str("          crs:What=\"Mask/Image\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Sky\" crs:MaskSubType=\"2\" crs:MaskInverted=\"{inv}\"/>\n"
+                    ));
+                }
+                MaskShape::SubjectRadial { .. } => {
+                    out.push_str("          crs:What=\"Mask/Image\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Subject\" crs:MaskSubType=\"1\" crs:MaskInverted=\"{inv}\"/>\n"
+                    ));
+                }
+                MaskShape::LuminanceRange { .. } | MaskShape::ColorRange { .. } => {
+                    out.push_str("          crs:What=\"Mask/RangeMask\"\n");
+                    out.push_str(&format!(
+                        "          crs:MaskActive=\"true\" crs:MaskName=\"Range {}\" crs:MaskInverted=\"{inv}\"/>\n",
+                        idx + 1
+                    ));
+                }
+            }
+            out.push_str("        </rdf:Seq>\n       </crs:CorrectionMasks>\n      </rdf:Description>\n     </rdf:li>\n");
+        }
+        out.push_str("    </rdf:Seq>\n   </crs:MaskGroupBasedCorrections>\n");
+    }
     out.push_str("  </rdf:Description>\n </rdf:RDF>\n</x:xmpmeta>\n");
     out
 }

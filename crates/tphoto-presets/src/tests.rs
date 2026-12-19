@@ -193,3 +193,92 @@ fn local_adobe_scanner_produces_unique_non_empty_presets_without_xml_entities() 
         );
     }
 }
+
+#[test]
+fn phase1_xmp_roundtrips_point_colors_lens_and_masks() {
+    use tphoto_engine::params::{DevelopParams, LocalMask, MaskShape, PointColorSwatch};
+
+    let mut p = DevelopParams {
+        exposure: 0.35,
+        ..DevelopParams::default()
+    };
+    p.effects.lens_distortion = -24.0;
+    p.effects.lens_vignette = 38.0;
+    p.point_colors.push(PointColorSwatch {
+        src_hue: 32.0,
+        src_sat: 0.52,
+        src_lum: 0.61,
+        hue_shift: 18.0,
+        sat_shift: -14.0,
+        lum_shift: 12.0,
+        range: 44.0,
+        ..PointColorSwatch::default()
+    });
+    p.masks.push(LocalMask {
+        id: "m-sky".into(),
+        name: "Dramatic Sky".into(),
+        enabled: true,
+        inverted: false,
+        opacity: 100.0,
+        shape: MaskShape::SkyAuto {
+            horizon_y: 0.55,
+            feather: 40.0,
+        },
+        exposure: -0.4,
+        temp: -18.0,
+        saturation: 22.0,
+        clarity: 16.0,
+        ..LocalMask::default()
+    });
+
+    let xml = export_xmp_preset("Phase1 Roundtrip", "Studio", &p);
+    assert!(xml.contains("<crs:PointColors>"));
+    assert!(xml.contains("crs:Distortion=\"-24\""));
+    assert!(xml.contains("crs:VignetteAmount=\"+38\""));
+    assert!(xml.contains("<crs:MaskGroupBasedCorrections>"));
+
+    let parsed = parse_xmp_preset(&xml, "Fallback", "xmp").expect("parse phase1 xmp");
+    assert!((parsed.params.effects.lens_distortion - (-24.0)).abs() < 1.0);
+    assert!((parsed.params.effects.lens_vignette - 38.0).abs() < 1.0);
+    assert_eq!(parsed.params.point_colors.len(), 1);
+    let sw = &parsed.params.point_colors[0];
+    assert!((sw.src_hue - 32.0).abs() < 2.0);
+    assert!((sw.hue_shift - 18.0).abs() < 2.0);
+    assert_eq!(parsed.params.masks.len(), 1);
+    assert_eq!(parsed.params.masks[0].name, "Dramatic Sky");
+    assert!((parsed.params.masks[0].temp - (-18.0)).abs() < 1.0);
+
+    // Extended .lrtemplate parser test (Tone Curve + Calibration + B&W + Lens)
+    let lr = r#"
+s = {
+    title = "Complete Classic LR",
+    value = {
+        settings = {
+            Exposure2012 = 0.5,
+            ParametricDarks = -15,
+            ParametricLights = 22,
+            BlueHue = -32,
+            RedSaturation = 18,
+            GrayMixerOrange = 25,
+            ConvertToGrayscale = true,
+            Distortion = -18,
+            VignetteAmount = 40,
+            ToneCurvePV2012 = {
+                0, 14,
+                128, 134,
+                255, 248,
+            },
+        },
+    },
+}
+"#;
+    let parsed_lr = parse_lrtemplate(lr, "Fallback").expect("parse full lrtemplate");
+    assert!(parsed_lr.params.black_and_white);
+    assert!((parsed_lr.params.tone_curve.darks - (-15.0)).abs() < 0.5);
+    assert!((parsed_lr.params.tone_curve.lights - 22.0).abs() < 0.5);
+    assert!((parsed_lr.params.calibration.blue_hue - (-32.0)).abs() < 0.5);
+    assert!((parsed_lr.params.bw_mix.orange - 25.0).abs() < 0.5);
+    assert!((parsed_lr.params.effects.lens_distortion - (-18.0)).abs() < 0.5);
+    assert!((parsed_lr.params.effects.lens_vignette - 40.0).abs() < 0.5);
+    assert_eq!(parsed_lr.params.tone_curve.rgb.len(), 3);
+}

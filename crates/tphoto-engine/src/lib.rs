@@ -6,6 +6,7 @@ pub mod color;
 pub mod error;
 pub mod io;
 pub mod lut;
+pub mod macos_native;
 pub mod params;
 pub mod pipeline;
 
@@ -17,13 +18,17 @@ pub use analysis::{
 };
 pub use error::{EngineError, Result};
 pub use io::{
-    encode_jpeg_data_url, export_image, is_supported_photo_path, load_image,
-    probe_image_dimensions, read_exif, ExifMetadata, ExportFormat, ExportOptions,
+    encode_jpeg_data_url, export_image, export_image_f32, is_raw_photo_path,
+    is_supported_photo_path, load_image, load_image_f32, probe_image_dimensions, read_exif,
+    ExifMetadata, ExportColorSpace, ExportFormat, ExportOptions, RgbF32Image,
 };
 pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, Lut3D};
+pub use macos_native::VisionFaceLandmarks;
 pub use params::{
     CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint, DetailParams,
     DevelopParams, EffectsParams, HealSpot, HslAdjustments, HslChannels, LocalMask, MaskShape,
-    ToneCurve,
+    PointColorSwatch, ToneCurve,
 };
-pub use pipeline::{apply_geometry, process_image, resize_fit, upscale_2x_crisp};
+pub use pipeline::{
+    apply_geometry, process_image, process_image_f32, resize_fit, upscale_2x_crisp,
+};

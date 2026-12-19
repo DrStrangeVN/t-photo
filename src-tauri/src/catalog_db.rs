@@ -22,6 +22,27 @@ pub struct CatalogPhoto {
     pub develop: DevelopParams,
     pub exif: ExifMetadata,
     pub imported_at: String,
+    #[serde(default)]
+    pub stack_id: Option<String>,
+    #[serde(default)]
+    pub parent_photo_id: Option<String>,
+    #[serde(default)]
+    pub copy_name: Option<String>,
+}
+
+/// Strip virtual copy `#vc=...` suffix to resolve the actual image file path on disk.
+pub fn resolve_disk_path(stored_path: &str) -> &str {
+    stored_path.split("#vc=").next().unwrap_or(stored_path)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogCollection {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "manual" | "smart"
+    pub query_json: Option<String>,
+    pub photo_count: usize,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,9 +122,31 @@ impl CatalogDb {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS collections (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'manual',
+                query_json TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS collection_photos (
+                collection_id TEXT NOT NULL,
+                photo_id TEXT NOT NULL,
+                added_at TEXT NOT NULL,
+                PRIMARY KEY (collection_id, photo_id)
+            );
             ",
         )
         .map_err(|e| e.to_string())?;
+
+        // Safe additive column migrations for existing T-Photo v1.0.0 SQLite catalogs
+        for stmt in [
+            "ALTER TABLE photos ADD COLUMN stack_id TEXT",
+            "ALTER TABLE photos ADD COLUMN parent_photo_id TEXT",
+            "ALTER TABLE photos ADD COLUMN copy_name TEXT",
+        ] {
+            let _ = conn.execute(stmt, []);
+        }
 
         Ok(Self { conn })
     }
@@ -113,8 +156,8 @@ impl CatalogDb {
         let exif_json = serde_json::to_string(&photo.exif).map_err(|e| e.to_string())?;
         self.conn
             .execute(
-                "INSERT INTO photos (id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                "INSERT INTO photos (id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at, stack_id, parent_photo_id, copy_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(path) DO UPDATE SET
                    width=excluded.width,
                    height=excluded.height,
@@ -135,6 +178,9 @@ impl CatalogDb {
                     dev_json,
                     exif_json,
                     photo.imported_at,
+                    photo.stack_id,
+                    photo.parent_photo_id,
+                    photo.copy_name,
                 ],
             )
             .map_err(|e| e.to_string())?;
@@ -161,6 +207,9 @@ impl CatalogDb {
             develop,
             exif,
             imported_at: row.get(13)?,
+            stack_id: row.get(14).ok().flatten(),
+            parent_photo_id: row.get(15).ok().flatten(),
+            copy_name: row.get(16).ok().flatten(),
         })
     }
 
@@ -168,7 +217,7 @@ impl CatalogDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at
+                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at, stack_id, parent_photo_id, copy_name
                  FROM photos ORDER BY imported_at DESC",
             )
             .map_err(|e| e.to_string())?;
@@ -184,7 +233,7 @@ impl CatalogDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at
+                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at, stack_id, parent_photo_id, copy_name
                  FROM photos WHERE id = ?1 LIMIT 1",
             )
             .map_err(|e| e.to_string())?;
@@ -202,7 +251,7 @@ impl CatalogDb {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at
+                "SELECT id, path, filename, width, height, file_size, format_label, rating, flag, color_label, edited, develop_json, exif_json, imported_at, stack_id, parent_photo_id, copy_name
                  FROM photos WHERE path = ?1 LIMIT 1",
             )
             .map_err(|e| e.to_string())?;
@@ -278,9 +327,180 @@ impl CatalogDb {
             )
             .map_err(|e| e.to_string())?;
         self.conn
+            .execute(
+                "DELETE FROM collection_photos WHERE photo_id = ?1",
+                params![photo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
             .execute("DELETE FROM photos WHERE id = ?1", params![photo_id])
             .map_err(|e| e.to_string())?;
         Ok(())
+    }
+
+    /// Create a zero-disk-cost Virtual Copy referencing the same source file with independent DevelopParams.
+    pub fn create_virtual_copy(
+        &self,
+        source_photo_id: &str,
+        copy_name: Option<&str>,
+    ) -> Result<CatalogPhoto, String> {
+        let src = self
+            .get_photo(source_photo_id)?
+            .ok_or_else(|| format!("Source photo not found: {source_photo_id}"))?;
+        let new_id = uuid::Uuid::new_v4().to_string();
+        let disk_path = resolve_disk_path(&src.path);
+        let label = copy_name
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| "Copy".to_string());
+        let copy = CatalogPhoto {
+            id: new_id.clone(),
+            path: format!("{disk_path}#vc={}", &new_id[..8]),
+            filename: format!("{} ({label})", src.filename),
+            width: src.width,
+            height: src.height,
+            file_size: src.file_size,
+            format_label: src.format_label,
+            rating: src.rating,
+            flag: src.flag,
+            color_label: src.color_label,
+            edited: src.edited,
+            develop: src.develop,
+            exif: src.exif,
+            imported_at: Utc::now().to_rfc3339(),
+            stack_id: src.stack_id.or_else(|| Some(src.id.clone())),
+            parent_photo_id: Some(src.parent_photo_id.unwrap_or(src.id)),
+            copy_name: Some(label),
+        };
+        self.upsert_photo(&copy)?;
+        Ok(copy)
+    }
+
+    pub fn set_photo_stack(
+        &self,
+        photo_ids: &[String],
+        stack_id: Option<&str>,
+    ) -> Result<(), String> {
+        for id in photo_ids {
+            self.conn
+                .execute(
+                    "UPDATE photos SET stack_id = ?1 WHERE id = ?2",
+                    params![stack_id, id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<CatalogCollection>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT c.id, c.name, c.kind, c.query_json, c.created_at,
+                        (SELECT COUNT(*) FROM collection_photos cp WHERE cp.collection_id = c.id)
+                 FROM collections c ORDER BY c.created_at DESC",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(CatalogCollection {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    kind: row.get(2)?,
+                    query_json: row.get(3)?,
+                    created_at: row.get(4)?,
+                    photo_count: row.get::<_, i64>(5).unwrap_or(0).max(0) as usize,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
+    }
+
+    pub fn create_collection(
+        &self,
+        name: &str,
+        kind: &str,
+        query_json: Option<&str>,
+    ) -> Result<CatalogCollection, String> {
+        let col = CatalogCollection {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: name.trim().to_string(),
+            kind: if kind == "smart" {
+                "smart".to_string()
+            } else {
+                "manual".to_string()
+            },
+            query_json: query_json.map(|s| s.to_string()),
+            photo_count: 0,
+            created_at: Utc::now().to_rfc3339(),
+        };
+        self.conn
+            .execute(
+                "INSERT INTO collections (id, name, kind, query_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![col.id, col.name, col.kind, col.query_json, col.created_at],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(col)
+    }
+
+    pub fn delete_collection(&self, collection_id: &str) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM collection_photos WHERE collection_id = ?1",
+                params![collection_id],
+            )
+            .map_err(|e| e.to_string())?;
+        self.conn
+            .execute(
+                "DELETE FROM collections WHERE id = ?1",
+                params![collection_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn add_photos_to_collection(
+        &self,
+        collection_id: &str,
+        photo_ids: &[String],
+    ) -> Result<usize, String> {
+        let now = Utc::now().to_rfc3339();
+        let mut count = 0usize;
+        for pid in photo_ids {
+            count += self
+                .conn
+                .execute(
+                    "INSERT OR IGNORE INTO collection_photos (collection_id, photo_id, added_at) VALUES (?1, ?2, ?3)",
+                    params![collection_id, pid, now],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(count)
+    }
+
+    pub fn remove_photo_from_collection(
+        &self,
+        collection_id: &str,
+        photo_id: &str,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "DELETE FROM collection_photos WHERE collection_id = ?1 AND photo_id = ?2",
+                params![collection_id, photo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_collection_photo_ids(&self, collection_id: &str) -> Result<Vec<String>, String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT photo_id FROM collection_photos WHERE collection_id = ?1 ORDER BY added_at DESC")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![collection_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        Ok(rows.flatten().collect())
     }
 
     pub fn add_snapshot(
@@ -546,6 +766,9 @@ mod tests {
             develop: DevelopParams::default(),
             exif: ExifMetadata::default(),
             imported_at: Utc::now().to_rfc3339(),
+            stack_id: None,
+            parent_photo_id: None,
+            copy_name: None,
         };
         db.upsert_photo(&photo).expect("upsert");
         assert_eq!(db.list_photos().expect("list").len(), 1);

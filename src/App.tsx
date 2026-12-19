@@ -8,6 +8,7 @@ import {
   type AiEditSuggestion,
   type BuiltinLutInfo,
   type CanvasBackdrop,
+  type CatalogCollection,
   type CatalogPhoto,
   type CompareMode,
   type DevelopParams,
@@ -67,6 +68,9 @@ const MainStudioApp: React.FC = () => {
   // Catalog & active photo
   const [photos, setPhotos] = useState<CatalogPhoto[]>([]);
   const [thumbnails, setThumbnails] = useState<Record<string, string>>({});
+  const [collections, setCollections] = useState<CatalogCollection[]>([]);
+  const [activeCollectionId, setActiveCollectionId] = useState<string | null>(null);
+  const [collectionPhotoIds, setCollectionPhotoIds] = useState<string[] | null>(null);
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [activePreviewUrl, setActivePreviewUrl] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -188,19 +192,24 @@ const MainStudioApp: React.FC = () => {
       .catch(() => setLutTexture(null));
   }, [displayedParams.lut_id]);
 
-  // Load thumbnails with a bounded concurrency pool (max 4 in-flight) so large catalogs never thrash IPC
+  // Load thumbnails via persistent disk cache (`asset://` zero-base64 pyramid!) with preview fallback
   const loadThumbnails = useCallback(async (list: CatalogPhoto[]) => {
     const queue = [...list];
-    const concurrency = Math.min(4, queue.length);
+    const concurrency = Math.min(6, queue.length);
     const workers = Array.from({ length: concurrency }, async () => {
       while (queue.length > 0) {
         const p = queue.shift();
         if (!p) break;
         try {
-          const res = await api.getPhotoPreview(p.id, 420);
-          setThumbnails((prev) => ({ ...prev, [p.id]: res.data_url }));
+          const url = await api.getPhotoThumbnailUrl(p.id);
+          setThumbnails((prev) => ({ ...prev, [p.id]: url }));
         } catch {
-          // Ignore unreadable item
+          try {
+            const res = await api.getPhotoPreview(p.id, 420);
+            setThumbnails((prev) => ({ ...prev, [p.id]: res.data_url }));
+          } catch {
+            // Ignore unreadable item
+          }
         }
       }
     });
@@ -261,8 +270,9 @@ const MainStudioApp: React.FC = () => {
   // Initial Studio Boot: Restore persisted settings + Catalog + Presets + LUTs + Plugins + MCP Hub + Live agy-forge
   useEffect(() => {
     const boot = async () => {
-      const [cat, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance] = await Promise.all([
+      const [cat, colls, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance] = await Promise.all([
         api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
+        api.listCollections().catch(() => [] as CatalogCollection[]),
         api.listAllPresets().catch(() => [] as PhotoPreset[]),
         api.listBuiltinLuts().catch(() => [] as BuiltinLutInfo[]),
         api.listPlugins().catch(() => [] as PluginInfo[]),
@@ -305,6 +315,7 @@ const MainStudioApp: React.FC = () => {
         }
       }
       setPhotos(cat);
+      setCollections(colls);
       setPresets(pr);
       setBuiltinLuts(luts);
       setPlugins(plugs);
@@ -783,10 +794,21 @@ const MainStudioApp: React.FC = () => {
   const handleExportSingle = async (opts: ExportOptions) => {
     if (!activePhoto) return;
     const stem = activePhoto.filename.replace(/\.[^.]+$/, "");
-    const ext = opts.format === "jpeg" ? "jpg" : opts.format;
+    const extMap: Record<ExportOptions["format"], string> = {
+      jpeg: "jpg",
+      hdrjpeg: "jpg",
+      png: "png",
+      png16: "png",
+      webp: "webp",
+      tiff: "tiff",
+      tiff16: "tiff",
+      heic: "heic",
+      avif: "avif",
+    };
+    const ext = extMap[opts.format] ?? "jpg";
     const outPath = await api.pickSavePath(`${stem}_tphoto.${ext}`, ext);
     if (!outPath) return;
-    notify("Đang render & xuất ảnh full độ phân giải bằng Rust Rayon...");
+    notify("Đang render 32-bit float & xuất ảnh ICC / EXIF bằng Rust Rayon...");
     await api.exportSinglePhoto(activePhoto.id, params, outPath, opts);
     notify(`Đã xuất ảnh thành công: ${outPath}`);
   };
@@ -795,7 +817,7 @@ const MainStudioApp: React.FC = () => {
     const outDir = await api.pickFolder();
     if (!outDir) return;
     const ids = selectedIds.length > 0 ? selectedIds : activePhotoId ? [activePhotoId] : [];
-    notify(`Đang xuất song song ${ids.length} ảnh bằng Rust Rayon...`);
+    notify(`Đang xuất song song ${ids.length} ảnh (32-bit float Rust Rayon)...`);
     const res = await api.batchExportPhotos({
       photo_ids: ids,
       output_dir: outDir,
@@ -804,6 +826,9 @@ const MainStudioApp: React.FC = () => {
       max_edge: opts.max_edge,
       upscale_2x: opts.upscale_2x,
       suffix,
+      color_space: opts.color_space,
+      strip_metadata: opts.strip_metadata,
+      watermark_text: opts.watermark_text ?? null,
     });
     notify(`Hoàn tất Batch Export: ${res.succeeded} thành công, ${res.failed} lỗi.`);
   };
@@ -846,6 +871,44 @@ const MainStudioApp: React.FC = () => {
         <LibraryView
           photos={photos}
           thumbnails={thumbnails}
+          collections={collections}
+          activeCollectionId={activeCollectionId}
+          collectionPhotoIds={collectionPhotoIds}
+          onSelectCollection={async (cid) => {
+            setActiveCollectionId(cid);
+            if (!cid) {
+              setCollectionPhotoIds(null);
+            } else {
+              const ids = await api.listCollectionPhotoIds(cid).catch(() => []);
+              setCollectionPhotoIds(ids);
+            }
+          }}
+          onCreateCollection={async (name) => {
+            await api.createCollection(name);
+            const fresh = await api.listCollections();
+            setCollections(fresh);
+            notify(`Đã tạo Collection "${name}".`);
+          }}
+          onDeleteCollection={async (cid) => {
+            await api.deleteCollection(cid);
+            const fresh = await api.listCollections();
+            setCollections(fresh);
+            if (activeCollectionId === cid) {
+              setActiveCollectionId(null);
+              setCollectionPhotoIds(null);
+            }
+          }}
+          onAddSelectedToCollection={async (cid) => {
+            if (!selectedIds.length) return;
+            const added = await api.addPhotosToCollection(cid, selectedIds);
+            const fresh = await api.listCollections();
+            setCollections(fresh);
+            if (activeCollectionId === cid) {
+              const ids = await api.listCollectionPhotoIds(cid).catch(() => []);
+              setCollectionPhotoIds(ids);
+            }
+            notify(`Đã thêm ${added} ảnh vào Collection.`);
+          }}
           activePhotoId={activePhotoId}
           selectedIds={selectedIds}
           onToggleSelect={(id) =>
@@ -893,6 +956,34 @@ const MainStudioApp: React.FC = () => {
               }
             }
           }}
+          onCreateVirtualCopy={async (id) => {
+            const vc = await api.createVirtualCopy(id);
+            const fresh = await api.listCatalogPhotos();
+            setPhotos(fresh);
+            loadThumbnails([vc]);
+            notify(`Đã tạo ${vc.copy_name ?? "Virtual Copy"} cho ${vc.filename}`);
+          }}
+          onStackSelected={async () => {
+            if (selectedIds.length < 2) return;
+            const stackId = `stk-${Date.now().toString(36)}`;
+            await api.setPhotoStack(selectedIds, stackId);
+            const fresh = await api.listCatalogPhotos();
+            setPhotos(fresh);
+            notify(`Đã gộp ${selectedIds.length} ảnh vào Stack.`);
+          }}
+          onSyncXmpSidecar={async (id, direction) => {
+            try {
+              const updated = await api.syncXmpSidecar(id, direction);
+              setPhotos((prev) => prev.map((p) => (p.id === id ? updated : p)));
+              notify(
+                direction === "write"
+                  ? `Đã ghi file .xmp sidecar cạnh ${updated.filename}`
+                  : `Đã đọc lại .xmp sidecar cho ${updated.filename}`,
+              );
+            } catch (err) {
+              notify(`Lỗi đồng bộ .xmp sidecar: ${String(err)}`);
+            }
+          }}
           onSyncSelected={async () => {
             const count = await api.syncDevelopToPhotos(params, selectedIds, true);
             const fresh = await api.listCatalogPhotos();
@@ -910,6 +1001,7 @@ const MainStudioApp: React.FC = () => {
             {showLeftDock && (
               <LeftPresetDock
                 presets={presets}
+                previewImageUrl={activePreviewUrl}
                 activePresetId={activePresetId}
                 presetAmount={presetAmount}
                 onPresetAmountChange={handlePresetAmountChange}
@@ -963,6 +1055,7 @@ const MainStudioApp: React.FC = () => {
             )}
 
             <ViewportCanvas
+              photoId={activePhotoId}
               imageDataUrl={activePreviewUrl}
               params={displayedParams}
               lutTexture={lutTexture}

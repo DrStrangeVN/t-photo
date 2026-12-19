@@ -24,6 +24,7 @@ import type {
   HslChannels,
   LocalLutFile,
   LocalMask,
+  PointColorSwatch,
 } from "../types/photo";
 import type { LiveHistogram } from "../engine/webglPipeline";
 import { HistogramPanel } from "./HistogramPanel";
@@ -175,6 +176,7 @@ export const RightInspector: React.FC<Props> = ({
     basic: true,
     curve: false,
     hsl: false,
+    pointColor: false,
     grading: false,
     detail: true,
     effects: false,
@@ -352,6 +354,29 @@ export const RightInspector: React.FC<Props> = ({
             </div>
           </div>
 
+          <div className="flex items-center justify-between gap-1 mb-1">
+            <span className="text-[10px]" style={{ color: "var(--ink-3)" }}>
+              Color Science (Linear CAT16 + AgX)
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                onChange(
+                  { ...params, linear_color_science: !params.linear_color_science },
+                  params.linear_color_science ? "Tắt Linear CAT16 + AgX" : "Bật Linear CAT16 + AgX",
+                )
+              }
+              className="px-2 py-0.5 rounded text-[10px] font-medium cursor-pointer"
+              style={{
+                background: params.linear_color_science ? "var(--accent-soft)" : "var(--control-bg)",
+                color: params.linear_color_science ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+              title="Cân bằng trắng chuẩn LMS CAT16 trong không gian tuyến tính & bảo vệ highlight kiểu AgX filmic"
+            >
+              {params.linear_color_science ? "Linear CAT16" : "Classic sRGB"}
+            </button>
+          </div>
+
           <SliderRow
             label="Temp (Nhiệt độ màu)"
             value={params.temperature}
@@ -504,6 +529,135 @@ export const RightInspector: React.FC<Props> = ({
           </div>
         </Section>
 
+        {/* 3B. POINT COLOR (3D HSL TARGETED SWATCHES) */}
+        <Section
+          title="Point Color · Chọn màu đích"
+          badge={(params.point_colors?.length ?? 0) > 0 ? `${params.point_colors?.length}` : undefined}
+          open={openSections.pointColor}
+          onToggle={() => toggle("pointColor")}
+        >
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                ["Da (Skin)", 24, 0.42, 0.58],
+                ["Trời (Sky)", 212, 0.65, 0.55],
+                ["Lá (Foliage)", 118, 0.55, 0.44],
+                ["Đỏ (Crimson)", 356, 0.72, 0.48],
+              ] as const
+            ).map(([lbl, h, s, l]) => (
+              <button
+                key={lbl}
+                type="button"
+                onClick={() => {
+                  const list = params.point_colors ?? [];
+                  if (list.length >= 8) return;
+                  const nextSwatch: PointColorSwatch = {
+                    id: `pc-${Date.now().toString(36)}`,
+                    enabled: true,
+                    src_hue: h,
+                    src_sat: s,
+                    src_lum: l,
+                    hue_shift: 0,
+                    sat_shift: 0,
+                    lum_shift: 0,
+                    range: 50,
+                    hue_range: 50,
+                    sat_range: 50,
+                    lum_range: 50,
+                  };
+                  onChange({ ...params, point_colors: [...list, nextSwatch] }, `Thêm Point Color ${lbl}`);
+                }}
+                className="flex items-center gap-1 px-2 py-1 rounded-md text-[10px] cursor-pointer"
+                style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
+              >
+                <span
+                  className="w-2 h-2 rounded-full"
+                  style={{ background: `hsl(${h} ${Math.round(s * 100)}% ${Math.round(l * 100)}%)` }}
+                />
+                + {lbl}
+              </button>
+            ))}
+          </div>
+          {(params.point_colors ?? []).length > 0 && (
+            <div className="space-y-2 pt-1">
+              {(params.point_colors ?? []).map((sw, idx) => {
+                const updateSwatch = (patch: Partial<PointColorSwatch>) => {
+                  const next = (params.point_colors ?? []).map((item, i) =>
+                    i === idx ? { ...item, ...patch } : item,
+                  );
+                  onChange({ ...params, point_colors: next });
+                };
+                return (
+                  <div key={idx} className="p-2 rounded-xl space-y-1.5" style={{ background: "var(--well-bg)" }}>
+                    <div className="flex items-center justify-between text-[10px]">
+                      <span className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--ink-1)" }}>
+                        <span
+                          className="w-3 h-3 rounded-full border"
+                          style={{
+                            background: `hsl(${sw.src_hue} ${Math.round(sw.src_sat * 100)}% ${Math.round(sw.src_lum * 100)}%)`,
+                            borderColor: "var(--hairline-strong)",
+                          }}
+                        />
+                        Swatch #{idx + 1} · {Math.round(sw.src_hue)}°
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChange(
+                            { ...params, point_colors: (params.point_colors ?? []).filter((_, i) => i !== idx) },
+                            "Xoá Point Color",
+                          )
+                        }
+                        className="p-0.5 text-red-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                    <SliderRow
+                      label="Target Hue"
+                      value={sw.src_hue}
+                      min={0}
+                      max={360}
+                      defaultValue={24}
+                      unit="°"
+                      onChange={(src_hue) => updateSwatch({ src_hue })}
+                    />
+                    <SliderRow
+                      label="Hue Shift"
+                      value={sw.hue_shift}
+                      min={-100}
+                      max={100}
+                      onChange={(hue_shift) => updateSwatch({ hue_shift })}
+                    />
+                    <SliderRow
+                      label="Sat Shift"
+                      value={sw.sat_shift}
+                      min={-100}
+                      max={100}
+                      onChange={(sat_shift) => updateSwatch({ sat_shift })}
+                    />
+                    <SliderRow
+                      label="Lum Shift"
+                      value={sw.lum_shift}
+                      min={-100}
+                      max={100}
+                      onChange={(lum_shift) => updateSwatch({ lum_shift })}
+                    />
+                    <SliderRow
+                      label="Range (Độ rộng)"
+                      value={sw.range}
+                      min={5}
+                      max={100}
+                      defaultValue={50}
+                      onChange={(range) => updateSwatch({ range })}
+                    />
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </Section>
+
         {/* 4. COLOR GRADING (3-WAY WHEELS) */}
         <Section title="Color Grading · 3-Way Wheels" open={openSections.grading} onToggle={() => toggle("grading")}>
           <ColorWheelsEditor
@@ -585,6 +739,24 @@ export const RightInspector: React.FC<Props> = ({
 
         {/* 6. EFFECTS & 35MM OPTICS */}
         <Section title="Effects & 35mm Optics" open={openSections.effects} onToggle={() => toggle("effects")}>
+          <SliderRow
+            label="Lens Distortion (Méo ống kính)"
+            value={params.effects.lens_distortion ?? 0}
+            min={-100}
+            max={100}
+            onChange={(lens_distortion) =>
+              onChange({ ...params, effects: { ...params.effects, lens_distortion } })
+            }
+          />
+          <SliderRow
+            label="Optical Lens Vignette (Khử tối góc)"
+            value={params.effects.lens_vignette ?? 0}
+            min={-100}
+            max={100}
+            onChange={(lens_vignette) =>
+              onChange({ ...params, effects: { ...params.effects, lens_vignette } })
+            }
+          />
           <SliderRow
             label="Chromatic Defringe (Khử viền tím)"
             value={params.effects.chromatic_fix}

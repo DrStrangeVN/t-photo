@@ -1,11 +1,15 @@
 // language: TypeScript, file: src/engine/tauriApi.ts, target: Tauri v2 IPC
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AiEditSuggestion,
   BuiltinLutInfo,
+  CatalogCollection,
   CatalogPhoto,
   DevelopParams,
+  ExportColorSpace,
+  ExportFormat,
+  ExportOptions,
   ImageAnalysis,
   LlmConfig,
   LlmDiscoveryResult,
@@ -20,6 +24,8 @@ import type {
   PluginInfo,
 } from "../types/photo";
 
+export type { ExportOptions };
+
 export interface PreviewPayload {
   photo_id: string;
   data_url: string;
@@ -27,21 +33,17 @@ export interface PreviewPayload {
   height: number;
 }
 
-export interface ExportOptions {
-  format: "jpeg" | "png" | "webp" | "tiff";
-  quality: number;
-  max_edge: number | null;
-  upscale_2x: boolean;
-}
-
 export interface BatchExportRequest {
   photo_ids: string[];
   output_dir: string;
-  format: "jpeg" | "png" | "webp" | "tiff";
+  format: ExportFormat;
   quality: number;
   max_edge: number | null;
   upscale_2x: boolean;
   suffix: string;
+  color_space?: ExportColorSpace;
+  strip_metadata?: boolean;
+  watermark_text?: string | null;
 }
 
 export interface BatchExportResult {
@@ -57,6 +59,45 @@ export const api = {
   importPhotos: (paths: string[]) => invoke<CatalogPhoto[]>("import_photos", { paths }),
   getPhotoPreview: (photoId: string, maxEdge?: number) =>
     invoke<PreviewPayload>("get_photo_preview", { photoId, maxEdge }),
+  getPhotoThumbnailUrl: async (photoId: string): Promise<string> => {
+    const path = await invoke<string>("get_photo_thumbnail_path", { photoId });
+    return convertFileSrc(path);
+  },
+  getPhotoLoupeTile: (
+    photoId: string,
+    normX: number,
+    normY: number,
+    normW: number,
+    normH: number,
+    params: DevelopParams,
+    maxEdge?: number,
+  ) =>
+    invoke<PreviewPayload>("get_photo_loupe_tile", {
+      photoId,
+      normX,
+      normY,
+      normW,
+      normH,
+      maxEdge,
+      params,
+    }),
+  syncXmpSidecar: (photoId: string, direction: "read" | "write") =>
+    invoke<CatalogPhoto>("sync_xmp_sidecar", { photoId, direction }),
+  createVirtualCopy: (photoId: string, copyName?: string) =>
+    invoke<CatalogPhoto>("create_virtual_copy", { photoId, copyName }),
+  setPhotoStack: (photoIds: string[], stackId: string | null) =>
+    invoke<void>("set_photo_stack", { photoIds, stackId }),
+  listCollections: () => invoke<CatalogCollection[]>("list_collections"),
+  createCollection: (name: string, kind?: string, queryJson?: string) =>
+    invoke<CatalogCollection>("create_collection", { name, kind, queryJson }),
+  deleteCollection: (collectionId: string) =>
+    invoke<void>("delete_collection", { collectionId }),
+  addPhotosToCollection: (collectionId: string, photoIds: string[]) =>
+    invoke<number>("add_photos_to_collection", { collectionId, photoIds }),
+  removePhotoFromCollection: (collectionId: string, photoId: string) =>
+    invoke<void>("remove_photo_from_collection", { collectionId, photoId }),
+  listCollectionPhotoIds: (collectionId: string) =>
+    invoke<string[]>("list_collection_photo_ids", { collectionId }),
   renderProcessedPreview: (photoId: string, params: DevelopParams, maxEdge?: number) =>
     invoke<PreviewPayload>("render_processed_preview", { photoId, params, maxEdge }),
   savePhotoDevelop: (photoId: string, params: DevelopParams) =>

@@ -1,6 +1,8 @@
 // language: Rust, file: src-tauri/src/commands.rs, target: macOS aarch64
 use crate::bridge::BRIDGE_ADDR;
-use crate::catalog_db::{CatalogPhoto, McpLogEntry, PhotoSnapshot};
+use crate::catalog_db::{
+    resolve_disk_path, CatalogCollection, CatalogPhoto, McpLogEntry, PhotoSnapshot,
+};
 use crate::AppState;
 use chrono::Utc;
 use rayon::prelude::*;
@@ -17,9 +19,10 @@ use tphoto_ai::{
 };
 use tphoto_engine::{
     analyze_image, builtin_luts, color_match_lab, compute_auto_enhance, encode_jpeg_data_url,
-    export_image, is_supported_photo_path, load_image, probe_image_dimensions, process_image,
-    read_exif, resize_fit, resolve_lut, BuiltinLutInfo, DevelopParams, ExportFormat, ExportOptions,
-    ImageAnalysis, Lut3D,
+    export_image, export_image_f32, is_supported_photo_path, load_image, load_image_f32,
+    probe_image_dimensions, process_image, process_image_f32, read_exif, resize_fit, resolve_lut,
+    BuiltinLutInfo, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions, ImageAnalysis,
+    Lut3D,
 };
 use tphoto_plugins::{
     apply_any_plugin, list_all_plugins, save_user_plugin, PluginApplyResult, PluginInfo,
@@ -58,6 +61,12 @@ pub struct BatchExportRequest {
     pub max_edge: Option<u32>,
     pub upscale_2x: bool,
     pub suffix: String,
+    #[serde(default)]
+    pub color_space: ExportColorSpace,
+    #[serde(default)]
+    pub strip_metadata: bool,
+    #[serde(default)]
+    pub watermark_text: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,14 +86,67 @@ pub struct McpHubInfo {
     pub logs: Vec<McpLogEntry>,
 }
 
-/// Shared LRU preview loader so Preview, Analyze, Auto-Enhance, Plugin, AI Director, and Bridge
-/// never repeatedly decode full-resolution files from disk.
+fn disk_cache_file(state: &AppState, bucket: &str, photo_id: &str) -> PathBuf {
+    let safe: String = photo_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    state
+        .data_dir
+        .join("cache")
+        .join(bucket)
+        .join(format!("{safe}.jpg"))
+}
+
+fn cache_is_fresh(cache_path: &Path, src_path: &Path) -> bool {
+    let Ok(cm) = fs::metadata(cache_path).and_then(|m| m.modified()) else {
+        return false;
+    };
+    let Ok(sm) = fs::metadata(src_path).and_then(|m| m.modified()) else {
+        return cache_path.exists();
+    };
+    cm >= sm
+}
+
+fn write_cache_jpeg(img: &image::RgbImage, path: &Path, quality: u8) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(mut file) = fs::File::create(path) {
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality);
+        let _ = enc.encode(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        );
+    }
+}
+
+/// Shared 2-level LRU RAM + persistent Disk Pyramid cache (320px thumb + 2048px preview).
 pub fn load_cached_preview(
     state: &AppState,
     photo_id: &str,
     path: &str,
     max_edge: u32,
 ) -> Result<image::RgbImage, String> {
+    let disk_src = Path::new(resolve_disk_path(path));
+    // Fast path for grid thumbnails (<= 360px): serve straight from 320px disk thumb without decoding full RAW!
+    if max_edge <= 360 {
+        let thumb_path = disk_cache_file(state, "thumbs", photo_id);
+        if cache_is_fresh(&thumb_path, disk_src) {
+            if let Ok(dyn_img) = image::open(&thumb_path) {
+                return Ok(resize_fit(&dyn_img.to_rgb8(), max_edge));
+            }
+        }
+    }
+
     let cached = state
         .preview_cache
         .lock()
@@ -93,8 +155,24 @@ pub fn load_cached_preview(
     let base = if let Some(img) = cached {
         img
     } else {
-        let full = load_image(Path::new(path)).map_err(|e| e.to_string())?;
-        let working = resize_fit(&full, 2048);
+        let prev_path = disk_cache_file(state, "previews", photo_id);
+        let working = if cache_is_fresh(&prev_path, disk_src) {
+            if let Ok(dyn_img) = image::open(&prev_path) {
+                dyn_img.to_rgb8()
+            } else {
+                let full = load_image(disk_src).map_err(|e| e.to_string())?;
+                let w = resize_fit(&full, 2048);
+                write_cache_jpeg(&w, &prev_path, 92);
+                w
+            }
+        } else {
+            let full = load_image(disk_src).map_err(|e| e.to_string())?;
+            let w = resize_fit(&full, 2048);
+            write_cache_jpeg(&w, &prev_path, 92);
+            let thumb = resize_fit(&w, 320);
+            write_cache_jpeg(&thumb, &disk_cache_file(state, "thumbs", photo_id), 82);
+            w
+        };
         if let Ok(mut cache) = state.preview_cache.lock() {
             cache.insert(photo_id.to_string(), working.clone());
         }
@@ -151,6 +229,9 @@ fn import_single_path(state: &AppState, path: &Path) -> Result<CatalogPhoto, Str
         develop: DevelopParams::default(),
         exif,
         imported_at: Utc::now().to_rfc3339(),
+        stack_id: None,
+        parent_photo_id: None,
+        copy_name: None,
     };
     {
         let db = state.db.lock().map_err(|e| e.to_string())?;
@@ -717,7 +798,7 @@ pub fn export_single_photo(
     photo_id: String,
     params: DevelopParams,
     output_path: String,
-    options: ExportOptions,
+    mut options: ExportOptions,
     state: State<'_, Arc<AppState>>,
 ) -> Result<String, String> {
     let photo = {
@@ -725,9 +806,14 @@ pub fn export_single_photo(
         db.get_photo(&photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
-    let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-    let processed = process_image(&full, &params).map_err(|e| e.to_string())?;
-    export_image(&processed, Path::new(&output_path), &options).map_err(|e| e.to_string())?;
+    let disk_path = resolve_disk_path(&photo.path).to_string();
+    if options.source_path_for_metadata.is_none() {
+        options.source_path_for_metadata = Some(disk_path.clone());
+    }
+    let full_f32 = load_image_f32(Path::new(&disk_path), 0, false).map_err(|e| e.to_string())?;
+    let processed_f32 = process_image_f32(&full_f32, &params).map_err(|e| e.to_string())?;
+    export_image_f32(&processed_f32, Path::new(&output_path), &options)
+        .map_err(|e| e.to_string())?;
     Ok(output_path)
 }
 
@@ -749,17 +835,22 @@ pub fn batch_export_photos(
 
     fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
     let ext = match req.format {
-        ExportFormat::Jpeg => "jpg",
-        ExportFormat::Png => "png",
+        ExportFormat::Jpeg | ExportFormat::HdrJpeg => "jpg",
+        ExportFormat::Png | ExportFormat::Png16 => "png",
         ExportFormat::Webp => "webp",
-        ExportFormat::Tiff => "tiff",
+        ExportFormat::Tiff | ExportFormat::Tiff16 => "tiff",
+        ExportFormat::Heic => "heic",
+        ExportFormat::Avif => "avif",
     };
 
     let results: Vec<Result<String, String>> = photos
         .par_iter()
         .map(|photo| {
-            let full = load_image(Path::new(&photo.path)).map_err(|e| e.to_string())?;
-            let processed = process_image(&full, &photo.develop).map_err(|e| e.to_string())?;
+            let disk_path = resolve_disk_path(&photo.path);
+            let full_f32 =
+                load_image_f32(Path::new(disk_path), 0, false).map_err(|e| e.to_string())?;
+            let processed_f32 =
+                process_image_f32(&full_f32, &photo.develop).map_err(|e| e.to_string())?;
             let stem = Path::new(&photo.filename)
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -775,8 +866,12 @@ pub fn batch_export_photos(
                 quality: req.quality,
                 max_edge: req.max_edge,
                 upscale_2x: req.upscale_2x,
+                color_space: req.color_space,
+                strip_metadata: req.strip_metadata,
+                watermark_text: req.watermark_text.clone(),
+                source_path_for_metadata: Some(disk_path.to_string()),
             };
-            export_image(&processed, &out_path, &opts).map_err(|e| e.to_string())?;
+            export_image_f32(&processed_f32, &out_path, &opts).map_err(|e| e.to_string())?;
             Ok(out_path.display().to_string())
         })
         .collect();
@@ -795,6 +890,185 @@ pub fn batch_export_photos(
         outputs,
         errors,
     })
+}
+
+/// Ensure 320px disk thumbnail exists and return its local path for zero-base64 `asset://` streaming.
+#[tauri::command]
+pub fn get_photo_thumbnail_path(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let disk_src = Path::new(resolve_disk_path(&photo.path));
+    let thumb_path = disk_cache_file(&state, "thumbs", &photo_id);
+    if !cache_is_fresh(&thumb_path, disk_src) {
+        let thumb_img = load_cached_preview(&state, &photo_id, &photo.path, 320)?;
+        write_cache_jpeg(&thumb_img, &thumb_path, 82);
+    }
+    Ok(thumb_path.display().to_string())
+}
+
+/// Render a full-resolution 1:1 / 2:1 / 4:1 pixel-peeping loupe tile from the original image file.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn get_photo_loupe_tile(
+    photo_id: String,
+    norm_x: f32,
+    norm_y: f32,
+    norm_w: f32,
+    norm_h: f32,
+    max_edge: Option<u32>,
+    params: DevelopParams,
+    state: State<'_, Arc<AppState>>,
+) -> Result<PreviewPayload, String> {
+    let photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let disk_src = Path::new(resolve_disk_path(&photo.path));
+    let full = load_image(disk_src).map_err(|e| e.to_string())?;
+    let mut tile_params = params;
+    // Compose requested viewport tile inside the photo's existing crop rectangle
+    let cl = tile_params.crop.left.clamp(0.0, 0.98);
+    let ct = tile_params.crop.top.clamp(0.0, 0.98);
+    let cr = tile_params.crop.right.clamp(cl + 0.02, 1.0);
+    let cb = tile_params.crop.bottom.clamp(ct + 0.02, 1.0);
+    let cw = cr - cl;
+    let ch = cb - ct;
+    let nl = (cl + norm_x.clamp(0.0, 0.96) * cw).clamp(0.0, 0.98);
+    let nt = (ct + norm_y.clamp(0.0, 0.96) * ch).clamp(0.0, 0.98);
+    let nr = (nl + norm_w.clamp(0.02, 1.0) * cw).clamp(nl + 0.02, 1.0);
+    let nb = (nt + norm_h.clamp(0.02, 1.0) * ch).clamp(nt + 0.02, 1.0);
+    tile_params.crop.left = nl;
+    tile_params.crop.top = nt;
+    tile_params.crop.right = nr;
+    tile_params.crop.bottom = nb;
+
+    let developed = process_image(&full, &tile_params).map_err(|e| e.to_string())?;
+    let fitted = resize_fit(&developed, max_edge.unwrap_or(1400).clamp(256, 2400));
+    let data_url = encode_jpeg_data_url(&fitted, 94).map_err(|e| e.to_string())?;
+    Ok(PreviewPayload {
+        photo_id,
+        data_url,
+        width: fitted.width(),
+        height: fitted.height(),
+    })
+}
+
+/// 2-way Lightroom Classic `.xmp` sidecar sync next to the original photo on disk (`"read"` or `"write"`).
+#[tauri::command]
+pub fn sync_xmp_sidecar(
+    photo_id: String,
+    direction: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let mut photo = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_photo(&photo_id)?
+            .ok_or_else(|| format!("Photo not found: {photo_id}"))?
+    };
+    let src_path = PathBuf::from(resolve_disk_path(&photo.path));
+    let sidecar_path = src_path.with_extension("xmp");
+
+    if direction.eq_ignore_ascii_case("read") {
+        let preset = load_xmp_file(&sidecar_path, "xmp-sidecar")
+            .map_err(|e| format!("No readable sidecar at {}: {e}", sidecar_path.display()))?;
+        photo.develop = photo
+            .develop
+            .apply_look_preserving_crop(&preset.params, 100.0);
+        photo.edited = true;
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.update_develop(&photo.id, &photo.develop)?;
+        Ok(photo)
+    } else {
+        let xml = export_xmp_preset(&photo.filename, "T-Photo Sidecar", &photo.develop);
+        fs::write(&sidecar_path, xml).map_err(|e| e.to_string())?;
+        Ok(photo)
+    }
+}
+
+#[tauri::command]
+pub fn create_virtual_copy(
+    photo_id: String,
+    copy_name: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.create_virtual_copy(&photo_id, copy_name.as_deref())
+}
+
+#[tauri::command]
+pub fn set_photo_stack(
+    photo_ids: Vec<String>,
+    stack_id: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.set_photo_stack(&photo_ids, stack_id.as_deref())
+}
+
+#[tauri::command]
+pub fn list_collections(state: State<'_, Arc<AppState>>) -> Result<Vec<CatalogCollection>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_collections()
+}
+
+#[tauri::command]
+pub fn create_collection(
+    name: String,
+    kind: Option<String>,
+    query_json: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogCollection, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.create_collection(
+        &name,
+        kind.as_deref().unwrap_or("manual"),
+        query_json.as_deref(),
+    )
+}
+
+#[tauri::command]
+pub fn delete_collection(
+    collection_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.delete_collection(&collection_id)
+}
+
+#[tauri::command]
+pub fn add_photos_to_collection(
+    collection_id: String,
+    photo_ids: Vec<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<usize, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.add_photos_to_collection(&collection_id, &photo_ids)
+}
+
+#[tauri::command]
+pub fn remove_photo_from_collection(
+    collection_id: String,
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.remove_photo_from_collection(&collection_id, &photo_id)
+}
+
+#[tauri::command]
+pub fn list_collection_photo_ids(
+    collection_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
+    let db = state.db.lock().map_err(|e| e.to_string())?;
+    db.list_collection_photo_ids(&collection_id)
 }
 
 #[tauri::command]

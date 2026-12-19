@@ -377,6 +377,49 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     p_full.effects.grain_amount = 22.0;
     cases.push(("full_pipeline_stages_1_to_5", p_full, 3.0));
 
+    // Case 15: Phase 1 — Linear CAT16 White Balance + AgX Filmic Highlight Shoulder
+    let p_linear = DevelopParams {
+        linear_color_science: true,
+        temperature: 28.0,
+        tint: -14.0,
+        exposure: 0.75,
+        contrast: 18.0,
+        highlights: -25.0,
+        shadows: 24.0,
+        ..DevelopParams::default()
+    };
+    cases.push(("phase1_linear_cat16_agx", p_linear, 2.5));
+
+    // Case 16: Phase 1 — Point Color Targeted Swatches
+    let mut p_point = DevelopParams::default();
+    p_point.point_colors.push(tphoto_engine::PointColorSwatch {
+        src_hue: 22.0,
+        src_sat: 0.45,
+        src_lum: 0.65,
+        hue_shift: 28.0,
+        sat_shift: 24.0,
+        lum_shift: -12.0,
+        range: 45.0,
+        ..tphoto_engine::PointColorSwatch::default()
+    });
+    p_point.point_colors.push(tphoto_engine::PointColorSwatch {
+        src_hue: 210.0,
+        src_sat: 0.65,
+        src_lum: 0.60,
+        hue_shift: -18.0,
+        sat_shift: 20.0,
+        lum_shift: -16.0,
+        range: 55.0,
+        ..tphoto_engine::PointColorSwatch::default()
+    });
+    cases.push(("phase1_point_color_swatches", p_point, 2.5));
+
+    // Case 17: Phase 1 — Optical Brown-Conrady Lens Distortion + Lens Vignette
+    let mut p_lens = DevelopParams::default();
+    p_lens.effects.lens_distortion = 36.0;
+    p_lens.effects.lens_vignette = 52.0;
+    cases.push(("phase1_lens_distortion_vignette", p_lens, 2.5));
+
     // Prepare Kodak 2383 LUT payload matching load_lut_texture command (including RGB16F float data)
     let kodak = resolve_lut("lut:kodak-2383").expect("resolve kodak lut");
     let mut kodak_u8 = Vec::with_capacity(kodak.data.len() * 3);

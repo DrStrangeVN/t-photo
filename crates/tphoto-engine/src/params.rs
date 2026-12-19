@@ -256,6 +256,8 @@ pub struct EffectsParams {
     pub orton_glow: f32,         // 0..=100 (dreamy soft-focus highlight glow)
     pub fade: f32,               // 0..=100 (film matte black lift)
     pub chromatic_fix: f32,      // 0..=100 (defringe purple/green chromatic aberration)
+    pub lens_distortion: f32,    // -100..=100 (barrel / pincushion optical correction)
+    pub lens_vignette: f32,      // -100..=100 (optical lens corner falloff correction)
 }
 
 impl Default for EffectsParams {
@@ -272,6 +274,64 @@ impl Default for EffectsParams {
             orton_glow: 0.0,
             fade: 0.0,
             chromatic_fix: 0.0,
+            lens_distortion: 0.0,
+            lens_vignette: 0.0,
+        }
+    }
+}
+
+/// Targeted 3D HSL Point Color adjustment swatch (Lightroom Classic Point Color / Capture One Color Editor).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PointColorSwatch {
+    pub id: String,
+    pub enabled: bool,
+    pub src_hue: f32,   // 0..=360 degrees
+    pub src_sat: f32,   // 0..=1
+    pub src_lum: f32,   // 0..=1
+    pub hue_shift: f32, // -100..=100 (maps to -60..+60 deg)
+    pub sat_shift: f32, // -100..=100
+    pub lum_shift: f32, // -100..=100
+    pub range: f32,     // 0..=100 overall falloff width (default 50)
+    pub hue_range: f32, // 0..=100 (default 50)
+    pub sat_range: f32, // 0..=100 (default 50)
+    pub lum_range: f32, // 0..=100 (default 50)
+}
+
+impl Default for PointColorSwatch {
+    fn default() -> Self {
+        Self {
+            id: "pc-1".to_string(),
+            enabled: true,
+            src_hue: 28.0,
+            src_sat: 0.45,
+            src_lum: 0.55,
+            hue_shift: 0.0,
+            sat_shift: 0.0,
+            lum_shift: 0.0,
+            range: 50.0,
+            hue_range: 50.0,
+            sat_range: 50.0,
+            lum_range: 50.0,
+        }
+    }
+}
+
+impl PointColorSwatch {
+    pub fn scale(&self, factor: f32) -> Self {
+        Self {
+            id: self.id.clone(),
+            enabled: self.enabled,
+            src_hue: self.src_hue,
+            src_sat: self.src_sat,
+            src_lum: self.src_lum,
+            hue_shift: (self.hue_shift * factor).clamp(-100.0, 100.0),
+            sat_shift: (self.sat_shift * factor).clamp(-100.0, 100.0),
+            lum_shift: (self.lum_shift * factor).clamp(-100.0, 100.0),
+            range: self.range,
+            hue_range: self.hue_range,
+            sat_range: self.sat_range,
+            lum_range: self.lum_range,
         }
     }
 }
@@ -490,6 +550,11 @@ pub struct DevelopParams {
 
     // Non-destructive Spot Healing / Clone Patches
     pub heal_spots: Vec<HealSpot>,
+
+    // Phase 1 Pro Color Science (Scene-referred Linear CAT16 + AgX, Point Color, Optical Lens)
+    pub linear_color_science: bool,
+    pub point_colors: Vec<PointColorSwatch>,
+    pub lens_profile_name: Option<String>,
 }
 
 impl Default for DevelopParams {
@@ -521,6 +586,9 @@ impl Default for DevelopParams {
             lut_intensity: 100.0,
             masks: Vec::new(),
             heal_spots: Vec::new(),
+            linear_color_science: false,
+            point_colors: Vec::new(),
+            lens_profile_name: None,
         }
     }
 }
@@ -588,6 +656,8 @@ impl DevelopParams {
                 orton_glow: (self.effects.orton_glow * f).clamp(0.0, 100.0),
                 fade: (self.effects.fade * f).clamp(0.0, 100.0),
                 chromatic_fix: (self.effects.chromatic_fix * f).clamp(0.0, 100.0),
+                lens_distortion: self.effects.lens_distortion,
+                lens_vignette: (self.effects.lens_vignette * f).clamp(-100.0, 100.0),
             },
             crop: self.crop,
             lut_id: self.lut_id.clone(),
@@ -602,6 +672,9 @@ impl DevelopParams {
                 })
                 .collect(),
             heal_spots: self.heal_spots.clone(),
+            linear_color_science: self.linear_color_science,
+            point_colors: self.point_colors.iter().map(|s| s.scale(f)).collect(),
+            lens_profile_name: self.lens_profile_name.clone(),
         }
     }
 

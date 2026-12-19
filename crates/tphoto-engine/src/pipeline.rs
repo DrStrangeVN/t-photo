@@ -1,8 +1,11 @@
 // language: Rust, file: crates/tphoto-engine/src/pipeline.rs, target: macOS aarch64
 use crate::color::{
-    apply_calibration, apply_color_grading, apply_hsl, luminance, rgb_to_hsl, CompiledToneCurve,
+    agx_highlight_shoulder, apply_calibration, apply_cat16_white_balance, apply_color_grading,
+    apply_hsl, apply_point_colors, linear_to_srgb, luminance, rgb_to_hsl, srgb_to_linear,
+    CompiledToneCurve,
 };
 use crate::error::{EngineError, Result};
+use crate::io::RgbF32Image;
 use crate::lut::{resolve_lut, Lut3D};
 use crate::params::{CropTransform, DevelopParams, HealSpot, LocalMask, MaskShape};
 use image::{imageops::FilterType, Rgb, RgbImage};
@@ -122,36 +125,55 @@ pub fn evaluate_pixel_color_grade(
     let mut g = g_in;
     let mut b = b_in;
 
-    // 1. White Balance (Temperature & Tint in linear-ish gain multipliers)
-    if params.temperature.abs() > 1e-4 || params.tint.abs() > 1e-4 {
-        let temp = params.temperature / 100.0;
-        let tint = params.tint / 100.0;
-        let r_gain = 1.0 + temp * 0.28 + tint * 0.08;
-        let g_gain = 1.0 - tint * 0.16;
-        let b_gain = 1.0 - temp * 0.28 + tint * 0.08;
-        r *= r_gain;
-        g *= g_gain;
-        b *= b_gain;
-    }
+    // 1 & 2. White Balance + Exposure (either Scene-Referred Linear CAT16 + AgX OR classic sRGB PV11)
+    if params.linear_color_science {
+        let mut lr = srgb_to_linear(r);
+        let mut lg = srgb_to_linear(g);
+        let mut lb = srgb_to_linear(b);
+        if params.temperature.abs() > 1e-4 || params.tint.abs() > 1e-4 {
+            (lr, lg, lb) = apply_cat16_white_balance(lr, lg, lb, params.temperature, params.tint);
+        }
+        if params.exposure.abs() > 1e-4 {
+            let gain = 2.0f32.powf(params.exposure);
+            lr *= gain;
+            lg *= gain;
+            lb *= gain;
+        }
+        (lr, lg, lb) = agx_highlight_shoulder(lr, lg, lb);
+        r = linear_to_srgb(lr);
+        g = linear_to_srgb(lg);
+        b = linear_to_srgb(lb);
+    } else {
+        // 1. White Balance (Temperature & Tint in linear-ish gain multipliers)
+        if params.temperature.abs() > 1e-4 || params.tint.abs() > 1e-4 {
+            let temp = params.temperature / 100.0;
+            let tint = params.tint / 100.0;
+            let r_gain = 1.0 + temp * 0.28 + tint * 0.08;
+            let g_gain = 1.0 - tint * 0.16;
+            let b_gain = 1.0 - temp * 0.28 + tint * 0.08;
+            r *= r_gain;
+            g *= g_gain;
+            b *= b_gain;
+        }
 
-    // 2. Exposure (-5..+5 EV) with smooth highlight roll-off (film-like shoulder, prevents harsh digital clip)
-    if params.exposure.abs() > 1e-4 {
-        let gain = 2.0f32.powf(params.exposure);
-        r *= gain;
-        g *= gain;
-        b *= gain;
-        // Soft shoulder above 0.88 when pushing exposure up
-        let shoulder = |v: f32| -> f32 {
-            if v <= 0.88 {
-                v
-            } else {
-                0.88 + (v - 0.88) / (1.0 + (v - 0.88) * 1.45)
+        // 2. Exposure (-5..+5 EV) with smooth highlight roll-off (film-like shoulder, prevents harsh digital clip)
+        if params.exposure.abs() > 1e-4 {
+            let gain = 2.0f32.powf(params.exposure);
+            r *= gain;
+            g *= gain;
+            b *= gain;
+            let shoulder = |v: f32| -> f32 {
+                if v <= 0.88 {
+                    v
+                } else {
+                    0.88 + (v - 0.88) / (1.0 + (v - 0.88) * 1.45)
+                }
+            };
+            if params.exposure > 0.0 {
+                r = shoulder(r);
+                g = shoulder(g);
+                b = shoulder(b);
             }
-        };
-        if params.exposure > 0.0 {
-            r = shoulder(r);
-            g = shoulder(g);
-            b = shoulder(b);
         }
     }
 
@@ -242,6 +264,11 @@ pub fn evaluate_pixel_color_grade(
     r = hr;
     g = hg;
     b = hb;
+
+    // 8b. Point Color (3D HSL targeted swatches)
+    if !params.point_colors.is_empty() {
+        (r, g, b) = apply_point_colors(r, g, b, &params.point_colors);
+    }
 
     // 9. Vibrance (skin-tone protected smart saturation) & Saturation
     if params.vibrance.abs() > 1e-4 {
@@ -491,7 +518,16 @@ fn separable_gaussian_blur(
 
 /// Apply Crop, Straighten, 90° Rotation, Flip & Perspective Geometry cleanly.
 pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> {
-    if crop.is_identity() {
+    apply_geometry_with_lens(img, crop, 0.0)
+}
+
+/// Apply Geometry plus optional Brown-Conrady optical lens distortion (-100..=100).
+pub fn apply_geometry_with_lens(
+    img: &RgbImage,
+    crop: &CropTransform,
+    lens_distortion: f32,
+) -> Result<RgbImage> {
+    if crop.is_identity() && lens_distortion.abs() <= 1e-3 {
         return Ok(img.clone());
     }
 
@@ -520,18 +556,24 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
         });
     }
 
-    // 3. Straighten + Perspective warp (bilinear) if requested
+    // 3. Straighten + Perspective + Optical Lens Distortion warp (bilinear) if requested
     if crop.straighten.abs() > 1e-3
         || crop.perspective_v.abs() > 1e-3
         || crop.perspective_h.abs() > 1e-3
+        || lens_distortion.abs() > 1e-3
     {
         let rad = -crop.straighten.to_radians();
         let cos_a = rad.cos();
         let sin_a = rad.sin();
-        // Auto-zoom slightly on straighten so corners stay filled like Lightroom Auto-Constrain Crop
         let zoom = 1.0 + rad.abs().sin() * 0.45;
         let pv = crop.perspective_v / 100.0 * 0.25;
         let ph = crop.perspective_h / 100.0 * 0.25;
+        let k_dist = (lens_distortion / 100.0) * 0.28;
+        let dist_zoom = if k_dist < 0.0 {
+            1.0 + k_dist.abs() * 0.45
+        } else {
+            1.0
+        };
 
         let rot_aspect = w as f32 / h.max(1) as f32;
         let src = &working;
@@ -555,6 +597,13 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
                         let pry = px * sin_a + py * cos_a;
                         ux = prx / rot_aspect.max(1e-4);
                         uy = pry;
+                    }
+
+                    if k_dist.abs() > 1e-4 {
+                        let r2 = ux * ux + uy * uy;
+                        let scale = 1.0 + k_dist * r2 + k_dist * 0.25 * r2 * r2;
+                        ux = (ux / dist_zoom) * scale;
+                        uy = (uy / dist_zoom) * scale;
                     }
 
                     let u = ux * 0.5 + 0.5;
@@ -611,9 +660,127 @@ pub fn apply_geometry(img: &RgbImage, crop: &CropTransform) -> Result<RgbImage> 
     Ok(image::imageops::crop_imm(&working, x0, y0, cw, ch).to_image())
 }
 
+fn apply_geometry_f32(
+    img: &RgbF32Image,
+    crop: &CropTransform,
+    lens_distortion: f32,
+) -> Result<RgbF32Image> {
+    if crop.is_identity() && lens_distortion.abs() <= 1e-3 {
+        return Ok(img.clone());
+    }
+    let src_w = img.width;
+    let src_h = img.height;
+    if src_w == 0 || src_h == 0 {
+        return Err(EngineError::InvalidDimensions {
+            width: src_w,
+            height: src_h,
+        });
+    }
+    let r90 = crop.rotate_90.rem_euclid(4);
+    let (rot_w, rot_h) = if r90 == 1 || r90 == 3 {
+        (src_h, src_w)
+    } else {
+        (src_w, src_h)
+    };
+    let l = crop.left.clamp(0.0, 0.98);
+    let t = crop.top.clamp(0.0, 0.98);
+    let r = crop.right.clamp(l + 0.02, 1.0);
+    let b = crop.bottom.clamp(t + 0.02, 1.0);
+    let out_w = (((r - l) * rot_w as f32).round() as u32).max(1);
+    let out_h = (((b - t) * rot_h as f32).round() as u32).max(1);
+
+    let rad = -crop.straighten.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+    let zoom = 1.0 + rad.abs().sin() * 0.45;
+    let pv = crop.perspective_v / 100.0 * 0.25;
+    let ph = crop.perspective_h / 100.0 * 0.25;
+    let k_dist = (lens_distortion / 100.0) * 0.28;
+    let dist_zoom = if k_dist < 0.0 {
+        1.0 + k_dist.abs() * 0.45
+    } else {
+        1.0
+    };
+    let rot_aspect = rot_w as f32 / rot_h.max(1) as f32;
+
+    let mut out = vec![0.0f32; (out_w as usize) * (out_h as usize) * 3];
+    out.par_chunks_mut((out_w as usize) * 3)
+        .enumerate()
+        .for_each(|(y, row)| {
+            let v_crop = (y as f32 + 0.5) / out_h as f32;
+            let cy = t + (b - t) * v_crop;
+            let ny = cy * 2.0 - 1.0;
+            for x in 0..out_w {
+                let u_crop = (x as f32 + 0.5) / out_w as f32;
+                let cx = l + (r - l) * u_crop;
+                let nx = cx * 2.0 - 1.0;
+
+                let mut ux = nx / (1.0 + ny * pv).max(0.35);
+                let mut uy = ny / (1.0 + ux * ph).max(0.35);
+                if rad.abs() > 1e-4 {
+                    let px = (ux * rot_aspect) / zoom;
+                    let py = uy / zoom;
+                    let prx = px * cos_a - py * sin_a;
+                    let pry = px * sin_a + py * cos_a;
+                    ux = prx / rot_aspect.max(1e-4);
+                    uy = pry;
+                }
+                if k_dist.abs() > 1e-4 {
+                    let r2 = ux * ux + uy * uy;
+                    let scale = 1.0 + k_dist * r2 + k_dist * 0.25 * r2 * r2;
+                    ux = (ux / dist_zoom) * scale;
+                    uy = (uy / dist_zoom) * scale;
+                }
+                let mut mu = ux * 0.5 + 0.5;
+                let mut mv = uy * 0.5 + 0.5;
+                if crop.flip_horizontal {
+                    mu = 1.0 - mu;
+                }
+                if crop.flip_vertical {
+                    mv = 1.0 - mv;
+                }
+                let (su, sv) = match r90 {
+                    1 => (mv, 1.0 - mu),
+                    2 => (1.0 - mu, 1.0 - mv),
+                    3 => (1.0 - mv, mu),
+                    _ => (mu, mv),
+                };
+                let dst = (x as usize) * 3;
+                if !(0.0..=1.0).contains(&su) || !(0.0..=1.0).contains(&sv) {
+                    row[dst] = 0.06;
+                    row[dst + 1] = 0.07;
+                    row[dst + 2] = 0.09;
+                    continue;
+                }
+                let rx = (su * src_w as f32 - 0.5).clamp(0.0, (src_w - 1) as f32);
+                let ry = (sv * src_h as f32 - 0.5).clamp(0.0, (src_h - 1) as f32);
+                let x0 = rx.floor() as u32;
+                let y0 = ry.floor() as u32;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let y1 = (y0 + 1).min(src_h - 1);
+                let fx = (rx - x0 as f32).clamp(0.0, 1.0);
+                let fy = (ry - y0 as f32).clamp(0.0, 1.0);
+                let i00 = ((y0 * src_w + x0) as usize) * 3;
+                let i10 = ((y0 * src_w + x1) as usize) * 3;
+                let i01 = ((y1 * src_w + x0) as usize) * 3;
+                let i11 = ((y1 * src_w + x1) as usize) * 3;
+                for c in 0..3 {
+                    let top = img.data[i00 + c] + (img.data[i10 + c] - img.data[i00 + c]) * fx;
+                    let bot = img.data[i01 + c] + (img.data[i11 + c] - img.data[i01 + c]) * fx;
+                    row[dst + c] = top + (bot - top) * fy;
+                }
+            }
+        });
+    Ok(RgbF32Image {
+        width: out_w,
+        height: out_h,
+        data: out,
+    })
+}
+
 /// Process a full `RgbImage` through T-Photo's multi-threaded f32 Lightroom Develop pipeline.
 pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage> {
-    let cropped = apply_geometry(img, &params.crop)?;
+    let cropped = apply_geometry_with_lens(img, &params.crop, params.effects.lens_distortion)?;
     let width = cropped.width() as usize;
     let height = cropped.height() as usize;
     if width == 0 || height == 0 {
@@ -623,6 +790,108 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         });
     }
 
+    let raw = cropped.as_raw();
+    let pixel_count = width * height;
+    let has_heals = !params.heal_spots.is_empty();
+    let aspect = width as f32 / height.max(1) as f32;
+    let mut initial: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
+    initial.par_iter_mut().enumerate().for_each(|(idx, dst)| {
+        let base = idx * 3;
+        let x = idx % width;
+        let y = idx / width;
+        let nx = (x as f32 + 0.5) / (width.max(1) as f32);
+        let ny = (y as f32 + 0.5) / (height.max(1) as f32);
+        let src_rgb = [
+            raw[base] as f32 / 255.0,
+            raw[base + 1] as f32 / 255.0,
+            raw[base + 2] as f32 / 255.0,
+        ];
+        *dst = if has_heals {
+            evaluate_heal_spots(&cropped, nx, ny, aspect, &params.heal_spots, src_rgb)
+        } else {
+            src_rgb
+        };
+    });
+
+    let work = run_develop_stages_f32(initial, width, height, params);
+    let mut out_raw = vec![0u8; pixel_count * 3];
+    out_raw
+        .par_chunks_mut(width * 3)
+        .enumerate()
+        .for_each(|(y, out_row)| {
+            for x in 0..width {
+                let p = work[y * width + x];
+                let off = x * 3;
+                out_row[off] = (p[0].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out_row[off + 1] = (p[1].clamp(0.0, 1.0) * 255.0).round() as u8;
+                out_row[off + 2] = (p[2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            }
+        });
+
+    RgbImage::from_raw(width as u32, height as u32, out_raw).ok_or(EngineError::InvalidDimensions {
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+/// Process a 32-bit float image end-to-end in full floating-point precision (16-bit PNG/TIFF & HDR export).
+pub fn process_image_f32(img: &RgbF32Image, params: &DevelopParams) -> Result<RgbF32Image> {
+    let cropped = apply_geometry_f32(img, &params.crop, params.effects.lens_distortion)?;
+    let width = cropped.width as usize;
+    let height = cropped.height as usize;
+    if width == 0 || height == 0 {
+        return Err(EngineError::InvalidDimensions {
+            width: cropped.width,
+            height: cropped.height,
+        });
+    }
+    let pixel_count = width * height;
+    let has_heals = !params.heal_spots.is_empty();
+    let heal_proxy = if has_heals {
+        Some(cropped.to_rgb8())
+    } else {
+        None
+    };
+    let aspect = width as f32 / height.max(1) as f32;
+    let mut initial: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
+    initial.par_iter_mut().enumerate().for_each(|(idx, dst)| {
+        let base = idx * 3;
+        let src_rgb = [
+            cropped.data[base],
+            cropped.data[base + 1],
+            cropped.data[base + 2],
+        ];
+        if let Some(ref proxy) = heal_proxy {
+            let x = idx % width;
+            let y = idx / width;
+            let nx = (x as f32 + 0.5) / (width.max(1) as f32);
+            let ny = (y as f32 + 0.5) / (height.max(1) as f32);
+            *dst = evaluate_heal_spots(proxy, nx, ny, aspect, &params.heal_spots, src_rgb);
+        } else {
+            *dst = src_rgb;
+        }
+    });
+
+    let work = run_develop_stages_f32(initial, width, height, params);
+    let mut flat = Vec::with_capacity(pixel_count * 3);
+    for p in work {
+        flat.push(p[0].clamp(0.0, 1.0));
+        flat.push(p[1].clamp(0.0, 1.0));
+        flat.push(p[2].clamp(0.0, 1.0));
+    }
+    Ok(RgbF32Image {
+        width: cropped.width,
+        height: cropped.height,
+        data: flat,
+    })
+}
+
+fn run_develop_stages_f32(
+    mut work: Vec<[f32; 3]>,
+    width: usize,
+    height: usize,
+    params: &DevelopParams,
+) -> Vec<[f32; 3]> {
     let curve = CompiledToneCurve::compile(&params.tone_curve);
     let loaded_lut: Option<Lut3D> = params
         .lut_id
@@ -630,31 +899,25 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
         .filter(|s| !s.is_empty())
         .and_then(|id| resolve_lut(id).ok());
 
-    let raw = cropped.as_raw();
-    let pixel_count = width * height;
-    let mut work: Vec<[f32; 3]> = vec![[0.0; 3]; pixel_count];
-
-    // Stage 1: Non-Destructive Spot Healing + Pixel-wise Global Color Grade + Local Masks (parallel across all CPU cores)
+    // Stage 1: Optical Lens Vignette + Pixel-wise Global Color Grade + Unlimited Local Masks
     let active_masks: Vec<&LocalMask> = params.masks.iter().filter(|m| m.enabled).collect();
-    let has_heals = !params.heal_spots.is_empty();
-    let aspect = width as f32 / height.max(1) as f32;
+    let lens_vig = params.effects.lens_vignette;
     work.par_iter_mut().enumerate().for_each(|(idx, dst)| {
-        let base = idx * 3;
         let x = idx % width;
         let y = idx / width;
         let nx = (x as f32 + 0.5) / (width.max(1) as f32);
         let ny = (y as f32 + 0.5) / (height.max(1) as f32);
 
-        let src_rgb = [
-            raw[base] as f32 / 255.0,
-            raw[base + 1] as f32 / 255.0,
-            raw[base + 2] as f32 / 255.0,
-        ];
-        let healed = if has_heals {
-            evaluate_heal_spots(&cropped, nx, ny, aspect, &params.heal_spots, src_rgb)
-        } else {
-            src_rgb
-        };
+        let mut healed = *dst;
+        if lens_vig.abs() > 1e-4 {
+            let vnx = nx * 2.0 - 1.0;
+            let vny = ny * 2.0 - 1.0;
+            let r2 = ((vnx * vnx + vny * vny) * 0.5).clamp(0.0, 1.0);
+            let lv = (1.0 + (lens_vig / 100.0) * 0.55 * r2).max(0.15);
+            healed[0] = (healed[0] * lv).clamp(0.0, 1.0);
+            healed[1] = (healed[1] * lv).clamp(0.0, 1.0);
+            healed[2] = (healed[2] * lv).clamp(0.0, 1.0);
+        }
 
         let (mut r, mut g, mut b) = evaluate_pixel_color_grade(
             healed[0],
@@ -937,72 +1200,65 @@ pub fn process_image(img: &RgbImage, params: &DevelopParams) -> Result<RgbImage>
     let grain_rough = (params.effects.grain_roughness / 100.0).clamp(0.0, 1.0);
     let grain_res_scale = (min_dim / 1200.0).clamp(0.25, 8.0);
 
-    let mut out_raw = vec![0u8; pixel_count * 3];
-    out_raw
-        .par_chunks_mut(width * 3)
-        .enumerate()
-        .for_each(|(y, out_row)| {
-            let ny = ((y as f32 + 0.5) / (height.max(1) as f32)) * 2.0 - 1.0;
-            for x in 0..width {
-                let mut p = work[y * width + x];
+    work.par_chunks_mut(width).enumerate().for_each(|(y, row)| {
+        let ny = ((y as f32 + 0.5) / (height.max(1) as f32)) * 2.0 - 1.0;
+        for (x, slot) in row.iter_mut().enumerate().take(width) {
+            let mut p = *slot;
 
-                if vig_amt.abs() > 1e-4 {
-                    let nx = ((x as f32 + 0.5) / (width.max(1) as f32)) * 2.0 - 1.0;
-                    let dist = if vig_round.abs() <= 1e-4 {
-                        (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2
+            if vig_amt.abs() > 1e-4 {
+                let nx = ((x as f32 + 0.5) / (width.max(1) as f32)) * 2.0 - 1.0;
+                let dist = if vig_round.abs() <= 1e-4 {
+                    (nx * nx + ny * ny).sqrt() / std::f32::consts::SQRT_2
+                } else {
+                    let p_exp = if vig_round < 0.0 {
+                        2.0 + (-vig_round) * 4.0
                     } else {
-                        let p_exp = if vig_round < 0.0 {
-                            2.0 + (-vig_round) * 4.0
-                        } else {
-                            2.0 - vig_round * 0.75
-                        };
-                        let lp = (nx.abs().max(1e-5).powf(p_exp) + ny.abs().max(1e-5).powf(p_exp))
-                            .powf(1.0 / p_exp);
-                        lp / std::f32::consts::SQRT_2
+                        2.0 - vig_round * 0.75
                     };
-                    let start = vig_mid * 0.72;
-                    let t = ((dist - start) / vig_feather.max(0.1)).clamp(0.0, 1.0);
-                    let falloff = t * t * (3.0 - 2.0 * t);
-                    if vig_amt < 0.0 {
-                        let darken = 1.0 + vig_amt * 0.85 * falloff;
-                        p[0] *= darken;
-                        p[1] *= darken;
-                        p[2] *= darken;
-                    } else {
-                        let lift = vig_amt * 0.65 * falloff;
-                        p[0] += (1.0 - p[0]) * lift;
-                        p[1] += (1.0 - p[1]) * lift;
-                        p[2] += (1.0 - p[2]) * lift;
-                    }
+                    let lp = (nx.abs().max(1e-5).powf(p_exp) + ny.abs().max(1e-5).powf(p_exp))
+                        .powf(1.0 / p_exp);
+                    lp / std::f32::consts::SQRT_2
+                };
+                let start = vig_mid * 0.72;
+                let t = ((dist - start) / vig_feather.max(0.1)).clamp(0.0, 1.0);
+                let falloff = t * t * (3.0 - 2.0 * t);
+                if vig_amt < 0.0 {
+                    let darken = 1.0 + vig_amt * 0.85 * falloff;
+                    p[0] *= darken;
+                    p[1] *= darken;
+                    p[2] *= darken;
+                } else {
+                    let lift = vig_amt * 0.65 * falloff;
+                    p[0] += (1.0 - p[0]) * lift;
+                    p[1] += (1.0 - p[1]) * lift;
+                    p[2] += (1.0 - p[2]) * lift;
                 }
-
-                if grain_amt > 1e-4 {
-                    let l = luminance(p[0], p[1], p[2]);
-                    // Real silver halide grain peaks in midtones and tapers in pure blacks/whites
-                    let mid_w = 1.0 - (2.0 * l - 1.0).powi(2);
-                    let fine_n = grain_noise(x as u32, y as u32, grain_size, grain_res_scale);
-                    let coarse_n =
-                        grain_noise(x as u32, y as u32, grain_size * 2.35, grain_res_scale);
-                    let shaped_n = (fine_n * (1.0 - grain_rough * 0.55)
-                        + coarse_n * (grain_rough * 0.75))
-                        * (0.75 + grain_rough * 0.50);
-                    let n = shaped_n * grain_amt * 0.14 * (0.35 + 0.65 * mid_w);
-                    p[0] += n;
-                    p[1] += n;
-                    p[2] += n;
-                }
-
-                let off = x * 3;
-                out_row[off] = (p[0].clamp(0.0, 1.0) * 255.0).round() as u8;
-                out_row[off + 1] = (p[1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                out_row[off + 2] = (p[2].clamp(0.0, 1.0) * 255.0).round() as u8;
             }
-        });
 
-    RgbImage::from_raw(width as u32, height as u32, out_raw).ok_or(EngineError::InvalidDimensions {
-        width: width as u32,
-        height: height as u32,
-    })
+            if grain_amt > 1e-4 {
+                let l = luminance(p[0], p[1], p[2]);
+                // Real silver halide grain peaks in midtones and tapers in pure blacks/whites
+                let mid_w = 1.0 - (2.0 * l - 1.0).powi(2);
+                let fine_n = grain_noise(x as u32, y as u32, grain_size, grain_res_scale);
+                let coarse_n = grain_noise(x as u32, y as u32, grain_size * 2.35, grain_res_scale);
+                let shaped_n = (fine_n * (1.0 - grain_rough * 0.55)
+                    + coarse_n * (grain_rough * 0.75))
+                    * (0.75 + grain_rough * 0.50);
+                let n = shaped_n * grain_amt * 0.14 * (0.35 + 0.65 * mid_w);
+                p[0] += n;
+                p[1] += n;
+                p[2] += n;
+            }
+
+            *slot = [
+                p[0].clamp(0.0, 1.0),
+                p[1].clamp(0.0, 1.0),
+                p[2].clamp(0.0, 1.0),
+            ];
+        }
+    });
+
+    work
 }
 
 /// Super-Resolution 2x Upscale (Lanczos3 + edge-guided detail crispness — rivals Pixelmator Pro Super Resolution).

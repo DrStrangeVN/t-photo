@@ -91,6 +91,14 @@ vec2 mapUvShared(vec2 uv, vec4 cropRect, vec4 geom, int rot90, int flipH, int fl
     n = vec2(pr.x / max(rotAspect, 1e-4), pr.y);
   }
 
+  float kDist = (geom.w / 100.0) * 0.28;
+  if (abs(kDist) > 1e-4) {
+    float r2 = dot(n, n);
+    float scale = 1.0 + kDist * r2 + kDist * 0.25 * r2 * r2;
+    float distZoom = kDist < 0.0 ? (1.0 + abs(kDist) * 0.45) : 1.0;
+    n = (n / distZoom) * scale;
+  }
+
   vec2 mapped = n * 0.5 + 0.5;
   if (flipH == 1) mapped.x = 1.0 - mapped.x;
   if (flipV == 1) mapped.y = 1.0 - mapped.y;
@@ -185,7 +193,12 @@ uniform vec4 u_cgHighlights;  // hue, sat, lum, 0
 uniform vec4 u_cgGlobal;      // hue, sat, lum, 0
 
 uniform vec4 u_cal1;          // shadowTint, redHue, redSat, greenHue
-uniform vec4 u_cal2;          // greenSat, blueHue, blueSat, 0
+uniform vec4 u_cal2;          // greenSat, blueHue, blueSat, lensVignette
+
+uniform int u_pointCount;
+uniform vec4 u_pointSrc[8];   // src_hue, src_sat, src_lum, range
+uniform vec4 u_pointShift[8]; // hue_shift, sat_shift, lum_shift, 0
+uniform vec4 u_pointRange[8]; // hue_range, sat_range, lum_range, 0
 
 uniform int u_healCount;
 uniform float u_outAspect;
@@ -200,23 +213,153 @@ vec3 wheelTint(vec4 w) {
   return (tintRgb - 0.5) * (w.y / 100.0) * 0.32;
 }
 
+float srgbToLinear1(float c) {
+  float x = clamp(c, 0.0, 1.0);
+  return x <= 0.04045 ? (x / 12.92) : pow((x + 0.055) / 1.055, 2.4);
+}
+
+float linearToSrgb1(float c) {
+  float x = clamp(c, 0.0, 1.0);
+  return x <= 0.0031308 ? (x * 12.92) : (1.055 * pow(x, 1.0 / 2.4) - 0.055);
+}
+
+vec3 srgbToLinear(vec3 c) {
+  return vec3(srgbToLinear1(c.r), srgbToLinear1(c.g), srgbToLinear1(c.b));
+}
+
+vec3 linearToSrgb(vec3 c) {
+  return vec3(linearToSrgb1(c.r), linearToSrgb1(c.g), linearToSrgb1(c.b));
+}
+
+vec3 applyCat16Wb(vec3 lin, float tempPct, float tintPct) {
+  if (abs(tempPct) <= 1e-4 && abs(tintPct) <= 1e-4) return lin;
+  float t = tempPct / 100.0;
+  float g = tintPct / 100.0;
+  float l = 0.3139902 * lin.r + 0.6395129 * lin.g + 0.0464975 * lin.b;
+  float m = 0.1553724 * lin.r + 0.7578945 * lin.g + 0.0867014 * lin.b;
+  float s = 0.0177524 * lin.r + 0.1094421 * lin.g + 0.8725692 * lin.b;
+  float l2 = l * exp2(t * 0.42 + g * 0.16);
+  float m2 = m * exp2(-g * 0.24);
+  float s2 = s * exp2(-t * 0.68 + g * 0.14);
+  return max(vec3(
+    5.4722120 * l2 - 4.6419601 * m2 + 0.1696371 * s2,
+   -1.1252419 * l2 + 2.2931709 * m2 - 0.1678952 * s2,
+    0.0298016 * l2 - 0.1931807 * m2 + 1.1636479 * s2
+  ), 0.0);
+}
+
+vec3 agxHighlightShoulder(vec3 lin) {
+  float peak = max(max(lin.r, lin.g), lin.b);
+  if (peak <= 0.78) return max(lin, 0.0);
+  float over = peak - 0.78;
+  float cPeak = 0.78 + over / (1.0 + over * 4.5454545);
+  vec3 c1 = max(lin * (cPeak / max(peak, 1e-6)), 0.0);
+  float desat = clamp(over / (over + 1.35), 0.0, 0.55);
+  float l = luma(c1);
+  return mix(c1, vec3(l), desat);
+}
+
+vec3 applyPointColors(vec3 c) {
+  for (int i = 0; i < 8; i++) {
+    if (i >= u_pointCount) break;
+    vec4 src = u_pointSrc[i];
+    vec4 sh = u_pointShift[i];
+    vec4 rng = u_pointRange[i];
+    if (abs(sh.x) < 1e-4 && abs(sh.y) < 1e-4 && abs(sh.z) < 1e-4) continue;
+    vec3 hsl = rgb2hsl(c);
+    float master = clamp(src.w / 50.0, 0.15, 2.5);
+    float hRad = max((12.0 + (rng.x / 100.0) * 58.0) * master, 4.0);
+    float sRad = max((0.10 + (rng.y / 100.0) * 0.55) * master, 0.05);
+    float lRad = max((0.12 + (rng.z / 100.0) * 0.60) * master, 0.05);
+    float dh0 = abs(hsl.x - src.x);
+    dh0 = min(dh0, 360.0 - dh0);
+    float dh = dh0 / hRad;
+    float ds = abs(hsl.y - src.y) / sRad;
+    float dl = abs(hsl.z - src.z) / lRad;
+    float d3 = sqrt(dh * dh + ds * ds * 0.75 + dl * dl * 0.55);
+    if (d3 >= 1.0) continue;
+    float wRaw = clamp(1.0 - d3, 0.0, 1.0);
+    float w = wRaw * wRaw * (3.0 - 2.0 * wRaw);
+    float eff = w * clamp(hsl.y / 0.06, 0.0, 1.0);
+    float nh = mod(hsl.x + (sh.x / 100.0) * 60.0 * eff, 360.0);
+    float ns = sh.y >= 0.0
+      ? hsl.y + (1.0 - hsl.y) * sqrt(hsl.y) * (sh.y / 100.0) * 0.9 * eff
+      : hsl.y * (1.0 + (sh.y / 100.0) * eff);
+    float nl = hsl.z + (sh.z / 100.0) * 0.34 * eff * (1.0 - pow(abs(2.0 * hsl.z - 1.0), 2.0));
+    c = hsl2rgb(vec3(nh, clamp(ns, 0.0, 1.0), clamp(nl, 0.0, 1.0)));
+  }
+  return c;
+}
+
+// 6-tetrahedra Tetrahedral 3D LUT interpolation matching Rust Lut3D::sample bit-for-bit!
+vec3 sampleLutTetrahedral(vec3 col, float sz) {
+  int n = int(sz + 0.5);
+  float maxIdx = float(n - 1);
+  vec3 pos = clamp(col, 0.0, 1.0) * maxIdx;
+  ivec3 i0 = clamp(ivec3(floor(pos)), ivec3(0), ivec3(n - 1));
+  ivec3 i1 = min(i0 + ivec3(1), ivec3(n - 1));
+  vec3 f = pos - vec3(i0);
+  vec3 c000 = texelFetch(u_lut3d, i0, 0).rgb;
+  vec3 c111 = texelFetch(u_lut3d, i1, 0).rgb;
+  vec3 ca, cb;
+  float wa, wb, wc;
+  if (f.r >= f.g) {
+    if (f.g >= f.b) {
+      ca = texelFetch(u_lut3d, ivec3(i1.r, i0.g, i0.b), 0).rgb;
+      cb = texelFetch(u_lut3d, ivec3(i1.r, i1.g, i0.b), 0).rgb;
+      wa = f.r - f.g; wb = f.g - f.b; wc = f.b;
+    } else if (f.r >= f.b) {
+      ca = texelFetch(u_lut3d, ivec3(i1.r, i0.g, i0.b), 0).rgb;
+      cb = texelFetch(u_lut3d, ivec3(i1.r, i0.g, i1.b), 0).rgb;
+      wa = f.r - f.b; wb = f.b - f.g; wc = f.g;
+    } else {
+      ca = texelFetch(u_lut3d, ivec3(i0.r, i0.g, i1.b), 0).rgb;
+      cb = texelFetch(u_lut3d, ivec3(i1.r, i0.g, i1.b), 0).rgb;
+      wa = f.b - f.r; wb = f.r - f.g; wc = f.g;
+    }
+  } else if (f.b > f.g) {
+    ca = texelFetch(u_lut3d, ivec3(i0.r, i0.g, i1.b), 0).rgb;
+    cb = texelFetch(u_lut3d, ivec3(i0.r, i1.g, i1.b), 0).rgb;
+    wa = f.b - f.g; wb = f.g - f.r; wc = f.r;
+  } else if (f.b > f.r) {
+    ca = texelFetch(u_lut3d, ivec3(i0.r, i1.g, i0.b), 0).rgb;
+    cb = texelFetch(u_lut3d, ivec3(i0.r, i1.g, i1.b), 0).rgb;
+    wa = f.g - f.b; wb = f.b - f.r; wc = f.r;
+  } else {
+    ca = texelFetch(u_lut3d, ivec3(i0.r, i1.g, i0.b), 0).rgb;
+    cb = texelFetch(u_lut3d, ivec3(i1.r, i1.g, i0.b), 0).rgb;
+    wa = f.g - f.r; wb = f.r - f.b; wc = f.b;
+  }
+  float w0 = 1.0 - (wa + wb + wc);
+  return c000 * w0 + ca * wa + cb * wb + c111 * wc;
+}
+
 vec3 gradeColor(vec3 col) {
   vec3 c = col;
 
-  // 1. White balance
-  float temp = u_basic1.x / 100.0;
-  float tint = u_basic1.y / 100.0;
-  c.r *= 1.0 + temp * 0.28 + tint * 0.08;
-  c.g *= 1.0 - tint * 0.16;
-  c.b *= 1.0 - temp * 0.28 + tint * 0.08;
+  // 1 & 2. White Balance + Exposure (Linear CAT16 + AgX OR classic sRGB PV11)
+  if (u_satBw.w > 0.5) {
+    vec3 lin = srgbToLinear(c);
+    lin = applyCat16Wb(lin, u_basic1.x, u_basic1.y);
+    if (abs(u_basic1.z) > 1e-4) {
+      lin *= exp2(u_basic1.z);
+    }
+    lin = agxHighlightShoulder(lin);
+    c = linearToSrgb(lin);
+  } else {
+    float temp = u_basic1.x / 100.0;
+    float tint = u_basic1.y / 100.0;
+    c.r *= 1.0 + temp * 0.28 + tint * 0.08;
+    c.g *= 1.0 - tint * 0.16;
+    c.b *= 1.0 - temp * 0.28 + tint * 0.08;
 
-  // 2. Exposure + filmic shoulder
-  float expv = u_basic1.z;
-  if (abs(expv) > 1e-4) {
-    c *= exp2(expv);
-    if (expv > 0.0) {
-      vec3 over = max(c - 0.88, 0.0);
-      c = min(c, 0.88) + over / (1.0 + over * 1.45);
+    float expv = u_basic1.z;
+    if (abs(expv) > 1e-4) {
+      c *= exp2(expv);
+      if (expv > 0.0) {
+        vec3 over = max(c - 0.88, 0.0);
+        c = min(c, 0.88) + over / (1.0 + over * 1.45);
+      }
     }
   }
   c = clamp(c, 0.0, 1.0);
@@ -315,6 +458,11 @@ vec3 gradeColor(vec3 col) {
     c = hsl2rgb(vec3(nh, clamp(ns, 0.0, 1.0), clamp(nl, 0.0, 1.0)));
   }
 
+  // 8b. Point Color (targeted 3D HSL swatches)
+  if (u_pointCount > 0) {
+    c = applyPointColors(c);
+  }
+
   // 9. Vibrance & Saturation
   float vib = u_presence.w / 100.0;
   if (abs(vib) > 1e-4) {
@@ -365,11 +513,10 @@ vec3 gradeColor(vec3 col) {
     c = vec3(clamp(bl + bonus, 0.0, 1.0));
   }
 
-  // 13. 3D LUT Blending with exact half-texel center alignment (matches Rust Lut3D::sample!)
+  // 13. 3D LUT Blending with 6-tetrahedra Tetrahedral interpolation (matches Rust Lut3D::sample!)
   if (u_hasLut > 0.5 && u_lutIntensity > 1e-4) {
     float sz = max(u_lutSize, 2.0);
-    vec3 lutCoord = (clamp(c, 0.0, 1.0) * (sz - 1.0) + 0.5) / sz;
-    vec3 lutCol = texture(u_lut3d, lutCoord).rgb;
+    vec3 lutCol = sampleLutTetrahedral(c, sz);
     c = mix(c, lutCol, clamp(u_lutIntensity / 100.0, 0.0, 1.0));
   }
 
@@ -437,6 +584,12 @@ void main() {
     : v_uv;
   if (u_healCount > 0) {
     srcCol = applyHealSpots(effectUv, srcCol);
+  }
+  if (abs(u_cal2.w) > 1e-4) {
+    vec2 vn = effectUv * 2.0 - 1.0;
+    float r2 = clamp(dot(vn, vn) * 0.5, 0.0, 1.0);
+    float lv = max(1.0 + (u_cal2.w / 100.0) * 0.55 * r2, 0.15);
+    srcCol = clamp(srcCol * lv, 0.0, 1.0);
   }
   vec3 c = gradeColor(srcCol);
   outColor = vec4(c, 1.0);
@@ -1641,12 +1794,13 @@ export class WebGLPhotoEngine {
     gl.uniform4f(this.loc(this.baseProg, "u_cropRect"), cropL, cropT, cropR, cropB);
     gl.uniform4f(this.loc(this.baseProg, "u_effectCropRect"), effL, effT, effR, effB);
     gl.uniform1f(this.loc(this.baseProg, "u_inCropMode"), cropMode ? 1.0 : 0.0);
+    const lensDist = params.effects.lens_distortion ?? 0;
     gl.uniform4f(
       this.loc(this.baseProg, "u_geom"),
       straightenRad,
       params.crop.perspective_v,
       params.crop.perspective_h,
-      0,
+      lensDist,
     );
     gl.uniform1i(this.loc(this.baseProg, "u_rot90"), params.crop.rotate_90);
     gl.uniform1i(this.loc(this.baseProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);
@@ -1679,7 +1833,7 @@ export class WebGLPhotoEngine {
       params.saturation,
       params.black_and_white ? 1.0 : 0.0,
       params.effects.fade,
-      0,
+      params.linear_color_science ? 1.0 : 0.0,
     );
 
     const hslArr = (h: DevelopParams["hsl"]["hue"]) =>
@@ -1697,7 +1851,37 @@ export class WebGLPhotoEngine {
 
     const cal = params.calibration;
     gl.uniform4f(this.loc(this.baseProg, "u_cal1"), cal.shadow_tint, cal.red_hue, cal.red_saturation, cal.green_hue);
-    gl.uniform4f(this.loc(this.baseProg, "u_cal2"), cal.green_saturation, cal.blue_hue, cal.blue_saturation, 0);
+    gl.uniform4f(
+      this.loc(this.baseProg, "u_cal2"),
+      cal.green_saturation,
+      cal.blue_hue,
+      cal.blue_saturation,
+      params.effects.lens_vignette ?? 0,
+    );
+
+    const activePoints = (params.point_colors ?? []).filter((sw) => sw.enabled).slice(0, 8);
+    const pointSrc = new Float32Array(32);
+    const pointShift = new Float32Array(32);
+    const pointRange = new Float32Array(32);
+    activePoints.forEach((sw, i) => {
+      const o = i * 4;
+      pointSrc[o] = sw.src_hue;
+      pointSrc[o + 1] = sw.src_sat;
+      pointSrc[o + 2] = sw.src_lum;
+      pointSrc[o + 3] = sw.range;
+      pointShift[o] = sw.hue_shift;
+      pointShift[o + 1] = sw.sat_shift;
+      pointShift[o + 2] = sw.lum_shift;
+      pointShift[o + 3] = 0;
+      pointRange[o] = sw.hue_range;
+      pointRange[o + 1] = sw.sat_range;
+      pointRange[o + 2] = sw.lum_range;
+      pointRange[o + 3] = 0;
+    });
+    gl.uniform1i(this.loc(this.baseProg, "u_pointCount"), activePoints.length);
+    gl.uniform4fv(this.loc(this.baseProg, "u_pointSrc"), pointSrc);
+    gl.uniform4fv(this.loc(this.baseProg, "u_pointShift"), pointShift);
+    gl.uniform4fv(this.loc(this.baseProg, "u_pointRange"), pointRange);
 
     const activeHeals = (params.heal_spots ?? []).slice(0, 16);
     const healPos = new Float32Array(64);
@@ -1933,7 +2117,7 @@ export class WebGLPhotoEngine {
       straightenRad,
       params.crop.perspective_v,
       params.crop.perspective_h,
-      0,
+      lensDist,
     );
     gl.uniform1i(this.loc(this.finalProg, "u_rot90"), params.crop.rotate_90);
     gl.uniform1i(this.loc(this.finalProg, "u_flipH"), params.crop.flip_horizontal ? 1 : 0);

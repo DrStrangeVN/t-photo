@@ -281,8 +281,13 @@ fn infer_export_format(path: &Path, explicit: Option<&str>) -> ExportFormat {
         .as_deref()
     {
         Some("png") => ExportFormat::Png,
+        Some("png16") => ExportFormat::Png16,
         Some("webp") => ExportFormat::Webp,
         Some("tif" | "tiff") => ExportFormat::Tiff,
+        Some("tiff16") => ExportFormat::Tiff16,
+        Some("heic" | "heif") => ExportFormat::Heic,
+        Some("avif") => ExportFormat::Avif,
+        Some("hdr_jpeg" | "hdr") => ExportFormat::HdrJpeg,
         _ => ExportFormat::Jpeg,
     }
 }
@@ -386,6 +391,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 quality,
                 max_edge: None,
                 upscale_2x: false,
+                source_path_for_metadata: Some(input_path.to_string()),
+                ..ExportOptions::default()
             };
             export_image(&out_img, out_p, &opts).map_err(|e| e.to_string())?;
             Ok(json!({
@@ -412,6 +419,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 quality: 94,
                 max_edge: None,
                 upscale_2x: res.upscale_2x_requested,
+                source_path_for_metadata: Some(input_path.to_string()),
+                ..ExportOptions::default()
             };
             export_image(&processed, out_p, &opts).map_err(|e| e.to_string())?;
             Ok(json!({
@@ -438,6 +447,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 quality,
                 max_edge: None,
                 upscale_2x,
+                source_path_for_metadata: Some(input_path.to_string()),
+                ..ExportOptions::default()
             };
             export_image(&out_img, out_p, &opts).map_err(|e| e.to_string())?;
             Ok(json!({
@@ -464,6 +475,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     quality: 94,
                     max_edge: None,
                     upscale_2x: false,
+                    source_path_for_metadata: Some(input_path.to_string()),
+                    ..ExportOptions::default()
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -516,6 +529,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     quality: 94,
                     max_edge: None,
                     upscale_2x: false,
+                    source_path_for_metadata: Some(input_path.to_string()),
+                    ..ExportOptions::default()
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -628,6 +643,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                             quality,
                             max_edge: None,
                             upscale_2x: false,
+                            source_path_for_metadata: Some(src.display().to_string()),
+                            ..ExportOptions::default()
                         },
                     )
                     .map_err(|e| e.to_string())?;
@@ -672,6 +689,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     quality: 94,
                     max_edge: None,
                     upscale_2x: false,
+                    source_path_for_metadata: Some(input_path.to_string()),
+                    ..ExportOptions::default()
                 },
             )
             .map_err(|e| e.to_string())?;
