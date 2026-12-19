@@ -70,8 +70,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 
 # 2. Build native arm64 macOS T-Photo.app & t-photo-mcp release binaries
-cargo tauri build --target aarch64-apple-darwin --bundles app --config '{"build":{"beforeBuildCommand":""}}'
-cargo build --release --target aarch64-apple-darwin -p tphoto-mcp
+cargo build --release --target aarch64-apple-darwin -p t-photo --features tauri/custom-protocol -p tphoto-mcp
+cargo tauri bundle --bundles app --target aarch64-apple-darwin --no-sign --config '{"build":{"beforeBuildCommand":""}}'
 
 # 3. Install to /Applications & ~/.cargo/bin and strictly ad-hoc codesign
 rm -rf /Applications/T-Photo.app
