@@ -5,6 +5,8 @@ import type {
   AiEditSuggestion,
   AiMaskResult,
   AutoGeometrySuggestion,
+  BatchFolderScanResult,
+  BrandLogoItem,
   BrushStroke,
   BuiltinLutInfo,
   CatalogCollection,
@@ -15,6 +17,8 @@ import type {
   ExportFormat,
   ExportOptions,
   FaceStudioAnalysis,
+  FolderBatchPipelineRequest,
+  FolderBatchPipelineResult,
   ImageAnalysis,
   LlmConfig,
   LlmDiscoveryResult,
@@ -118,8 +122,19 @@ export const api = {
     invoke<AutoGeometrySuggestion>("ai_auto_straighten_and_crop", { photoId }),
   aiAnalyzePortraitFaces: (photoId: string) =>
     invoke<FaceStudioAnalysis>("ai_analyze_portrait_faces", { photoId }),
-  aiRemoveObjectBrush: (photoId: string, strokes: BrushStroke[]) =>
-    invoke<CatalogPhoto>("ai_remove_object_brush", { photoId, strokes }),
+  aiRemoveObjectBrush: (photoId: string, strokes: BrushStroke[], inPlace = true) =>
+    invoke<CatalogPhoto>("ai_remove_object_brush", { photoId, strokes, inPlace }),
+  restorePhotoOriginalSource: (photoId: string) =>
+    invoke<CatalogPhoto>("restore_photo_original_source", { photoId }),
+  scanBatchFolder: (folderPath: string) =>
+    invoke<BatchFolderScanResult>("scan_batch_folder", { folderPath }),
+  runFolderBatchPipeline: (req: FolderBatchPipelineRequest) =>
+    invoke<FolderBatchPipelineResult>("run_folder_batch_pipeline", { req }),
+  importBrandLogo: (sourcePath: string, name?: string) =>
+    invoke<BrandLogoItem>("import_brand_logo", { sourcePath, name }),
+  listBrandLogos: () => invoke<BrandLogoItem[]>("list_brand_logos"),
+  deleteBrandLogo: (logoId: string) => invoke<void>("delete_brand_logo", { logoId }),
+  openFolderInFinder: (path: string) => invoke<void>("open_folder_in_finder", { path }),
   aiSyncPortraitBatch: (sourcePortrait: PortraitParams, targetPhotoIds: string[]) =>
     invoke<number>("ai_sync_portrait_batch", { sourcePortrait, targetPhotoIds }),
   getLocalAiModelsStatus: () => invoke<LocalAiMemoryStatus>("get_local_ai_models_status"),
@@ -302,6 +317,14 @@ export const api = {
     const res = await open({
       multiple: false,
       filters: [{ name: "T-Photo Plugin SDK (.tplugin)", extensions: ["tplugin", "json"] }],
+    });
+    return typeof res === "string" ? res : null;
+  },
+
+  pickLogoFile: async (): Promise<string | null> => {
+    const res = await open({
+      multiple: false,
+      filters: [{ name: "Brand Logo Image (PNG / WebP / JPG)", extensions: ["png", "webp", "jpg", "jpeg"] }],
     });
     return typeof res === "string" ? res : null;
   },

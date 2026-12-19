@@ -3,6 +3,7 @@
 
 pub mod ai_ops;
 pub mod analysis;
+pub mod annotations;
 pub mod color;
 pub mod error;
 pub mod io;
@@ -23,6 +24,7 @@ pub use ai_ops::{
 pub use analysis::{
     analyze_image, color_match_lab, compute_auto_enhance, HistogramData, ImageAnalysis,
 };
+pub use annotations::{apply_annotations_buf, apply_logo_overlay_buf};
 pub use error::{EngineError, Result};
 pub use io::{
     encode_jpeg_data_url, export_image, export_image_f32, is_raw_photo_path,
@@ -33,10 +35,11 @@ pub use lut::{builtin_luts, generate_builtin_lut, resolve_lut, BuiltinLutInfo, L
 pub use macos_native::VisionFaceLandmarks;
 pub use merge::{merge_focus_stack, merge_hdr_exposure_fusion, stitch_panorama_horizontal};
 pub use params::{
-    BrushStroke, CameraCalibration, ColorGrading, ColorWheel, CropTransform, CurvePoint,
-    DetailParams, DevelopParams, EffectBlendMode, EffectLayer, EffectsParams, FilmLabParams,
-    HealSpot, HslAdjustments, HslChannels, LocalMask, MaskCombineOp, MaskShape,
-    OpticalLensBlurParams, PointColorSwatch, PortraitParams, ToneCurve,
+    AnnotationItem, AnnotationKind, BrushStroke, CameraCalibration, ColorGrading, ColorWheel,
+    CropTransform, CurvePoint, DetailParams, DevelopParams, EffectBlendMode, EffectLayer,
+    EffectsParams, FilmLabParams, HealSpot, HslAdjustments, HslChannels, LocalMask,
+    LogoOverlayParams, MaskCombineOp, MaskShape, OpticalLensBlurParams, PointColorSwatch,
+    PortraitParams, ToneCurve,
 };
 pub use pipeline::{
     apply_geometry, process_image, process_image_f32, resize_fit, upscale_2x_crisp,

@@ -1,6 +1,6 @@
-# T-Photo v3.0 — Native Rust Apple Silicon Pro Photo Studio
+# T-Photo v3.5 — Native Rust Apple Silicon Pro Photo Studio
 
-> **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `Apple Vision ANE`) with Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Reorderable Effect Stack, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), Vision-LLM 2-Pass Critique + T-Style Personal Color Learning, and a native 30-tool Rust MCP 2.0 Server.**
+> **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `CoreText` + `Apple Vision ANE`) with Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, Lightroom-Class Folder Batch Studio (Auto Straighten/Crop + Sample/Preset + Brand PNG Logo + Token Batch Rename), 3-Level Pyramid PatchMatch AI Object Removal & 64-Spot Smart Heal/Clone, Non-Destructive Visual Markup Studio (Arrows, Numbered Steps, Gaussian Blur, Mosaic, Shapes & Vietnamese UTF-8 CoreText), DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), and a native 30-tool Rust MCP 2.0 Server.**
 
 ---
 
@@ -19,19 +19,26 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 - **ICC Soft Proofing & Wide Gamut**: Real-time viewport gamut simulation (`sRGB`, `Display P3`, `Adobe RGB`, `CMYK Print`), **Out-of-Gamut magenta warning overlay**, and `display-p3` wide-gamut WebGL2 drawing buffer with HDR EDR headroom toggle.
 - **Pro Mac Ergonomics**: `⌘⇧P` fuzzy **Command Palette** (45+ studio & preset actions), **Solo-Mode Inspector Accordion**, **Instant VI / EN Language Switch**, macOS **Trackpad Pinch-to-Zoom & 2-Finger / `Shift+Wheel` Fine Straighten**, 1:1/2:1/4:1 Tiled Loupe, Compare 2-Photo 1:1 Synced Zoom/Pan, Survey View, and **9-Format Export Modal** (JPEG, PNG 8/16-bit, WebP, TIFF 8/16-bit, HEIC, AVIF, HDR JPEG) with ICC profile selection, resize, and watermark.
 
-### 3. Apple Silicon Local AI Studio (`< 1.5 GB` Peak RAM, 100% Commercial-Safe)
+### 3. Pro Retouching (3-Level Pyramid Inpaint & 64-Spot Smart Heal), Visual Markup, Brand Logo & Lightroom Batch Folder Studio
+- **Lightroom-Class Folder Batch Pipeline Studio (`⌘⇧B`)**: Select an entire local folder or catalog selection, optionally open any file as a sample to develop & save as a reusable preset, run per-photo **AI Auto Straighten & Saliency Aspect Auto-Crop** (`Original`, `16:9`, `3:2`, `4:3`, `4:5`, `1:1`, `9:16`), apply sample edits or any of 152+ presets (0–200%) + optional AI Auto Enhance + saved **Brand PNG Logo**, **batch rename** with Lightroom tokens (`{prefix}`, `{name}`, `{seq:03}`, `{seq:04}`, `{date}`, `{folder}`, `{preset}`, find/replace, case) + live preview table, and parallel Rayon 32-bit ICC export with live progress & Finder reveal.
+- **3-Level Pyramid PatchMatch AI Object Removal**: 2px clean-donor dilation, 3-level coarse-to-fine Gaussian pyramid, bidirectional PatchMatch with 4× edge weighting + sharp coherence voting, and 24-pass Jacobi harmonic Poisson boundary blending — running in-place at ROI resolution with **Auto-Remove on release** and instant **Restore Original** safety.
+- **64-Spot Smart Heal & Clone Brush (`H`)**: Bit-exact 8-tap perimeter ring luminance/chrominance matching in both Rust CPU and WebGL2 GPU, continuous freehand brush stroke dragging, automatic 36-candidate **Smart Auto-Donor Search**, `Option+Click` explicit donor anchor sampling, opacity control, live brush ring cursor, and `[` / `]` brush resize hotkeys.
+- **Non-Destructive Visual Markup Studio (`A`)**: Interactive **Arrows** (single/double), **Auto-Numbered Step Badges (`1, 2, 3...`)**, **Live 60fps Gaussian Blur & Mosaic Privacy Boxes**, **Rectangles / Highlighters**, **Ellipses**, **Lines**, and **Vietnamese UTF-8 Text Labels** rendered natively via macOS **CoreText** at full export resolution.
+- **Brand Image Logo Library (`L`)**: Persistent saved PNG/WebP/JPG logos, direct viewport drag & scale or 9 quick anchor presets + diagonal **Tile** watermark mode, opacity, rotation, and 4 blend modes (`normal`, `multiply`, `screen`, `soft_light`) across both Develop and Folder Batch Studio.
+
+### 4. Apple Silicon Local AI Studio (`< 1.5 GB` Peak RAM, 100% Commercial-Safe)
 - **Apple Vision ANE Pixel-Accurate Masking**: Hardware-accelerated Subject, Person, Background, Sky, and Face masks stored compactly with **PackBits RLE**, refined via **Guided-Filter Alpha Matting**, inspected with **Ruby Mask Overlay (`O`)**, edited with **Freehand Mask Brush (`B`)**, and combined via `Add` / `Subtract` / `Intersect` boolean operations.
 - **Evoto-Class AI Portrait Studio**: 2-Band Frequency Separation skin/blemish retouching, eye brighten, teeth whitening, face sculpt, and 1-click ANE Batch Sync across portraits.
 - **Full-Res AI Retouching & Optics**: Optical AI Lens Blur (depth-aware bokeh), full-resolution Multi-Band **PatchMatch AI Object Removal**, Smart 10-bit Deband, and AI Auto Straighten & Horizon Crop.
 - **Strict Commercial-Safe RAM Governor**: Curated local AI model catalog enforces `MAX_AI_RAM_BUDGET_MB = 1400` (`< 1.5 GB`) and strictly excludes non-commercial weights.
 
-### 4. Agentic AI, T-Style Personal Color Learning & Lightroom Migration
+### 5. Agentic AI, T-Style Personal Color Learning & Lightroom Migration
 - **Multimodal Vision-LLM 2-Pass Self-Critique**: Sends a live rendered preview to a Vision-capable LLM (auto-discovered local `agy-forge`, Ollama, or OpenAI-compatible bridge), diagnoses exposure/color/skin flaws, applies non-destructive edits, and verifies via a second visual pass.
 - **T-Style Personal Color Learning (`crates/tphoto-ai/src/tstyle.rs`)**: Local **Ridge Regression** trained privately on your own edited photos (`style_profiles` in SQLite) to learn your signature tonal/color response while preserving per-photo crops and masks — plus non-destructive `match_look_nondestructive` reference look transfer.
 - **AI Smart Culling (`crates/tphoto-ai/src/cull.rs`)**: Apple Vision ANE Eye Sharpness & Blink detection combined with perceptual **dHash Burst Grouping** to surface the sharpest keeper in every burst.
 - **Lightroom Classic `.lrcat` Importer**: Read-only SQLite importer (`crates/tphoto-ai/src/lrcat.rs`) reading star ratings, pick/reject flags, color labels, and Lua develop settings directly from existing `.lrcat` catalogs.
 
-### 5. Computational Merge, Live Tethering, WebMIDI & Open `.tplugin` SDK v1.0
+### 6. Computational Merge, Live Tethering, WebMIDI & Open `.tplugin` SDK v1.0
 - **Parallel Rayon Computational Photography (`crates/tphoto-engine/src/merge.rs`)**:
   - **HDR Exposure Fusion** (Mertens contrast/saturation/well-exposedness weighting)
   - **Focus Stacking** (Laplacian sharpness map selection)
@@ -40,7 +47,7 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 - **Hardware MIDI Controller (`src/engine/midiController.ts`)**: Native **WebMIDI** support for Loupedeck / MIDI2LR / Behringer X-Touch controllers with CC 1–9 Develop knob bindings, live **MIDI Learn**, and Note C3–F3 Undo/Redo/Pick/Reject triggers.
 - **152 Built-in Presets + 24 Built-in Plugins + Open `.tplugin` SDK v1.0 (`crates/tphoto-plugins/src/sdk.rs`)**: Zero proprietary third-party files committed to git; 1-click import/export of `.xmp`, `.lrtemplate`, `.cube`, `.3dl`, `.look`, and open `.tplugin` JSON plugin bundles with custom sliders, Film Lab params, and Effect Stack layers.
 
-### 6. Native 30-Tool Rust MCP 2.0 Server (`t-photo-mcp`) & Hardened Live Bridge
+### 7. Native 30-Tool Rust MCP 2.0 Server (`t-photo-mcp`) & Hardened Live Bridge
 - **Bearer-Authenticated Live Bridge (`127.0.0.1:37421`)**: Enforces per-install `bridge.token` Bearer authentication (`401` on missing/invalid token), strict `Host`/`Origin` validation, and a `4 MB` payload cap.
 - **30 MCP 2.0 Tools** (JSON-RPC 2.0 over stdio, including native MCP `image` content blocks so AI agents visually inspect edits):
   - **Core Develop & Presets (14):** `list_presets`, `list_plugins`, `analyze_image`, `apply_preset`, `apply_plugin`, `develop_image`, `ai_auto_enhance`, `ai_edit_by_prompt`, `import_xmp_preset`, `export_xmp_preset`, `export_cube_lut`, `batch_process`, `color_match`, `studio_live_command`
@@ -62,7 +69,7 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 ## Build, Verification & Apple Silicon (`arm64`) Installation
 
 ```bash
-# 1. Verify formatting, strict Clippy lints, frontend build & all 51 workspace tests (incl. 21 Chrome WebGL2 parity cases)
+# 1. Verify formatting, strict Clippy lints, frontend build & all 55 workspace tests (incl. 21 Chrome WebGL2 parity cases)
 pnpm install
 pnpm run build
 cargo fmt --all -- --check

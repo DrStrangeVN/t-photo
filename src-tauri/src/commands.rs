@@ -28,7 +28,7 @@ use tphoto_engine::{
     detect_horizon_and_smart_crop, encode_jpeg_data_url, export_image, export_image_f32,
     generate_vision_raster_mask, inpaint_object_removal, is_supported_photo_path, load_image,
     load_image_f32, merge_focus_stack, merge_hdr_exposure_fusion, probe_image_dimensions,
-    process_image, process_image_f32, rasterize_brush_strokes, read_exif, resize_fit, resolve_lut,
+    process_image, process_image_f32, read_exif, resize_fit, resolve_lut,
     stitch_panorama_horizontal, AutoGeometrySuggestion, BrushStroke, BuiltinLutInfo, DevelopParams,
     ExportColorSpace, ExportFormat, ExportOptions, FaceStudioAnalysis, ImageAnalysis, LocalMask,
     Lut3D, MaskCombineOp, PortraitParams,
@@ -481,18 +481,23 @@ pub fn compute_photo_auto_enhance(
 }
 
 #[tauri::command]
-pub fn list_all_presets(state: State<'_, Arc<AppState>>) -> Result<Vec<PhotoPreset>, String> {
-    let db = state.db.lock().map_err(|e| e.to_string())?;
-    let favs: HashSet<String> = db.list_favorite_preset_ids()?.into_iter().collect();
-    let mut all = builtin_presets();
-    let user_presets = db.list_user_presets()?;
-    all.extend(user_presets);
-    for p in &mut all {
-        if favs.contains(&p.id) {
-            p.favorite = true;
+pub async fn list_all_presets(state: State<'_, Arc<AppState>>) -> Result<Vec<PhotoPreset>, String> {
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let db = app_state.db.lock().map_err(|e| e.to_string())?;
+        let favs: HashSet<String> = db.list_favorite_preset_ids()?.into_iter().collect();
+        let mut all = builtin_presets();
+        let user_presets = db.list_user_presets()?;
+        all.extend(user_presets);
+        for p in &mut all {
+            if favs.contains(&p.id) {
+                p.favorite = true;
+            }
         }
-    }
-    Ok(all)
+        Ok(all)
+    })
+    .await
+    .map_err(|e| format!("Preset loader failed: {e}"))?
 }
 
 #[tauri::command]
@@ -564,22 +569,29 @@ pub fn import_preset_files(
 }
 
 #[tauri::command]
-pub fn list_local_luts() -> Vec<LocalLutFile> {
-    scan_local_luts_only().0
+pub async fn list_local_luts() -> Result<Vec<LocalLutFile>, String> {
+    tauri::async_runtime::spawn_blocking(|| scan_local_luts_only().0)
+        .await
+        .map_err(|e| format!("Local LUT scan failed: {e}"))
 }
 
 #[tauri::command]
-pub fn scan_and_import_local_adobe(
+pub async fn scan_and_import_local_adobe(
     import_into_catalog: bool,
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalAdobeScanResult, String> {
-    let scan = scan_local_adobe_assets(1200);
-    if import_into_catalog {
-        let db = state.db.lock().map_err(|e| e.to_string())?;
-        let _ = db.save_user_presets_batch(&scan.presets);
-        let _ = db.set_meta("adobe_auto_imported", "1");
-    }
-    Ok(scan)
+    let app_state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let scan = scan_local_adobe_assets(1200);
+        if import_into_catalog {
+            let db = app_state.db.lock().map_err(|e| e.to_string())?;
+            let _ = db.save_user_presets_batch(&scan.presets);
+            let _ = db.set_meta("adobe_auto_imported", "1");
+        }
+        Ok(scan)
+    })
+    .await
+    .map_err(|e| format!("Adobe scan task failed: {e}"))?
 }
 
 /// First-boot background importer: discovers installed Adobe Lightroom XMP presets & Photoshop/ON1 LUTs
@@ -1670,12 +1682,14 @@ pub fn ai_analyze_portrait_faces(
     Ok(analyze_faces_and_parts(&cropped, 512))
 }
 
-/// Multi-Band Seamless PatchMatch AI Object Removal on painted brush strokes.
-/// Saves a full-resolution lossless derivative in App Support and adds it non-destructively to the catalog.
+/// 3-Level Multi-Scale Pyramid PatchMatch + Harmonic Poisson Seamless AI Object Removal.
+/// Rasterizes strokes directly at ROI resolution (zero stair-stepping) and updates in-place
+/// while archiving the original source path in SQLite meta so users can restore untouched pixels anytime.
 #[tauri::command]
 pub fn ai_remove_object_brush(
     photo_id: String,
     strokes: Vec<BrushStroke>,
+    in_place: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<CatalogPhoto, String> {
     if strokes.is_empty() {
@@ -1696,30 +1710,28 @@ pub fn ai_remove_object_brush(
     let h = working.height();
     let aspect = w as f32 / h.max(1) as f32;
 
-    // Rasterize strokes into a compact mask, find ROI bounding box, and run localized PatchMatch fast
-    let mask_small = rasterize_brush_strokes(&strokes, 512, 512, aspect);
+    // Find tight stroke bounding box directly from stroke points + radius (exact, no 512px quantization!)
     let (mut min_nx, mut max_nx) = (1.0f32, 0.0f32);
     let (mut min_ny, mut max_ny) = (1.0f32, 0.0f32);
     let mut any_painted = false;
-    for my in 0..512u32 {
-        for mx in 0..512u32 {
-            if mask_small[(my * 512 + mx) as usize] > 32 {
-                let nx = mx as f32 / 512.0;
-                let ny = my as f32 / 512.0;
-                min_nx = min_nx.min(nx);
-                max_nx = max_nx.max(nx);
-                min_ny = min_ny.min(ny);
-                max_ny = max_ny.max(ny);
-                any_painted = true;
-            }
+    for st in &strokes {
+        let rx = (st.radius / aspect.max(0.25)) * 1.35;
+        let ry = st.radius * 1.35;
+        for &[px, py] in &st.points {
+            min_nx = min_nx.min((px - rx).clamp(0.0, 1.0));
+            max_nx = max_nx.max((px + rx).clamp(0.0, 1.0));
+            min_ny = min_ny.min((py - ry).clamp(0.0, 1.0));
+            max_ny = max_ny.max((py + ry).clamp(0.0, 1.0));
+            any_painted = true;
         }
     }
-    if !any_painted {
+    if !any_painted || max_nx <= min_nx || max_ny <= min_ny {
         return Err("Brush mask is empty.".to_string());
     }
 
-    let pad_x = ((max_nx - min_nx) * 0.85).max(0.14);
-    let pad_y = ((max_ny - min_ny) * 0.85).max(0.14);
+    // Generous clean donor context around the object (1.25x span, at least 18% of image)
+    let pad_x = ((max_nx - min_nx) * 1.25).max(0.18);
+    let pad_y = ((max_ny - min_ny) * 1.25).max(0.18);
     let rx0 =
         (((min_nx - pad_x).clamp(0.0, 1.0) * w as f32).floor() as u32).min(w.saturating_sub(1));
     let ry0 =
@@ -1730,19 +1742,59 @@ pub fn ai_remove_object_brush(
     let rh = ry1 - ry0;
 
     let roi_img = image::imageops::crop_imm(&working, rx0, ry0, rw, rh).to_image();
-    // Cap PatchMatch internal working edge at 768px for crisp < 1s synthesis on large 40MP files
-    let work_roi = resize_fit(&roi_img, 768);
+    // Up to 896px internal working ROI for crisp detail with fast 3-level pyramid solve
+    let work_roi = resize_fit(&roi_img, 896);
     let ww = work_roi.width();
     let wh = work_roi.height();
+
+    // Rasterize brush strokes DIRECTLY into ROI coordinates so mask edges are razor-accurate
     let mut roi_mask = vec![0u8; (ww as usize) * (wh as usize)];
-    for y in 0..wh {
-        let ny = (ry0 as f32 + (y as f32 + 0.5) * (rh as f32 / wh.max(1) as f32)) / h.max(1) as f32;
-        let smy = ((ny * 511.0).round() as u32).min(511);
-        for x in 0..ww {
-            let nx =
-                (rx0 as f32 + (x as f32 + 0.5) * (rw as f32 / ww.max(1) as f32)) / w.max(1) as f32;
-            let smx = ((nx * 511.0).round() as u32).min(511);
-            roi_mask[(y * ww + x) as usize] = mask_small[(smy * 512 + smx) as usize];
+    for st in &strokes {
+        if st.points.is_empty() {
+            continue;
+        }
+        let rad = st.radius.clamp(0.004, 0.25);
+        for y in 0..wh {
+            let ny =
+                (ry0 as f32 + (y as f32 + 0.5) * (rh as f32 / wh.max(1) as f32)) / h.max(1) as f32;
+            for x in 0..ww {
+                let nx = (rx0 as f32 + (x as f32 + 0.5) * (rw as f32 / ww.max(1) as f32))
+                    / w.max(1) as f32;
+                let mut min_d = f32::MAX;
+                if st.points.len() == 1 {
+                    let dx = (nx - st.points[0][0]) * aspect;
+                    let dy = ny - st.points[0][1];
+                    min_d = (dx * dx + dy * dy).sqrt();
+                } else {
+                    for seg in st.points.windows(2) {
+                        let ax = seg[0][0] * aspect;
+                        let ay = seg[0][1];
+                        let bx = seg[1][0] * aspect;
+                        let by = seg[1][1];
+                        let px = nx * aspect;
+                        let py = ny;
+                        let abx = bx - ax;
+                        let aby = by - ay;
+                        let len2 = (abx * abx + aby * aby).max(1e-8);
+                        let t = (((px - ax) * abx + (py - ay) * aby) / len2).clamp(0.0, 1.0);
+                        let dx = px - (ax + abx * t);
+                        let dy = py - (ay + aby * t);
+                        min_d = min_d.min((dx * dx + dy * dy).sqrt());
+                    }
+                }
+                if min_d <= rad * 1.05 {
+                    let norm = min_d / rad.max(1e-4);
+                    let v = if norm <= 0.85 {
+                        255u8
+                    } else {
+                        ((1.0 - (norm - 0.85) / 0.20).clamp(0.0, 1.0) * 255.0).round() as u8
+                    };
+                    let slot = &mut roi_mask[(y * ww + x) as usize];
+                    if v > *slot {
+                        *slot = v;
+                    }
+                }
+            }
         }
     }
 
@@ -1758,14 +1810,16 @@ pub fn ai_remove_object_brush(
         inpainted_small
     };
 
-    // Composite only painted pixels back onto full-res working image
+    // Composite seamlessly onto full-res working image using dilated smooth ROI alpha
     for y in 0..rh {
-        let ny = (ry0 + y) as f32 / h.max(1) as f32;
-        let smy = ((ny * 511.0).round() as u32).min(511);
+        let sy = ((y as f32 / rh.max(1) as f32) * (wh.saturating_sub(1)) as f32)
+            .round()
+            .clamp(0.0, (wh.saturating_sub(1)) as f32) as u32;
         for x in 0..rw {
-            let nx = (rx0 + x) as f32 / w.max(1) as f32;
-            let smx = ((nx * 511.0).round() as u32).min(511);
-            let a = mask_small[(smy * 512 + smx) as usize] as f32 / 255.0;
+            let sx = ((x as f32 / rw.max(1) as f32) * (ww.saturating_sub(1)) as f32)
+                .round()
+                .clamp(0.0, (ww.saturating_sub(1)) as f32) as u32;
+            let a = roi_mask[(sy * ww + sx) as usize] as f32 / 255.0;
             if a <= 0.01 {
                 continue;
             }
@@ -1800,8 +1854,34 @@ pub fn ai_remove_object_brush(
     ));
     working.save(&out_path).map_err(|e| e.to_string())?;
 
+    if in_place.unwrap_or(true) {
+        let mut preserved = photo.develop.clone();
+        preserved.crop = Default::default();
+        let new_path_str = out_path.display().to_string();
+        {
+            let db = state.db.lock().map_err(|e| e.to_string())?;
+            let orig_key = format!("orig_path:{}", photo.id);
+            if db.get_meta(&orig_key)?.is_none() {
+                let _ = db.set_meta(&orig_key, &photo.path);
+            }
+            db.update_photo_path(&photo.id, &new_path_str, w, h)?;
+            db.update_develop(&photo.id, &preserved)?;
+        }
+        // Evict stale memory & disk preview/thumb caches so Viewport refreshes immediately!
+        if let Ok(mut cache) = state.preview_cache.lock() {
+            cache.remove_matching(&photo.id);
+        }
+        let _ = fs::remove_file(disk_cache_file(&state, "thumbs", &photo.id));
+        let updated = state
+            .db
+            .lock()
+            .map_err(|e| e.to_string())?
+            .get_photo(&photo.id)?
+            .ok_or_else(|| "Failed to reload updated photo".to_string())?;
+        return Ok(updated);
+    }
+
     let mut imported = import_single_path(&state, &out_path)?;
-    // Preserve non-crop develop look onto clean derivative
     let mut preserved = photo.develop.clone();
     preserved.crop = Default::default();
     imported.develop = preserved.clone();
@@ -1811,6 +1891,39 @@ pub fn ai_remove_object_brush(
         let _ = db.update_develop(&imported.id, &preserved);
     }
     Ok(imported)
+}
+
+/// Restore a photo's original untouched file path after in-place AI Object Removal.
+#[tauri::command]
+pub fn restore_photo_original_source(
+    photo_id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<CatalogPhoto, String> {
+    let orig_path = {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.get_meta(&format!("orig_path:{photo_id}"))?
+    }
+    .ok_or_else(|| "Ảnh này chưa có bản sao gốc trước khi xoá vật thể.".to_string())?;
+
+    let disk = Path::new(resolve_disk_path(&orig_path));
+    if !disk.exists() {
+        return Err(format!("Không tìm thấy file gốc: {orig_path}"));
+    }
+    let (w, h) = probe_image_dimensions(disk).unwrap_or((1200, 800));
+    {
+        let db = state.db.lock().map_err(|e| e.to_string())?;
+        db.update_photo_path(&photo_id, &orig_path, w, h)?;
+    }
+    if let Ok(mut cache) = state.preview_cache.lock() {
+        cache.remove_matching(&photo_id);
+    }
+    let _ = fs::remove_file(disk_cache_file(&state, "thumbs", &photo_id));
+    state
+        .db
+        .lock()
+        .map_err(|e| e.to_string())?
+        .get_photo(&photo_id)?
+        .ok_or_else(|| "Photo not found".to_string())
 }
 
 /// 1-click Batch Sync Portrait across selected photos — automatically re-detecting each photo's face boxes via Apple Vision ANE!

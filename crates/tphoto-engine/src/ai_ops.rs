@@ -494,44 +494,103 @@ pub fn apply_optical_lens_blur_buf(
     });
 }
 
-/// Multi-Band Seamless PatchMatch Object Removal (removes objects under an R8 mask > 127).
-/// Uses randomized 7x7 PatchMatch Nearest-Neighbor Field search outside the masked region
-/// plus feathered seamless luminance/color blending at boundaries.
-pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
-    let w = img.width() as usize;
-    let h = img.height() as usize;
-    if w < 12 || h < 12 || mask_r8.len() != w * h {
-        return img.clone();
+fn downsample_rgb_half(src: &[[f32; 3]], w: usize, h: usize) -> (Vec<[f32; 3]>, usize, usize) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![[0.0f32; 3]; nw * nh];
+    for y in 0..nh {
+        let sy0 = (y * 2).min(h - 1);
+        let sy1 = (sy0 + 1).min(h - 1);
+        for x in 0..nw {
+            let sx0 = (x * 2).min(w - 1);
+            let sx1 = (sx0 + 1).min(w - 1);
+            let a = src[sy0 * w + sx0];
+            let b = src[sy0 * w + sx1];
+            let c = src[sy1 * w + sx0];
+            let d = src[sy1 * w + sx1];
+            dst[y * nw + x] = [
+                0.25 * (a[0] + b[0] + c[0] + d[0]),
+                0.25 * (a[1] + b[1] + c[1] + d[1]),
+                0.25 * (a[2] + b[2] + c[2] + d[2]),
+            ];
+        }
     }
+    (dst, nw, nh)
+}
 
-    let is_hole: Vec<bool> = mask_r8.iter().map(|&v| v > 96).collect();
-    if !is_hole.iter().any(|&b| b) {
-        return img.clone();
+fn downsample_hole_half(hole: &[bool], w: usize, h: usize) -> (Vec<bool>, usize, usize) {
+    let nw = (w / 2).max(1);
+    let nh = (h / 2).max(1);
+    let mut dst = vec![false; nw * nh];
+    for y in 0..nh {
+        let sy0 = (y * 2).min(h - 1);
+        let sy1 = (sy0 + 1).min(h - 1);
+        for x in 0..nw {
+            let sx0 = (x * 2).min(w - 1);
+            let sx1 = (sx0 + 1).min(w - 1);
+            dst[y * nw + x] = hole[sy0 * w + sx0]
+                || hole[sy0 * w + sx1]
+                || hole[sy1 * w + sx0]
+                || hole[sy1 * w + sx1];
+        }
     }
+    (dst, nw, nh)
+}
 
-    let mut work: Vec<[f32; 3]> = img
-        .pixels()
-        .map(|p| {
-            [
-                p.0[0] as f32 / 255.0,
-                p.0[1] as f32 / 255.0,
-                p.0[2] as f32 / 255.0,
-            ]
-        })
-        .collect();
+fn dilate_hole(hole: &[bool], w: usize, h: usize, radius: i32) -> Vec<bool> {
+    if radius <= 0 {
+        return hole.to_vec();
+    }
+    let mut out = hole.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            if !hole[y * w + x] {
+                continue;
+            }
+            for dy in -radius..=radius {
+                let ny = y as i32 + dy;
+                if ny < 0 || ny >= h as i32 {
+                    continue;
+                }
+                for dx in -radius..=radius {
+                    let nx = x as i32 + dx;
+                    if nx >= 0 && nx < w as i32 {
+                        out[ny as usize * w + nx as usize] = true;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
 
-    // Build list of valid donor coordinates with a 3px clean margin from the hole
-    let half = 3i32;
+type NnfGrid = (Vec<(usize, usize)>, usize, usize);
+type NnfGridRef<'a> = (&'a [(usize, usize)], usize, usize);
+
+/// Single pyramid level of Multi-Scale PatchMatch + Sharp Coherence Voting.
+#[allow(clippy::too_many_arguments)]
+fn patchmatch_level(
+    work: &mut [[f32; 3]],
+    is_hole: &[bool],
+    w: usize,
+    h: usize,
+    half: i32,
+    iters: usize,
+    init_nnf: Option<NnfGridRef<'_>>,
+) -> Vec<(usize, usize)> {
+    // Valid donors must keep a clean margin (`half + 1`) outside the hole so zero object halo leaks in
+    let margin = half + 1;
     let mut valid_source = vec![false; w * h];
     let mut donor_coords: Vec<(usize, usize)> = Vec::new();
-    for y in (half as usize)..(h - half as usize) {
-        for x in (half as usize)..(w - half as usize) {
+    for y in (margin as usize)..h.saturating_sub(margin as usize) {
+        for x in (margin as usize)..w.saturating_sub(margin as usize) {
             let mut clean = true;
-            'check: for dy in -half..=half {
-                for dx in -half..=half {
-                    if is_hole[((y as i32 + dy) as usize) * w + ((x as i32 + dx) as usize)] {
+            'chk: for dy in -margin..=margin {
+                let row = ((y as i32 + dy) as usize) * w;
+                for dx in -margin..=margin {
+                    if is_hole[row + ((x as i32 + dx) as usize)] {
                         clean = false;
-                        break 'check;
+                        break 'chk;
                     }
                 }
             }
@@ -542,31 +601,72 @@ pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
         }
     }
     if donor_coords.is_empty() {
-        return img.clone();
+        // Fallback: allow any non-hole pixel with smaller margin
+        for y in (half as usize)..h.saturating_sub(half as usize) {
+            for x in (half as usize)..w.saturating_sub(half as usize) {
+                if !is_hole[y * w + x] {
+                    valid_source[y * w + x] = true;
+                    donor_coords.push((x, y));
+                }
+            }
+        }
+    }
+    if donor_coords.is_empty() {
+        return vec![(0, 0); w * h];
     }
 
-    // Step 1: Fast multi-pass onion-peel initialization of hole pixels from boundary outward
-    let mut filled: Vec<bool> = is_hole.iter().map(|&b| !b).collect();
-    let max_iters = ((w.max(h)) / 2).min(120);
-    for _ in 0..max_iters {
-        let mut updates: Vec<(usize, [f32; 3])> = Vec::new();
-        for y in 0..h {
-            for x in 0..w {
+    let hole_pixels: Vec<(usize, usize)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_hole[y * w + x])
+        .collect();
+    if hole_pixels.is_empty() {
+        return vec![(0, 0); w * h];
+    }
+
+    // Initialize hole pixels either from coarse-level upsampled NNF (macro structure!) or structure-guided directional boundary fill
+    let mut nnf: Vec<(usize, usize)> = vec![donor_coords[0]; w * h];
+    if let Some((prev_nnf, pw, ph)) = init_nnf {
+        for &(x, y) in &hole_pixels {
+            let px = (x / 2).min(pw - 1);
+            let py = (y / 2).min(ph - 1);
+            let (psx, psy) = prev_nnf[py * pw + px];
+            let sx =
+                ((psx * 2) + (x & 1)).clamp(half as usize, w.saturating_sub(half as usize + 1));
+            let sy =
+                ((psy * 2) + (y & 1)).clamp(half as usize, h.saturating_sub(half as usize + 1));
+            if valid_source[sy * w + sx] {
+                nnf[y * w + x] = (sx, sy);
+                work[y * w + x] = work[sy * w + sx];
+            } else {
+                let pick = ((hash_f32(x, y, 19) * donor_coords.len() as f32) as usize)
+                    .min(donor_coords.len() - 1);
+                let (dx, dy) = donor_coords[pick];
+                nnf[y * w + x] = (dx, dy);
+                work[y * w + x] = work[dy * w + dx];
+            }
+        }
+    } else {
+        // Coarsest level: directional boundary-inward onion fill weighted by distance so gradients continue cleanly
+        let mut filled: Vec<bool> = is_hole.iter().map(|&b| !b).collect();
+        let max_passes = ((w.max(h)) / 2).min(160);
+        for _ in 0..max_passes {
+            let mut updates: Vec<(usize, [f32; 3])> = Vec::new();
+            for &(x, y) in &hole_pixels {
                 let idx = y * w + x;
                 if filled[idx] {
                     continue;
                 }
                 let mut acc = [0.0f32; 3];
-                let mut cnt = 0.0f32;
-                for (dx, dy) in [
-                    (-1i32, 0),
-                    (1, 0),
-                    (0, -1),
-                    (0, 1),
-                    (-1, -1),
-                    (1, 1),
-                    (-1, 1),
-                    (1, -1),
+                let mut wsum = 0.0f32;
+                for (dx, dy, wt) in [
+                    (-1i32, 0i32, 1.4f32),
+                    (1, 0, 1.4),
+                    (0, -1, 1.4),
+                    (0, 1, 1.4),
+                    (-1, -1, 0.8),
+                    (1, 1, 0.8),
+                    (-1, 1, 0.8),
+                    (1, -1, 0.8),
                 ] {
                     let nx = x as i32 + dx;
                     let ny = y as i32 + dy;
@@ -574,87 +674,94 @@ pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
                         let nidx = ny as usize * w + nx as usize;
                         if filled[nidx] {
                             let p = work[nidx];
-                            acc[0] += p[0];
-                            acc[1] += p[1];
-                            acc[2] += p[2];
-                            cnt += 1.0;
+                            acc[0] += p[0] * wt;
+                            acc[1] += p[1] * wt;
+                            acc[2] += p[2] * wt;
+                            wsum += wt;
                         }
                     }
                 }
-                if cnt > 0.0 {
-                    updates.push((idx, [acc[0] / cnt, acc[1] / cnt, acc[2] / cnt]));
+                if wsum > 0.0 {
+                    updates.push((idx, [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum]));
                 }
             }
+            if updates.is_empty() {
+                break;
+            }
+            for (idx, val) in updates {
+                work[idx] = val;
+                filled[idx] = true;
+            }
         }
-        if updates.is_empty() {
-            break;
-        }
-        for (idx, val) in updates {
-            work[idx] = val;
-            filled[idx] = true;
+        // Assign spatially-near valid donors initially so PatchMatch starts from coherent local texture
+        for (k, &(x, y)) in hole_pixels.iter().enumerate() {
+            let pick = ((hash_f32(x, y, 13 + k as u32) * donor_coords.len() as f32) as usize)
+                .min(donor_coords.len() - 1);
+            nnf[y * w + x] = donor_coords[pick];
         }
     }
-
-    // Step 2: Randomized PatchMatch NNF (5 iterations of propagation + shrinking-radius search)
-    let hole_pixels: Vec<(usize, usize)> = (0..h)
-        .flat_map(|y| (0..w).map(move |x| (x, y)))
-        .filter(|&(x, y)| is_hole[y * w + x])
-        .collect();
-
-    let mut nnf: Vec<(usize, usize)> = vec![donor_coords[0]; w * h];
-    let mut nnf_dist: Vec<f32> = vec![f32::MAX; w * h];
 
     let patch_cost = |tx: usize, ty: usize, sx: usize, sy: usize, img_buf: &[[f32; 3]]| -> f32 {
         let mut err = 0.0f32;
         for dy in -half..=half {
             let y1 = (ty as i32 + dy).clamp(0, h as i32 - 1) as usize;
             let y2 = (sy as i32 + dy).clamp(0, h as i32 - 1) as usize;
+            let r1 = y1 * w;
+            let r2 = y2 * w;
             for dx in -half..=half {
                 let x1 = (tx as i32 + dx).clamp(0, w as i32 - 1) as usize;
                 let x2 = (sx as i32 + dx).clamp(0, w as i32 - 1) as usize;
-                let a = img_buf[y1 * w + x1];
-                let b = img_buf[y2 * w + x2];
+                let a = img_buf[r1 + x1];
+                let b = img_buf[r2 + x2];
                 let dr = a[0] - b[0];
                 let dg = a[1] - b[1];
                 let db = a[2] - b[2];
-                // Weight known boundary pixels 2.5x higher so structure continues cleanly across edges
-                let wt = if is_hole[y1 * w + x1] { 1.0 } else { 2.5 };
+                // Known boundary pixels carry 4.0x weight so lines/edges lock cleanly across hole contour
+                let wt = if is_hole[r1 + x1] { 1.0 } else { 4.0 };
                 err += (dr * dr + dg * dg + db * db) * wt;
             }
         }
-        err
+        // Mild spatial proximity preference prevents jumping to distant unrelated textures on equal cost
+        let dist_pen = ((tx as f32 - sx as f32).powi(2) + (ty as f32 - sy as f32).powi(2))
+            / ((w.max(h) as f32).powi(2).max(1.0));
+        err + dist_pen * 0.018
     };
 
-    // Random initial NNF assignment
-    for (k, &(x, y)) in hole_pixels.iter().enumerate() {
-        let pick = ((hash_f32(x, y, 7 + k as u32) * donor_coords.len() as f32) as usize)
-            .min(donor_coords.len() - 1);
-        let (sx, sy) = donor_coords[pick];
-        nnf[y * w + x] = (sx, sy);
-        nnf_dist[y * w + x] = patch_cost(x, y, sx, sy, &work);
+    let mut nnf_dist: Vec<f32> = vec![f32::MAX; w * h];
+    for &(x, y) in &hole_pixels {
+        let (sx, sy) = nnf[y * w + x];
+        nnf_dist[y * w + x] = patch_cost(x, y, sx, sy, work);
     }
 
-    let search_rad_init = (w.max(h) / 3).max(8) as i32;
-    for iter in 0..4usize {
+    let search_rad_init = (w.max(h) / 2).max(12) as i32;
+    for iter in 0..iters {
         let forward = iter.is_multiple_of(2);
         let iter_order: Box<dyn Iterator<Item = &(usize, usize)>> = if forward {
             Box::new(hole_pixels.iter())
         } else {
             Box::new(hole_pixels.iter().rev())
         };
+
         for &(x, y) in iter_order {
             let idx = y * w + x;
             let mut best = nnf[idx];
             let mut best_d = nnf_dist[idx];
 
-            // Neighbor propagation
+            // Bidirectional neighbor propagation (+ 2-step leap for faster coherence across large holes)
             let neighbors = if forward {
                 [
                     (x.wrapping_sub(1), y, 1i32, 0i32),
                     (x, y.wrapping_sub(1), 0, 1),
+                    (x.wrapping_sub(2), y, 2, 0),
+                    (x, y.wrapping_sub(2), 0, 2),
                 ]
             } else {
-                [(x + 1, y, -1, 0), (x, y + 1, 0, -1)]
+                [
+                    (x + 1, y, -1, 0),
+                    (x, y + 1, 0, -1),
+                    (x + 2, y, -2, 0),
+                    (x, y + 2, 0, -2),
+                ]
             };
             for (nx, ny, ox, oy) in neighbors {
                 if nx < w && ny < h && is_hole[ny * w + nx] {
@@ -664,7 +771,7 @@ pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
                     if cx >= half && cx < w as i32 - half && cy >= half && cy < h as i32 - half {
                         let (cxu, cyu) = (cx as usize, cy as usize);
                         if valid_source[cyu * w + cxu] {
-                            let d = patch_cost(x, y, cxu, cyu, &work);
+                            let d = patch_cost(x, y, cxu, cyu, work);
                             if d < best_d {
                                 best_d = d;
                                 best = (cxu, cyu);
@@ -674,20 +781,22 @@ pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
                 }
             }
 
-            // Shrinking-radius random search
+            // Exponentially shrinking random search around current best match
             let mut rad = search_rad_init;
             let mut step = 0u32;
             while rad >= 2 {
                 let rx = best.0 as i32
-                    + ((hash_f32(x, y, (iter as u32) * 31 + step * 7 + 1) * 2.0 - 1.0) * rad as f32)
+                    + ((hash_f32(x, y, (iter as u32) * 37 + step * 11 + 1) * 2.0 - 1.0)
+                        * rad as f32)
                         .round() as i32;
                 let ry = best.1 as i32
-                    + ((hash_f32(x, y, (iter as u32) * 31 + step * 7 + 3) * 2.0 - 1.0) * rad as f32)
+                    + ((hash_f32(x, y, (iter as u32) * 37 + step * 11 + 5) * 2.0 - 1.0)
+                        * rad as f32)
                         .round() as i32;
                 if rx >= half && rx < w as i32 - half && ry >= half && ry < h as i32 - half {
                     let (rxu, ryu) = (rx as usize, ry as usize);
                     if valid_source[ryu * w + rxu] {
-                        let d = patch_cost(x, y, rxu, ryu, &work);
+                        let d = patch_cost(x, y, rxu, ryu, work);
                         if d < best_d {
                             best_d = d;
                             best = (rxu, ryu);
@@ -697,47 +806,244 @@ pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
                 rad /= 2;
                 step += 1;
             }
+
             nnf[idx] = best;
             nnf_dist[idx] = best_d;
         }
 
-        // Vote reconstruction from best matched source patches (smooth texture synthesis)
-        let prev = work.clone();
+        // Sharp coherence voting: strongly prefer lowest-error patch (prevents blurry mush!)
+        let prev = work.to_vec();
+        let is_final = iter + 1 == iters;
         for &(x, y) in &hole_pixels {
             let (sx, sy) = nnf[y * w + x];
-            let mut acc = [0.0f32; 3];
-            let mut wt_sum = 0.0f32;
-            for dy in -1i32..=1 {
-                for dx in -1i32..=1 {
+            if is_final {
+                // Final pass takes sharp center + minimal 4-neighbor inverse-error blend to preserve crisp grain/texture
+                let c0 = prev[sy * w + sx];
+                let mut acc = [c0[0] * 4.0, c0[1] * 4.0, c0[2] * 4.0];
+                let mut wsum = 4.0f32;
+                for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
                     let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
                     let ny = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
-                    let (psx, psy) = if is_hole[ny * w + nx] {
+                    if is_hole[ny * w + nx] {
                         let (bx, by) = nnf[ny * w + nx];
-                        (
-                            (bx as i32 - dx).clamp(0, w as i32 - 1) as usize,
-                            (by as i32 - dy).clamp(0, h as i32 - 1) as usize,
-                        )
-                    } else {
-                        (sx, sy)
-                    };
-                    let p = prev[psy * w + psx];
-                    let wt = if dx == 0 && dy == 0 { 2.0 } else { 1.0 };
-                    acc[0] += p[0] * wt;
-                    acc[1] += p[1] * wt;
-                    acc[2] += p[2] * wt;
-                    wt_sum += wt;
+                        let psx = (bx as i32 - dx).clamp(0, w as i32 - 1) as usize;
+                        let psy = (by as i32 - dy).clamp(0, h as i32 - 1) as usize;
+                        let wt = 1.0 / (1.0 + nnf_dist[ny * w + nx] * 4.0);
+                        let p = prev[psy * w + psx];
+                        acc[0] += p[0] * wt;
+                        acc[1] += p[1] * wt;
+                        acc[2] += p[2] * wt;
+                        wsum += wt;
+                    }
                 }
+                work[y * w + x] = [acc[0] / wsum, acc[1] / wsum, acc[2] / wsum];
+            } else {
+                let mut acc = [0.0f32; 3];
+                let mut wt_sum = 0.0f32;
+                for dy in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let nx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                        let ny = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                        let (psx, psy, wt) = if is_hole[ny * w + nx] {
+                            let (bx, by) = nnf[ny * w + nx];
+                            (
+                                (bx as i32 - dx).clamp(0, w as i32 - 1) as usize,
+                                (by as i32 - dy).clamp(0, h as i32 - 1) as usize,
+                                if dx == 0 && dy == 0 {
+                                    3.0
+                                } else {
+                                    1.0 / (1.0 + nnf_dist[ny * w + nx] * 3.0)
+                                },
+                            )
+                        } else {
+                            (sx, sy, 2.0)
+                        };
+                        let p = prev[psy * w + psx];
+                        acc[0] += p[0] * wt;
+                        acc[1] += p[1] * wt;
+                        acc[2] += p[2] * wt;
+                        wt_sum += wt;
+                    }
+                }
+                work[y * w + x] = [acc[0] / wt_sum, acc[1] / wt_sum, acc[2] / wt_sum];
             }
-            work[y * w + x] = [acc[0] / wt_sum, acc[1] / wt_sum, acc[2] / wt_sum];
         }
     }
 
-    // Step 3: Feathered alpha composite back onto original image so untouched pixels remain bit-exact
+    nnf
+}
+
+/// 3-Level Multi-Scale Pyramid PatchMatch + Harmonic Poisson Seamless Blending Object Removal.
+/// Eliminates blurry mush & ghost outlines by solving macro structure at coarse scale, refining crisp
+/// donor textures at full scale, and smoothly matching illumination across the hole boundary.
+pub fn inpaint_object_removal(img: &RgbImage, mask_r8: &[u8]) -> RgbImage {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    if w < 12 || h < 12 || mask_r8.len() != w * h {
+        return img.clone();
+    }
+
+    // Dilate painted mask by 2px so semi-transparent object edges never survive as ghost halos
+    let raw_hole: Vec<bool> = mask_r8.iter().map(|&v| v > 24).collect();
+    if !raw_hole.iter().any(|&b| b) {
+        return img.clone();
+    }
+    let is_hole = dilate_hole(&raw_hole, w, h, 2);
+
+    let orig_f32: Vec<[f32; 3]> = img
+        .pixels()
+        .map(|p| {
+            [
+                p.0[0] as f32 / 255.0,
+                p.0[1] as f32 / 255.0,
+                p.0[2] as f32 / 255.0,
+            ]
+        })
+        .collect();
+
+    // Build up to 3 pyramid levels (full -> 1/2 -> 1/4) when ROI is large enough
+    let mut pyr_img: Vec<(Vec<[f32; 3]>, usize, usize)> = vec![(orig_f32.clone(), w, h)];
+    let mut pyr_hole: Vec<Vec<bool>> = vec![is_hole.clone()];
+    while pyr_img.len() < 3 {
+        let (ref cur_img, cw, ch) = pyr_img[pyr_img.len() - 1];
+        if cw.min(ch) < 64 {
+            break;
+        }
+        let (ni, nw, nh) = downsample_rgb_half(cur_img, cw, ch);
+        let (nhole, _, _) = downsample_hole_half(&pyr_hole[pyr_hole.len() - 1], cw, ch);
+        if !nhole.iter().any(|&b| b) {
+            break;
+        }
+        pyr_img.push((ni, nw, nh));
+        pyr_hole.push(nhole);
+    }
+
+    // Solve coarse-to-fine, propagating macro structure NNF downward to full resolution
+    let pyr_len = pyr_img.len();
+    let mut prev_nnf: Option<NnfGrid> = None;
+    for lvl in (0..pyr_len).rev() {
+        let (ref mut lvl_buf, lw, lh) = pyr_img[lvl];
+        let lvl_hole = &pyr_hole[lvl];
+        let half = if lvl == pyr_len - 1 { 4 } else { 3 };
+        let iters = if lvl == 0 { 4 } else { 5 };
+        let init_ref = prev_nnf
+            .as_ref()
+            .map(|(n, pw, ph)| (n.as_slice(), *pw, *ph));
+        let nnf = patchmatch_level(lvl_buf, lvl_hole, lw, lh, half, iters, init_ref);
+        prev_nnf = Some((nnf, lw, lh));
+    }
+
+    let mut work = pyr_img.remove(0).0;
+
+    // Harmonic Boundary Illumination Correction (Poisson-like seamless gradient matching):
+    // Compute color difference along the 1px outer rim of the hole and diffuse smoothly inward!
+    let mut residual = vec![[0.0f32; 3]; w * h];
+    let mut is_rim = vec![false; w * h];
+    let hole_pixels: Vec<(usize, usize)> = (0..h)
+        .flat_map(|y| (0..w).map(move |x| (x, y)))
+        .filter(|&(x, y)| is_hole[y * w + x])
+        .collect();
+
+    for &(x, y) in &hole_pixels {
+        let mut rim_acc = [0.0f32; 3];
+        let mut rim_cnt = 0.0f32;
+        for (dx, dy) in [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)] {
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 {
+                let nidx = ny as usize * w + nx as usize;
+                if !is_hole[nidx] {
+                    let o = orig_f32[nidx];
+                    let f = work[y * w + x];
+                    rim_acc[0] += o[0] - f[0];
+                    rim_acc[1] += o[1] - f[1];
+                    rim_acc[2] += o[2] - f[2];
+                    rim_cnt += 1.0;
+                }
+            }
+        }
+        if rim_cnt > 0.0 {
+            is_rim[y * w + x] = true;
+            residual[y * w + x] = [
+                (rim_acc[0] / rim_cnt).clamp(-0.22, 0.22),
+                (rim_acc[1] / rim_cnt).clamp(-0.22, 0.22),
+                (rim_acc[2] / rim_cnt).clamp(-0.22, 0.22),
+            ];
+        }
+    }
+
+    // 24 Jacobi iterations spread boundary tone smoothly across the interior without softening texture!
+    let mut res_tmp = residual.clone();
+    for _ in 0..24 {
+        for &(x, y) in &hole_pixels {
+            let idx = y * w + x;
+            if is_rim[idx] {
+                res_tmp[idx] = residual[idx];
+                continue;
+            }
+            let l = if x > 0 { residual[idx - 1] } else { [0.0; 3] };
+            let r = if x + 1 < w {
+                residual[idx + 1]
+            } else {
+                [0.0; 3]
+            };
+            let u = if y > 0 { residual[idx - w] } else { [0.0; 3] };
+            let d = if y + 1 < h {
+                residual[idx + w]
+            } else {
+                [0.0; 3]
+            };
+            res_tmp[idx] = [
+                0.25 * (l[0] + r[0] + u[0] + d[0]),
+                0.25 * (l[1] + r[1] + u[1] + d[1]),
+                0.25 * (l[2] + r[2] + u[2] + d[2]),
+            ];
+        }
+        std::mem::swap(&mut residual, &mut res_tmp);
+    }
+
+    for &(x, y) in &hole_pixels {
+        let idx = y * w + x;
+        let f = work[idx];
+        let d = residual[idx];
+        work[idx] = [
+            (f[0] + d[0] * 0.78).clamp(0.0, 1.0),
+            (f[1] + d[1] * 0.78).clamp(0.0, 1.0),
+            (f[2] + d[2] * 0.78).clamp(0.0, 1.0),
+        ];
+    }
+
+    // Build smooth 2px outer feather alpha mask from dilated hole so boundary transition is invisible
+    let mut alpha = vec![0.0f32; w * h];
+    for i in 0..(w * h) {
+        if is_hole[i] {
+            alpha[i] = 1.0;
+        }
+    }
+    let mut alpha_smooth = alpha.clone();
+    for _ in 0..2 {
+        for y in 1..h.saturating_sub(1) {
+            for x in 1..w.saturating_sub(1) {
+                let idx = y * w + x;
+                if is_hole[idx] {
+                    let avg = 0.2
+                        * (alpha[idx]
+                            + alpha[idx - 1]
+                            + alpha[idx + 1]
+                            + alpha[idx - w]
+                            + alpha[idx + w]);
+                    alpha_smooth[idx] = avg.max(if raw_hole[idx] { 1.0 } else { 0.0 });
+                }
+            }
+        }
+        std::mem::swap(&mut alpha, &mut alpha_smooth);
+    }
+
     let mut out = img.clone();
     for y in 0..h {
         for x in 0..w {
             let idx = y * w + x;
-            let a = (mask_r8[idx] as f32 / 255.0).clamp(0.0, 1.0);
+            let a = alpha[idx].clamp(0.0, 1.0);
             if a <= 0.01 {
                 continue;
             }

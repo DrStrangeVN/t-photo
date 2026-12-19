@@ -9,30 +9,37 @@ import {
   Eraser,
   Eye,
   Grid3x3,
+  History,
   Layers,
   Maximize2,
+  PenTool,
   Pipette,
   RotateCcw,
   Rows2,
   Send,
   Sparkles,
+  Stamp,
   Trash2,
   X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
 import type {
+  AnnotationItem,
+  BrandLogoItem,
   BrushStroke,
   CanvasBackdrop,
   CompareMode,
   DevelopParams,
   HealSpot,
   LocalMask,
+  LogoOverlayParams,
   LutTexturePayload,
   ScopeFrame,
   SoftProofMode,
   StudioLang,
 } from "../types/photo";
+import { defaultLogoOverlayParams } from "../types/photo";
 import { tr } from "../i18n";
 import {
   type LiveHistogram,
@@ -40,6 +47,13 @@ import {
   computeCroppedDimensions,
 } from "../engine/webglPipeline";
 import { api } from "../engine/tauriApi";
+import {
+  MarkupFloatingBar,
+  MarkupOverlayLayer,
+  type MarkupDragMode,
+  type MarkupToolDefaults,
+} from "./MarkupOverlayLayer";
+import { LogoFloatingBar, LogoOverlayLayer } from "./LogoOverlayLayer";
 
 interface Props {
   photoId?: string | null;
@@ -86,6 +100,16 @@ interface Props {
   onToggleObjectRemoveMode: () => void;
   onCommitObjectRemoval: (strokes: BrushStroke[]) => Promise<void>;
   objectRemoveBusy: boolean;
+  onRestoreOriginalSource?: () => Promise<void>;
+  markupMode: boolean;
+  onToggleMarkupMode: () => void;
+  onAnnotationsChange: (items: AnnotationItem[], commitLabel?: string) => void;
+  logoMode: boolean;
+  onToggleLogoMode: () => void;
+  savedLogos: BrandLogoItem[];
+  onLogoOverlayChange: (next: LogoOverlayParams, commitLabel?: string) => void;
+  onImportBrandLogo: () => Promise<void>;
+  onDeleteBrandLogo: (id: string) => Promise<void>;
 }
 
 const BACKDROP_COLOR: Record<CanvasBackdrop, string> = {
@@ -146,6 +170,16 @@ export const ViewportCanvas: React.FC<Props> = ({
   onToggleObjectRemoveMode,
   onCommitObjectRemoval,
   objectRemoveBusy,
+  onRestoreOriginalSource,
+  markupMode,
+  onToggleMarkupMode,
+  onAnnotationsChange,
+  logoMode,
+  onToggleLogoMode,
+  savedLogos,
+  onLogoOverlayChange,
+  onImportBrandLogo,
+  onDeleteBrandLogo,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -155,6 +189,7 @@ export const ViewportCanvas: React.FC<Props> = ({
 
   const [engineReady, setEngineReady] = useState(false);
   const [imageLoadedSeq, setImageLoadedSeq] = useState(0);
+  const [renderSeq, setRenderSeq] = useState(0);
   const [containerSize, setContainerSize] = useState<{ w: number; h: number }>({ w: 820, h: 620 });
 
   const [zoom, setZoom] = useState<number>(1);
@@ -175,12 +210,22 @@ export const ViewportCanvas: React.FC<Props> = ({
     heightPct: number;
   } | null>(null);
 
-  // Spot Healing interactive state
-  const [healRadius, setHealRadius] = useState<number>(0.038);
-  const [healFeather, setHealFeather] = useState<number>(55);
+  // Spot Healing / Clone interactive state (up to 64 spots, continuous stroke, Smart Auto-Donor + Alt+Click anchor)
+  const [healRadius, setHealRadius] = useState<number>(0.036);
+  const [healFeather, setHealFeather] = useState<number>(58);
+  const [healOpacity, setHealOpacity] = useState<number>(100);
   const [healSeamless, setHealSeamless] = useState<boolean>(true);
   const [selectedHealId, setSelectedHealId] = useState<string | null>(null);
+  const [healAnchor, setHealAnchor] = useState<{ x: number; y: number } | null>(null);
   const healDragRef = useRef<HealDragState | null>(null);
+  const healStrokeRef = useRef<{
+    active: boolean;
+    lastX: number;
+    lastY: number;
+    offsetX: number;
+    offsetY: number;
+    spots: HealSpot[];
+  } | null>(null);
 
   // Freehand Mask Brush & AI Object Removal Brush state
   const [brushRadius, setBrushRadius] = useState<number>(0.045);
@@ -188,12 +233,96 @@ export const ViewportCanvas: React.FC<Props> = ({
   const [brushFlow, setBrushFlow] = useState<number>(90);
   const [brushErase, setBrushErase] = useState<boolean>(false);
   const [brushAutoMask, setBrushAutoMask] = useState<boolean>(true);
+  const [autoRemoveOnRelease, setAutoRemoveOnRelease] = useState<boolean>(true);
   const [removeStrokes, setRemoveStrokes] = useState<BrushStroke[]>([]);
+  const removeStrokesRef = useRef<BrushStroke[]>([]);
   const activeBrushRef = useRef<{ mode: "mask" | "remove"; active: boolean } | null>(null);
 
+  // Live Brush Ring Cursor position (normalized 0..1 on stage)
+  const [brushCursor, setBrushCursor] = useState<{ x: number; y: number; visible: boolean }>({
+    x: 0.5,
+    y: 0.5,
+    visible: false,
+  });
+
+  // Visual Markup / Annotations interactive state
+  const [markupTool, setMarkupTool] = useState<MarkupToolDefaults>({
+    kind: "arrow",
+    color: "#F43F5E",
+    bg_color: "rgba(15,17,22,0.85)",
+    stroke_width: 4.5,
+    fill_opacity: 0,
+    strength: 72,
+    font_size: 4.5,
+    double_arrow: false,
+    text: "Điểm nhấn",
+  });
+  const [selectedAnnId, setSelectedAnnId] = useState<string | null>(null);
+  const markupDragRef = useRef<MarkupDragMode | null>(null);
+  const annotationsRef = useRef<AnnotationItem[]>(params.annotations ?? []);
+  annotationsRef.current = params.annotations ?? [];
+
+  // Brand Logo drag / scale state
+  const logoDragRef = useRef<
+    | { mode: "move"; startX: number; startY: number; origX: number; origY: number }
+    | { mode: "scale"; startX: number; origScale: number }
+    | null
+  >(null);
+
   useEffect(() => {
-    if (!objectRemoveMode) setRemoveStrokes([]);
+    if (!objectRemoveMode) {
+      setRemoveStrokes([]);
+      removeStrokesRef.current = [];
+    }
   }, [objectRemoveMode, photoId]);
+
+  useEffect(() => {
+    if (!markupMode) setSelectedAnnId(null);
+  }, [markupMode, photoId]);
+
+  // Keyboard shortcuts for brush resize (`[` / `]`) & deleting selected markup/heal item (`Delete` / `Backspace`)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.tagName === "SELECT")) {
+        return;
+      }
+      if (e.key === "[" || e.key === "]") {
+        const delta = e.key === "]" ? 0.008 : -0.008;
+        if (healMode) {
+          e.preventDefault();
+          setHealRadius((r) => Math.max(0.008, Math.min(0.16, Number((r + delta).toFixed(4)))));
+        } else if (objectRemoveMode || maskBrushMode) {
+          e.preventDefault();
+          setBrushRadius((r) => Math.max(0.008, Math.min(0.18, Number((r + delta).toFixed(4)))));
+        }
+      } else if ((e.key === "Backspace" || e.key === "Delete") && markupMode && selectedAnnId) {
+        e.preventDefault();
+        const next = annotationsRef.current.filter((a) => a.id !== selectedAnnId);
+        onAnnotationsChange(next, "Xoá chú thích");
+        setSelectedAnnId(null);
+      } else if ((e.key === "Backspace" || e.key === "Delete") && healMode && selectedHealId) {
+        e.preventDefault();
+        onHealSpotsChange(
+          (params.heal_spots ?? []).filter((s) => s.id !== selectedHealId),
+          "Xoá điểm Spot Heal",
+        );
+        setSelectedHealId(null);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    healMode,
+    objectRemoveMode,
+    maskBrushMode,
+    markupMode,
+    selectedAnnId,
+    selectedHealId,
+    onAnnotationsChange,
+    onHealSpotsChange,
+    params.heal_spots,
+  ]);
 
   // Inline Quick AI Director prompt state
   const [quickPrompt, setQuickPrompt] = useState("");
@@ -324,6 +453,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       showGamutWarning,
       hdrEdr,
     );
+    setRenderSeq((n) => n + 1);
 
     if (histTimerRef.current !== null) {
       window.clearTimeout(histTimerRef.current);
@@ -429,16 +559,64 @@ export const ViewportCanvas: React.FC<Props> = ({
       return;
     }
 
+    if (markupMode && !cropMode) {
+      const existing = params.annotations ?? [];
+      const newId = `ann-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+      const nextStepNum =
+        existing
+          .filter((a) => a.kind === "step_badge")
+          .reduce((mx, a) => Math.max(mx, a.number), 0) + 1;
+      const clampedX = Number(vx.toFixed(4));
+      const clampedY = Number(vy.toFixed(4));
+      const item: AnnotationItem = {
+        id: newId,
+        kind: markupTool.kind,
+        visible: true,
+        x1: clampedX,
+        y1: clampedY,
+        x2: clampedX,
+        y2: clampedY,
+        color: markupTool.color,
+        bg_color: markupTool.bg_color,
+        stroke_width: markupTool.stroke_width,
+        fill_opacity: markupTool.fill_opacity,
+        strength: markupTool.strength,
+        corner_radius: markupTool.kind === "blur_box" || markupTool.kind === "mosaic_box" ? 12 : 8,
+        number: nextStepNum,
+        text: markupTool.text || "Điểm nhấn",
+        font_size: markupTool.font_size,
+        opacity: 100,
+        double_arrow: markupTool.double_arrow,
+      };
+      const updated = [...existing, item];
+      annotationsRef.current = updated;
+      setSelectedAnnId(newId);
+      if (markupTool.kind === "step_badge" || markupTool.kind === "text") {
+        onAnnotationsChange(
+          updated,
+          markupTool.kind === "step_badge" ? `Đặt số thứ tự #${nextStepNum}` : "Thêm nhãn chữ",
+        );
+      } else {
+        onAnnotationsChange(updated);
+        markupDragRef.current = { type: "create", id: newId };
+        e.currentTarget.setPointerCapture(e.pointerId);
+      }
+      return;
+    }
+
     if (objectRemoveMode && !cropMode) {
+      if (objectRemoveBusy) return;
       const stroke: BrushStroke = {
         points: [[Number(vx.toFixed(4)), Number(vy.toFixed(4))]],
         radius: brushRadius,
-        feather: 25,
+        feather: 20,
         flow: 100,
         erase: false,
         auto_mask: false,
       };
-      setRemoveStrokes((prev) => [...prev, stroke]);
+      const nextStrokes = [...removeStrokesRef.current, stroke];
+      removeStrokesRef.current = nextStrokes;
+      setRemoveStrokes(nextStrokes);
       activeBrushRef.current = { mode: "remove", active: true };
       e.currentTarget.setPointerCapture(e.pointerId);
       return;
@@ -466,11 +644,26 @@ export const ViewportCanvas: React.FC<Props> = ({
     }
 
     if (healMode && !cropMode) {
-      // Aspect-aware auto-donor placement so target & donor circles never overlap even on tall 9:16 portraits
-      const offsetX = Math.max(0.06, healRadius * 2.5) / Math.max(0.25, aspectRatio);
-      const offsetY = Math.max(0.03, healRadius * 0.65);
-      const sx = vx + offsetX <= 0.95 ? vx + offsetX : Math.max(0.05, vx - offsetX);
-      const sy = vy - offsetY >= 0.05 ? vy - offsetY : Math.min(0.95, vy + offsetY);
+      // Option / Alt + Click sets explicit Photoshop/Lightroom Donor Sample Anchor!
+      if (e.altKey) {
+        setHealAnchor({ x: Number(vx.toFixed(4)), y: Number(vy.toFixed(4)) });
+        return;
+      }
+      // Compute Smart Content-Aware Donor OR lock offset to user's Alt+Click anchor
+      let sx: number;
+      let sy: number;
+      if (healAnchor) {
+        sx = healAnchor.x;
+        sy = healAnchor.y;
+      } else if (engineRef.current) {
+        const [autoX, autoY] = engineRef.current.findBestHealDonor(vx, vy, healRadius);
+        sx = autoX;
+        sy = autoY;
+      } else {
+        const offsetX = Math.max(0.055, healRadius * 2.4) / Math.max(0.25, aspectRatio);
+        sx = vx + offsetX <= 0.95 ? vx + offsetX : Math.max(0.05, vx - offsetX);
+        sy = vy;
+      }
       const newSpot: HealSpot = {
         id: `heal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
         x: Number(vx.toFixed(4)),
@@ -479,12 +672,22 @@ export const ViewportCanvas: React.FC<Props> = ({
         source_y: Number(sy.toFixed(4)),
         radius: healRadius,
         feather: healFeather,
-        opacity: 100,
+        opacity: healOpacity,
         heal_mode: healSeamless,
       };
       const existing = params.heal_spots ?? [];
-      onHealSpotsChange([...existing.slice(-15), newSpot], "Spot Heal · Xoá khuyết điểm");
+      const nextSpots = [...existing.slice(-63), newSpot];
+      onHealSpotsChange(nextSpots);
       setSelectedHealId(newSpot.id);
+      healStrokeRef.current = {
+        active: true,
+        lastX: vx,
+        lastY: vy,
+        offsetX: sx - vx,
+        offsetY: sy - vy,
+        spots: nextSpots,
+      };
+      e.currentTarget.setPointerCapture(e.pointerId);
       return;
     }
 
@@ -496,19 +699,71 @@ export const ViewportCanvas: React.FC<Props> = ({
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (canvasRef.current && (healMode || objectRemoveMode || maskBrushMode)) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      setBrushCursor({
+        x: Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))),
+        y: Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))),
+        visible: true,
+      });
+    }
+    // Continuous Freehand Heal / Clone Brush Drag (drops smooth overlapping spots up to 64!)
+    if (healStrokeRef.current?.active && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const vx = Math.max(0.01, Math.min(0.99, (e.clientX - rect.left) / Math.max(1, rect.width)));
+      const vy = Math.max(0.01, Math.min(0.99, (e.clientY - rect.top) / Math.max(1, rect.height)));
+      const st = healStrokeRef.current;
+      const dist = Math.hypot((vx - st.lastX) * aspectRatio, vy - st.lastY);
+      const spacing = Math.max(0.01, healRadius * 0.52);
+      if (dist >= spacing && st.spots.length < 64) {
+        let sx: number;
+        let sy: number;
+        if (healAnchor || !healSeamless) {
+          sx = Math.max(0.02, Math.min(0.98, vx + st.offsetX));
+          sy = Math.max(0.02, Math.min(0.98, vy + st.offsetY));
+        } else if (engineRef.current) {
+          const [ax, ay] = engineRef.current.findBestHealDonor(vx, vy, healRadius);
+          sx = ax;
+          sy = ay;
+        } else {
+          sx = Math.max(0.02, Math.min(0.98, vx + st.offsetX));
+          sy = Math.max(0.02, Math.min(0.98, vy + st.offsetY));
+        }
+        const spot: HealSpot = {
+          id: `heal-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          x: Number(vx.toFixed(4)),
+          y: Number(vy.toFixed(4)),
+          source_x: Number(sx.toFixed(4)),
+          source_y: Number(sy.toFixed(4)),
+          radius: healRadius,
+          feather: healFeather,
+          opacity: healOpacity,
+          heal_mode: healSeamless,
+        };
+        st.lastX = vx;
+        st.lastY = vy;
+        st.spots = [...st.spots.slice(-63), spot];
+        onHealSpotsChange(st.spots);
+        setSelectedHealId(spot.id);
+      }
+      return;
+    }
     if (activeBrushRef.current?.active && canvasRef.current) {
       const rect = canvasRef.current.getBoundingClientRect();
       const vx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))).toFixed(4));
       const vy = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))).toFixed(4));
       if (activeBrushRef.current.mode === "remove") {
-        setRemoveStrokes((prev) => {
-          if (prev.length === 0) return prev;
+        const prev = removeStrokesRef.current;
+        if (prev.length > 0) {
           const last = prev[prev.length - 1];
           const tail = last.points[last.points.length - 1];
-          if (tail && Math.hypot(vx - tail[0], vy - tail[1]) < 0.004) return prev;
-          const updated = { ...last, points: [...last.points, [vx, vy] as [number, number]] };
-          return [...prev.slice(0, -1), updated];
-        });
+          if (!tail || Math.hypot(vx - tail[0], vy - tail[1]) >= 0.004) {
+            const updated = { ...last, points: [...last.points, [vx, vy] as [number, number]] };
+            const nextArr = [...prev.slice(0, -1), updated];
+            removeStrokesRef.current = nextArr;
+            setRemoveStrokes(nextArr);
+          }
+        }
       } else if (activeBrushRef.current.mode === "mask" && activeMask && activeMask.shape.type === "brush_strokes") {
         const strokes = activeMask.shape.strokes;
         if (strokes.length > 0) {
@@ -534,6 +789,54 @@ export const ViewportCanvas: React.FC<Props> = ({
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (markupDragRef.current && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const nx = Number(Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width))).toFixed(4));
+      const ny = Number(Math.max(0, Math.min(1, (e.clientY - rect.top) / Math.max(1, rect.height))).toFixed(4));
+      const drag = markupDragRef.current;
+      const updated = annotationsRef.current.map((a) => {
+        if (a.id !== drag.id) return a;
+        if (drag.type === "create" || drag.type === "p2") {
+          return { ...a, x2: nx, y2: ny };
+        }
+        if (drag.type === "p1") {
+          return { ...a, x1: nx, y1: ny };
+        }
+        const dx = (e.clientX - drag.startX) / Math.max(1, rect.width);
+        const dy = (e.clientY - drag.startY) / Math.max(1, rect.height);
+        return {
+          ...a,
+          x1: Number(Math.max(0, Math.min(1, drag.origX1 + dx)).toFixed(4)),
+          y1: Number(Math.max(0, Math.min(1, drag.origY1 + dy)).toFixed(4)),
+          x2: Number(Math.max(0, Math.min(1, drag.origX2 + dx)).toFixed(4)),
+          y2: Number(Math.max(0, Math.min(1, drag.origY2 + dy)).toFixed(4)),
+        };
+      });
+      annotationsRef.current = updated;
+      onAnnotationsChange(updated);
+      return;
+    }
+
+    if (logoDragRef.current && canvasRef.current) {
+      const rect = canvasRef.current.getBoundingClientRect();
+      const curLogo = params.logo_overlay ?? defaultLogoOverlayParams();
+      if (logoDragRef.current.mode === "move") {
+        const dx = (e.clientX - logoDragRef.current.startX) / Math.max(1, rect.width);
+        const dy = (e.clientY - logoDragRef.current.startY) / Math.max(1, rect.height);
+        onLogoOverlayChange({
+          ...curLogo,
+          anchor: "custom",
+          x: Number(Math.max(0.04, Math.min(0.96, logoDragRef.current.origX + dx)).toFixed(4)),
+          y: Number(Math.max(0.04, Math.min(0.96, logoDragRef.current.origY + dy)).toFixed(4)),
+        });
+      } else {
+        const dxPct = ((e.clientX - logoDragRef.current.startX) / Math.max(80, Math.min(rect.width, rect.height))) * 140;
+        const nextScale = Math.max(5, Math.min(60, Math.round(logoDragRef.current.origScale + dxPct)));
+        onLogoOverlayChange({ ...curLogo, scale: nextScale });
+      }
+      return;
+    }
+
     if (draggingSplit && canvasRef.current) {
       const rect = canvasRef.current.getBoundingClientRect();
       if (compareMode === "split-v") {
@@ -636,11 +939,42 @@ export const ViewportCanvas: React.FC<Props> = ({
   const handleStagePointerUp = () => {
     setDraggingSplit(false);
     setPanning(false);
+    if (healStrokeRef.current?.active) {
+      const finishedSpots = healStrokeRef.current.spots;
+      healStrokeRef.current = null;
+      onHealSpotsChange(
+        finishedSpots,
+        healSeamless ? "Spot Heal · Xoá khuyết điểm" : "Clone Stamp · Sao chép vùng",
+      );
+    }
+    if (markupDragRef.current) {
+      const drag = markupDragRef.current;
+      markupDragRef.current = null;
+      let finalList = annotationsRef.current;
+      // Drop accidental micro-clicks (<1% drag) when creating two-point shapes
+      if (drag.type === "create") {
+        const created = finalList.find((a) => a.id === drag.id);
+        if (created && Math.hypot(created.x2 - created.x1, created.y2 - created.y1) < 0.015) {
+          finalList = finalList.filter((a) => a.id !== drag.id);
+          setSelectedAnnId(null);
+        }
+      }
+      onAnnotationsChange(finalList, "Cập nhật chú thích Markup");
+    }
+    if (logoDragRef.current) {
+      logoDragRef.current = null;
+      onLogoOverlayChange(params.logo_overlay ?? defaultLogoOverlayParams(), "Di chuyển / đổi cỡ Logo");
+    }
     if (activeBrushRef.current?.active) {
       const finishedMode = activeBrushRef.current.mode;
       activeBrushRef.current = null;
       if (finishedMode === "mask" && activeMask) {
         onUpdateMask(activeMask, brushErase ? "Tẩy Brush Mask" : "Vẽ Brush Mask");
+      } else if (finishedMode === "remove" && autoRemoveOnRelease && removeStrokesRef.current.length > 0) {
+        const toRun = [...removeStrokesRef.current];
+        removeStrokesRef.current = [];
+        setRemoveStrokes([]);
+        void onCommitObjectRemoval(toRun);
       }
     }
     if (cropDragRef.current) {
@@ -701,6 +1035,8 @@ export const ViewportCanvas: React.FC<Props> = ({
       healMode ||
       maskBrushMode ||
       objectRemoveMode ||
+      markupMode ||
+      logoMode ||
       wbPickerActive ||
       compareMode !== "off" ||
       hoverPresetName
@@ -752,6 +1088,8 @@ export const ViewportCanvas: React.FC<Props> = ({
     healMode,
     maskBrushMode,
     objectRemoveMode,
+    markupMode,
+    logoMode,
     wbPickerActive,
     compareMode,
     hoverPresetName,
@@ -780,6 +1118,9 @@ export const ViewportCanvas: React.FC<Props> = ({
   const cw = (params.crop.right - params.crop.left) * 100;
   const ch = (params.crop.bottom - params.crop.top) * 100;
   const healSpots = params.heal_spots ?? [];
+  const annotations = params.annotations ?? [];
+  const logoOverlay = params.logo_overlay ?? defaultLogoOverlayParams();
+  const selectedAnnotation = annotations.find((a) => a.id === selectedAnnId) ?? null;
 
   const submitQuickAi = async () => {
     const q = quickPrompt.trim();
@@ -855,8 +1196,8 @@ export const ViewportCanvas: React.FC<Props> = ({
       )}
 
       {/* Top Floating Status Pill */}
-      {!quickAiOpen && (hoverPresetName || wbPickerActive || cropMode || healMode || maskBrushMode || objectRemoveMode || compareMode !== "off") && !webglError && (
-        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 glass-pill text-xs">
+      {!quickAiOpen && (hoverPresetName || wbPickerActive || cropMode || healMode || maskBrushMode || objectRemoveMode || markupMode || logoMode || compareMode !== "off") && !webglError && (
+        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-1 glass-pill text-xs whitespace-nowrap max-w-[calc(100%-24px)] truncate">
           {hoverPresetName && (
             <span style={{ color: "var(--accent-text)" }}>
               Xem trước Preset: <strong>{hoverPresetName}</strong>
@@ -869,25 +1210,35 @@ export const ViewportCanvas: React.FC<Props> = ({
           )}
           {objectRemoveMode && !wbPickerActive && !hoverPresetName && (
             <span style={{ color: "#FDA4AF" }}>
-              AI Object Removal ({removeStrokes.length} nét) — Tô phủ vật cần xoá rồi bấm Xoá vật thể (PatchMatch Full-Res)
+              AI Object Removal 3-Tầng Pyramid — {autoRemoveOnRelease ? "Tô phủ vật thể rồi thả tay để xoá ngay" : `Tô nhiều nét (${removeStrokes.length}) rồi bấm Xoá`} · [ ] chỉnh cỡ cọ
             </span>
           )}
-          {maskBrushMode && !objectRemoveMode && !wbPickerActive && !hoverPresetName && (
+          {markupMode && !objectRemoveMode && !wbPickerActive && !hoverPresetName && (
             <span style={{ color: "var(--accent-text)" }}>
-              Mask Brush ({brushErase ? "Tẩy" : "Vẽ"} · Phím O để xem lớp đỏ Ruby) — Kéo cọ trực tiếp trên ảnh
+              Chú thích & Che mờ ({annotations.length}) — Kéo trực tiếp để vẽ, bấm chọn để di chuyển/đổi cỡ · Delete để xoá
             </span>
           )}
-          {healMode && !wbPickerActive && !hoverPresetName && !objectRemoveMode && !maskBrushMode && (
+          {logoMode && !markupMode && !objectRemoveMode && !wbPickerActive && !hoverPresetName && (
             <span style={{ color: "var(--accent-text)" }}>
-              Spot Healing ({healSpots.length}) — Bấm vào mụn/vật thừa để xoá, kéo vòng tròn để chỉnh vùng lấy mẫu
+              Logo Thương hiệu PNG — Chọn góc nhanh hoặc kéo trực tiếp Logo trên ảnh · Kéo chấm góc để phóng to/thu nhỏ
             </span>
           )}
-          {cropMode && !wbPickerActive && !hoverPresetName && !healMode && !objectRemoveMode && !maskBrushMode && (
+          {maskBrushMode && !objectRemoveMode && !markupMode && !logoMode && !wbPickerActive && !hoverPresetName && (
+            <span style={{ color: "var(--accent-text)" }}>
+              Mask Brush ({brushErase ? "Tẩy" : "Vẽ"} · Phím O xem lớp đỏ Ruby) — Kéo cọ trên ảnh · [ ] chỉnh cỡ cọ
+            </span>
+          )}
+          {healMode && !wbPickerActive && !hoverPresetName && !objectRemoveMode && !maskBrushMode && !markupMode && !logoMode && (
+            <span style={{ color: "var(--accent-text)" }}>
+              {healSeamless ? "Smart Heal" : "Clone Stamp"} ({healSpots.length}/64) — Bấm/kéo nét để xoá · Option+Click chọn vùng mẫu · [ ] chỉnh cỡ
+            </span>
+          )}
+          {cropMode && !wbPickerActive && !hoverPresetName && !healMode && !objectRemoveMode && !maskBrushMode && !markupMode && !logoMode && (
             <span style={{ color: "var(--accent-text)" }}>
               Chế độ Cắt ảnh — Kéo 8 góc/cạnh hoặc chọn tỷ lệ bên dưới · Enter để áp dụng
             </span>
           )}
-          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && !healMode && !objectRemoveMode && !maskBrushMode && (
+          {compareMode !== "off" && !hoverPresetName && !cropMode && !wbPickerActive && !healMode && !objectRemoveMode && !maskBrushMode && !markupMode && !logoMode && (
             <span style={{ color: "var(--ink-2)" }}>
               {compareMode === "before"
                 ? "Ảnh gốc (Before)"
@@ -915,16 +1266,99 @@ export const ViewportCanvas: React.FC<Props> = ({
           ref={canvasRef}
           onPointerDown={handleCanvasPointerDown}
           onPointerMove={handleCanvasPointerMove}
+          onPointerLeave={() => setBrushCursor((c) => ({ ...c, visible: false }))}
           onPointerUp={() => setPanning(false)}
           className="w-full h-full block rounded-sm"
           style={{
-            cursor: wbPickerActive || healMode || maskBrushMode || objectRemoveMode
+            cursor: wbPickerActive || markupMode
               ? "crosshair"
-              : zoom > 1.02 && !cropMode
-                ? panning
-                  ? "grabbing"
-                  : "grab"
-                : "default",
+              : healMode || maskBrushMode || objectRemoveMode
+                ? "none"
+                : zoom > 1.02 && !cropMode
+                  ? panning
+                    ? "grabbing"
+                    : "grab"
+                  : "default",
+          }}
+        />
+        {/* Live Custom Brush Ring Cursor for Heal / Object Removal / Mask Brush */}
+        {brushCursor.visible && !cropMode && (healMode || objectRemoveMode || maskBrushMode) && (
+          <div
+            className="absolute pointer-events-none rounded-full -translate-x-1/2 -translate-y-1/2 z-30"
+            style={{
+              left: `${brushCursor.x * 100}%`,
+              top: `${brushCursor.y * 100}%`,
+              width: `${Math.max(12, Math.round((healMode ? healRadius : brushRadius) * 2 * (healMode ? stageH : Math.min(stageW, stageH))))}px`,
+              height: `${Math.max(12, Math.round((healMode ? healRadius : brushRadius) * 2 * (healMode ? stageH : Math.min(stageW, stageH))))}px`,
+              border: `1.5px solid ${objectRemoveMode ? "#FB7185" : healMode ? "#FFFFFF" : "#38BDF8"}`,
+              boxShadow: "0 0 0 1px rgba(0,0,0,0.6)",
+              background: objectRemoveMode ? "rgba(244,63,94,0.18)" : "transparent",
+            }}
+          />
+        )}
+        {/* Explicit Alt+Click Heal Donor Anchor Crosshair */}
+        {healMode && !cropMode && healAnchor && (
+          <div
+            className="absolute pointer-events-none -translate-x-1/2 -translate-y-1/2 z-20 flex items-center justify-center"
+            style={{
+              left: `${healAnchor.x * 100}%`,
+              top: `${healAnchor.y * 100}%`,
+              width: "18px",
+              height: "18px",
+              borderRadius: "9999px",
+              border: "1.5px solid #34D399",
+              boxShadow: "0 0 0 1px rgba(0,0,0,0.65)",
+            }}
+          >
+            <div className="w-1.5 h-1.5 rounded-full" style={{ background: "#34D399" }} />
+          </div>
+        )}
+        {/* Live Non-Destructive Visual Markup (BlurBox, MosaicBox, Arrows, Step Badges, Shapes, Text) */}
+        <MarkupOverlayLayer
+          glCanvasRef={canvasRef}
+          stageW={stageW}
+          stageH={stageH}
+          renderSeq={renderSeq}
+          annotations={annotations}
+          markupMode={markupMode && !cropMode}
+          selectedId={selectedAnnId}
+          onSelectId={setSelectedAnnId}
+          onStartDrag={(drag) => {
+            markupDragRef.current = drag;
+          }}
+          onDeleteItem={(id) => {
+            onAnnotationsChange(
+              annotations.filter((a) => a.id !== id),
+              "Xoá chú thích",
+            );
+            setSelectedAnnId(null);
+          }}
+          hideOverlays={cropMode || compareMode === "before"}
+        />
+        {/* Live Brand Image Logo Overlay (PNG/WebP/JPG single anchor, custom drag, or diagonal tile) */}
+        <LogoOverlayLayer
+          logo={logoOverlay}
+          stageW={stageW}
+          stageH={stageH}
+          logoMode={logoMode && !cropMode}
+          hideOverlays={cropMode || compareMode === "before"}
+          onStartDragMove={(e) => {
+            e.stopPropagation();
+            logoDragRef.current = {
+              mode: "move",
+              startX: e.clientX,
+              startY: e.clientY,
+              origX: logoOverlay.anchor === "custom" ? logoOverlay.x : 0.5,
+              origY: logoOverlay.anchor === "custom" ? logoOverlay.y : 0.5,
+            };
+          }}
+          onStartDragScale={(e) => {
+            e.stopPropagation();
+            logoDragRef.current = {
+              mode: "scale",
+              startX: e.clientX,
+              origScale: logoOverlay.scale,
+            };
           }}
         />
         {objectRemoveMode && removeStrokes.length > 0 && (
@@ -1381,14 +1815,40 @@ export const ViewportCanvas: React.FC<Props> = ({
 
       {/* AI Object Removal Brush Floating Bar */}
       {objectRemoveMode && !cropMode && (
-        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-1.5 glass-pill text-xs">
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-1.5 glass-pill text-xs whitespace-nowrap max-w-[calc(100%-24px)] overflow-x-auto">
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setAutoRemoveOnRelease(true)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: autoRemoveOnRelease ? "var(--accent-soft)" : "var(--control-bg)",
+                color: autoRemoveOnRelease ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+              title="Thả chuột là tự động xoá vật thể ngay tại chỗ"
+            >
+              Tự xoá
+            </button>
+            <button
+              type="button"
+              onClick={() => setAutoRemoveOnRelease(false)}
+              className="px-2 py-0.5 rounded-full text-[11px] font-medium cursor-pointer"
+              style={{
+                background: !autoRemoveOnRelease ? "var(--accent-soft)" : "var(--control-bg)",
+                color: !autoRemoveOnRelease ? "var(--accent-text)" : "var(--ink-2)",
+              }}
+              title="Tô nhiều vùng rồi bấm Xoá vật thể 1 lượt"
+            >
+              Nhiều nét
+            </button>
+          </div>
           <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
             Cỡ cọ
             <input
               type="range"
               className="lr-slider w-16"
-              min={10}
-              max={150}
+              min={8}
+              max={160}
               value={Math.round(brushRadius * 1000)}
               onChange={(e) => setBrushRadius(Number(e.target.value) / 1000)}
             />
@@ -1397,40 +1857,104 @@ export const ViewportCanvas: React.FC<Props> = ({
             <button
               type="button"
               disabled={objectRemoveBusy}
-              onClick={() => setRemoveStrokes([])}
+              onClick={() => {
+                removeStrokesRef.current = [];
+                setRemoveStrokes([]);
+              }}
               className="px-2 py-0.5 rounded-full text-[11px] cursor-pointer"
               style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
             >
               Xoá nét ({removeStrokes.length})
             </button>
           )}
-          <button
-            type="button"
-            disabled={objectRemoveBusy || removeStrokes.length === 0}
-            onClick={async () => {
-              await onCommitObjectRemoval(removeStrokes);
-              setRemoveStrokes([]);
-            }}
-            className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
-            style={{ background: "var(--accent)", color: "#FFFFFF" }}
-          >
-            <Sparkles className="w-3 h-3" /> {objectRemoveBusy ? "Đang Inpaint..." : "Xoá vật thể (AI)"}
-          </button>
+          {!autoRemoveOnRelease && (
+            <button
+              type="button"
+              disabled={objectRemoveBusy || removeStrokes.length === 0}
+              onClick={async () => {
+                const toRun = [...removeStrokesRef.current];
+                removeStrokesRef.current = [];
+                setRemoveStrokes([]);
+                await onCommitObjectRemoval(toRun);
+              }}
+              className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer disabled:opacity-40"
+              style={{ background: "var(--accent)", color: "#FFFFFF" }}
+            >
+              <Sparkles className="w-3 h-3" /> {objectRemoveBusy ? "Đang Inpaint 3-Tầng..." : "Xoá vật thể (AI)"}
+            </button>
+          )}
+          {autoRemoveOnRelease && objectRemoveBusy && (
+            <span className="px-2 py-0.5 rounded-full text-[11px] font-medium" style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}>
+              Đang tái tạo nền 3-Tầng...
+            </span>
+          )}
+          {onRestoreOriginalSource && (
+            <button
+              type="button"
+              disabled={objectRemoveBusy}
+              onClick={() => void onRestoreOriginalSource()}
+              className="flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] cursor-pointer"
+              style={{ background: "var(--control-bg)", color: "var(--ink-2)" }}
+              title="Khôi phục ảnh gốc ban đầu trước khi AI xoá vật thể"
+            >
+              <History className="w-3 h-3" /> Ảnh gốc
+            </button>
+          )}
           <button
             type="button"
             onClick={onToggleObjectRemoveMode}
-            className="p-1 rounded-full cursor-pointer"
-            style={{ color: "var(--ink-3)" }}
-            title="Huỷ (Esc)"
+            className="flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-semibold cursor-pointer"
+            style={{ background: "var(--accent)", color: "#FFFFFF" }}
           >
-            <X className="w-3.5 h-3.5" />
+            <Check className="w-3 h-3" /> Xong
           </button>
         </div>
       )}
 
+      {/* Visual Markup Floating Bar */}
+      {markupMode && !cropMode && !objectRemoveMode && (
+        <MarkupFloatingBar
+          tool={markupTool}
+          onToolChange={setMarkupTool}
+          annotations={annotations}
+          selectedItem={selectedAnnotation}
+          onUpdateSelected={(patch, commitLabel) => {
+            if (!selectedAnnId) return;
+            onAnnotationsChange(
+              annotations.map((a) => (a.id === selectedAnnId ? { ...a, ...patch } : a)),
+              commitLabel,
+            );
+          }}
+          onToggleAllVisible={() => {
+            const anyVis = annotations.some((a) => a.visible);
+            onAnnotationsChange(
+              annotations.map((a) => ({ ...a, visible: !anyVis })),
+              anyVis ? "Ẩn chú thích" : "Hiện chú thích",
+            );
+          }}
+          onClearAll={() => {
+            onAnnotationsChange([], "Xoá tất cả chú thích");
+            setSelectedAnnId(null);
+          }}
+          onClose={onToggleMarkupMode}
+        />
+      )}
+
+      {/* Brand Logo Overlay Floating Bar */}
+      {logoMode && !cropMode && !objectRemoveMode && !markupMode && (
+        <LogoFloatingBar
+          logo={logoOverlay}
+          savedLogos={savedLogos}
+          onChange={onLogoOverlayChange}
+          onImportLogo={onImportBrandLogo}
+          onDeleteSavedLogo={onDeleteBrandLogo}
+          onClose={onToggleLogoMode}
+        />
+      )}
+
       {/* Freehand Mask Brush Floating Bar */}
       {maskBrushMode && !cropMode && !objectRemoveMode && (
-        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-1.5 glass-pill text-xs">
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-1.5 glass-pill text-xs whitespace-nowrap max-w-[calc(100%-24px)] overflow-x-auto">
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -1524,7 +2048,7 @@ export const ViewportCanvas: React.FC<Props> = ({
 
       {/* Spot Healing Controls Bar */}
       {healMode && !cropMode && (
-        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2.5 px-3.5 py-1.5 glass-pill text-xs">
+        <div className="absolute bottom-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3.5 py-1.5 glass-pill text-xs whitespace-nowrap max-w-[calc(100%-24px)] overflow-x-auto">
           <div className="flex items-center gap-1">
             <button
               type="button"
@@ -1549,28 +2073,54 @@ export const ViewportCanvas: React.FC<Props> = ({
               Clone
             </button>
           </div>
-          <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
             Cỡ
             <input
               type="range"
-              className="lr-slider w-16"
-              min={10}
-              max={120}
+              className="lr-slider w-14"
+              min={8}
+              max={140}
               value={Math.round(healRadius * 1000)}
               onChange={(e) => setHealRadius(Number(e.target.value) / 1000)}
             />
           </label>
-          <label className="flex items-center gap-1.5 text-[11px]" style={{ color: "var(--ink-2)" }}>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
             Mềm
             <input
               type="range"
-              className="lr-slider w-14"
+              className="lr-slider w-12"
               min={10}
               max={100}
               value={healFeather}
               onChange={(e) => setHealFeather(Number(e.target.value))}
             />
           </label>
+          <label className="flex items-center gap-1 text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Đậm
+            <input
+              type="range"
+              className="lr-slider w-12"
+              min={15}
+              max={100}
+              value={healOpacity}
+              onChange={(e) => setHealOpacity(Number(e.target.value))}
+            />
+          </label>
+          {healAnchor ? (
+            <button
+              type="button"
+              onClick={() => setHealAnchor(null)}
+              className="px-2 py-0.5 rounded-full text-[10px] font-medium cursor-pointer"
+              style={{ background: "rgba(52,211,153,0.18)", color: "#34D399" }}
+              title="Bấm để quay về chế độ Tự tìm vùng mẫu thông minh"
+            >
+              Mẫu khoá ×
+            </button>
+          ) : (
+            <span className="text-[10px] hidden md:inline" style={{ color: "var(--ink-3)" }}>
+              Smart Donor · Alt+Click chọn mẫu
+            </span>
+          )}
           {healSpots.length > 0 && (
             <button
               type="button"
@@ -1582,7 +2132,7 @@ export const ViewportCanvas: React.FC<Props> = ({
               style={{ background: "rgba(239,68,68,0.18)", color: "#FCA5A5" }}
               title="Xoá hết các điểm Heal"
             >
-              <Trash2 className="w-3 h-3" /> Xoá ({healSpots.length})
+              <Trash2 className="w-3 h-3" /> ({healSpots.length})
             </button>
           )}
           <button
@@ -1751,6 +2301,44 @@ export const ViewportCanvas: React.FC<Props> = ({
           }}
         >
           <Crop className="w-3.5 h-3.5" />
+        </button>
+        <button
+          type="button"
+          onClick={onToggleMarkupMode}
+          title="Chú thích ảnh: Mũi tên, Số 1-2-3, Che mờ Blur, Mosaic, Ô khung, Chữ (Phím A)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors relative"
+          style={{
+            background: markupMode ? "var(--accent-soft)" : "transparent",
+            color: markupMode ? "var(--accent-text)" : "var(--ink-2)",
+          }}
+        >
+          <PenTool className="w-3.5 h-3.5" />
+          {annotations.length > 0 && (
+            <span
+              className="absolute -top-0.5 -right-0.5 w-3.5 h-3.5 rounded-full text-[8px] font-mono-num flex items-center justify-center"
+              style={{ background: "var(--accent)", color: "#FFFFFF" }}
+            >
+              {annotations.length}
+            </span>
+          )}
+        </button>
+        <button
+          type="button"
+          onClick={onToggleLogoMode}
+          title="Gắn Logo Thương hiệu PNG / Watermark Tile (Phím L)"
+          className="p-1.5 rounded-full cursor-pointer transition-colors relative"
+          style={{
+            background: logoMode ? "var(--accent-soft)" : "transparent",
+            color: logoMode ? "var(--accent-text)" : "var(--ink-2)",
+          }}
+        >
+          <Stamp className="w-3.5 h-3.5" />
+          {logoOverlay.enabled && logoOverlay.logo_path && (
+            <span
+              className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full"
+              style={{ background: "var(--ok)" }}
+            />
+          )}
         </button>
         <button
           type="button"

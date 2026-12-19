@@ -773,3 +773,149 @@ int32_t tphoto_vision_detect_faces_json(
         return 0;
     }
 }
+
+/// Render crisp UTF-8 text (full Vietnamese diacritics via macOS CoreText) with optional rounded pill background
+/// into a straight premultiplied RGBA8 bitmap buffer allocated via malloc (caller frees via tphoto_free_buf).
+int32_t tphoto_render_text_rgba(
+    const char *text_utf8,
+    float font_size,
+    int32_t bold,
+    float text_r,
+    float text_g,
+    float text_b,
+    float text_a,
+    float bg_r,
+    float bg_g,
+    float bg_b,
+    float bg_a,
+    float pad_x,
+    float pad_y,
+    float corner_radius,
+    uint32_t *out_w,
+    uint32_t *out_h,
+    uint8_t **out_rgba
+) {
+    if (!text_utf8 || !out_w || !out_h || !out_rgba) return -1;
+    *out_w = 0;
+    *out_h = 0;
+    *out_rgba = NULL;
+
+    @autoreleasepool {
+        NSString *nsText = [NSString stringWithUTF8String:text_utf8];
+        if (!nsText || nsText.length == 0) return -2;
+
+        CGFloat fSize = fmax(10.0, fmin(400.0, (CGFloat)font_size));
+        CFStringRef fontName = bold ? CFSTR("HelveticaNeue-Bold") : CFSTR("HelveticaNeue-Medium");
+        CTFontRef font = CTFontCreateWithName(fontName, fSize, NULL);
+        if (!font) {
+            font = CTFontCreateUIFontForLanguage(kCTFontUIFontSystem, fSize, NULL);
+        }
+        if (!font) return -3;
+
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGFloat fgComps[4] = { text_r, text_g, text_b, text_a };
+        CGColorRef fgColor = CGColorCreate(cs, fgComps);
+
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
+            (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)fgColor,
+        };
+        NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:nsText attributes:attrs];
+        CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+
+        CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
+        double lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
+        CGFloat shadowMargin = ceil(fSize * 0.16) + 3.0;
+        CGFloat px = fmax(0.0, (CGFloat)pad_x);
+        CGFloat py = fmax(0.0, (CGFloat)pad_y);
+        CGFloat boxW = ceil(lineW) + px * 2.0;
+        CGFloat boxH = ceil(ascent + descent) + py * 2.0;
+
+        uint32_t w = (uint32_t)fmax(4.0, fmin(4096.0, ceil(boxW + shadowMargin * 2.0)));
+        uint32_t h = (uint32_t)fmax(4.0, fmin(4096.0, ceil(boxH + shadowMargin * 2.0)));
+
+        size_t bytes = (size_t)w * (size_t)h * 4;
+        uint8_t *buf = (uint8_t *)calloc(bytes, 1);
+        if (!buf) {
+            CFRelease(line);
+            CFRelease(font);
+            CGColorRelease(fgColor);
+            CGColorSpaceRelease(cs);
+            return -4;
+        }
+
+        CGContextRef ctx = CGBitmapContextCreate(
+            buf, w, h, 8, (size_t)w * 4, cs,
+            (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
+        );
+        if (!ctx) {
+            free(buf);
+            CFRelease(line);
+            CFRelease(font);
+            CGColorRelease(fgColor);
+            CGColorSpaceRelease(cs);
+            return -5;
+        }
+
+        CGContextSetAllowsAntialiasing(ctx, true);
+        CGContextSetShouldAntialias(ctx, true);
+        CGContextSetAllowsFontSmoothing(ctx, true);
+        CGContextSetShouldSmoothFonts(ctx, true);
+
+        CGRect pillRect = CGRectMake(shadowMargin, shadowMargin, boxW, boxH);
+        if (bg_a > 0.01f) {
+            CGFloat bgComps[4] = { bg_r, bg_g, bg_b, bg_a };
+            CGColorRef bgColor = CGColorCreate(cs, bgComps);
+            CGFloat shComps[4] = { 0.0, 0.0, 0.0, 0.45 };
+            CGColorRef shColor = CGColorCreate(cs, shComps);
+
+            CGContextSaveGState(ctx);
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -2.0), fmax(3.0, fSize * 0.14), shColor);
+            CGContextSetFillColorWithColor(ctx, bgColor);
+            CGFloat cr = fmin(fmax(0.0, (CGFloat)corner_radius), fmin(boxW, boxH) * 0.5);
+            CGPathRef pill = CGPathCreateWithRoundedRect(pillRect, cr, cr, NULL);
+            CGContextAddPath(ctx, pill);
+            CGContextFillPath(ctx);
+            CGPathRelease(pill);
+            CGContextRestoreGState(ctx);
+
+            CGColorRelease(bgColor);
+            CGColorRelease(shColor);
+        } else {
+            CGFloat shComps[4] = { 0.0, 0.0, 0.0, 0.72 };
+            CGColorRef shColor = CGColorCreate(cs, shComps);
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -1.5), fmax(2.5, fSize * 0.12), shColor);
+            CGColorRelease(shColor);
+        }
+
+        CGFloat textX = shadowMargin + px;
+        CGFloat textY = shadowMargin + py + descent;
+        CGContextSetTextPosition(ctx, textX, textY);
+        CTLineDraw(line, ctx);
+
+        CGContextRelease(ctx);
+        CFRelease(line);
+        CFRelease(font);
+        CGColorRelease(fgColor);
+        CGColorSpaceRelease(cs);
+
+        // Flip vertical from CoreGraphics bottom-up to standard top-down scanlines
+        size_t rowBytes = (size_t)w * 4;
+        uint8_t *tmpRow = (uint8_t *)malloc(rowBytes);
+        if (tmpRow) {
+            for (uint32_t y = 0; y < h / 2; y++) {
+                uint8_t *top = buf + (size_t)y * rowBytes;
+                uint8_t *bot = buf + (size_t)(h - 1 - y) * rowBytes;
+                memcpy(tmpRow, top, rowBytes);
+                memcpy(top, bot, rowBytes);
+                memcpy(bot, tmpRow, rowBytes);
+            }
+            free(tmpRow);
+        }
+
+        *out_w = w;
+        *out_h = h;
+        *out_rgba = buf;
+        return 0;
+    }
+}

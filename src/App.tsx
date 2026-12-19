@@ -6,6 +6,8 @@ import { api, type ExportOptions } from "./engine/tauriApi";
 import type { LiveHistogram } from "./engine/webglPipeline";
 import {
   type AiEditSuggestion,
+  type AnnotationItem,
+  type BrandLogoItem,
   type BrushStroke,
   type BuiltinLutInfo,
   type CanvasBackdrop,
@@ -19,6 +21,7 @@ import {
   type LlmDiscoveryResult,
   type LocalLutFile,
   type LocalMask,
+  type LogoOverlayParams,
   type LutTexturePayload,
   type McpHubInfo,
   type PhotoPreset,
@@ -30,6 +33,7 @@ import {
   type StudioMode,
   type TetherStatus,
   defaultDevelopParams,
+  defaultLogoOverlayParams,
   defaultOpticalLensBlur,
   defaultPortraitParams,
   scaleDevelopParams,
@@ -45,6 +49,7 @@ import { Filmstrip } from "./components/Filmstrip";
 import { PluginsLabView } from "./components/PluginsLabView";
 import { AiMcpHubView } from "./components/AiMcpHubView";
 import { ExportModal } from "./components/ExportModal";
+import { BatchFolderStudioModal } from "./components/BatchFolderStudioModal";
 import { ShortcutModal } from "./components/ShortcutModal";
 import { TrayPopoverView } from "./components/TrayPopoverView";
 
@@ -129,6 +134,10 @@ const MainStudioApp: React.FC = () => {
   const [maskBrushMode, setMaskBrushMode] = useState(false);
   const [objectRemoveMode, setObjectRemoveMode] = useState(false);
   const [objectRemoveBusy, setObjectRemoveBusy] = useState(false);
+  const [markupMode, setMarkupMode] = useState(false);
+  const [logoMode, setLogoMode] = useState(false);
+  const [savedLogos, setSavedLogos] = useState<BrandLogoItem[]>([]);
+  const [batchStudioOpen, setBatchStudioOpen] = useState(false);
   const [aiMaskBusy, setAiMaskBusy] = useState(false);
   const [faceAnalysis, setFaceAnalysis] = useState<FaceStudioAnalysis | null>(null);
   const [quickAiOpen, setQuickAiOpen] = useState(false);
@@ -196,7 +205,13 @@ const MainStudioApp: React.FC = () => {
   const displayedParams = useMemo(() => {
     if (hoverPreset) {
       const scaled = scaleDevelopParams(hoverPreset.params, presetAmount);
-      return { ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] };
+      return {
+        ...scaled,
+        crop: params.crop,
+        heal_spots: params.heal_spots ?? [],
+        annotations: params.annotations ?? [],
+        logo_overlay: params.logo_overlay ?? defaultLogoOverlayParams(),
+      };
     }
     return params;
   }, [hoverPreset, presetAmount, params]);
@@ -257,6 +272,8 @@ const MainStudioApp: React.FC = () => {
     setFaceAnalysis(null);
     setMaskBrushMode(false);
     setObjectRemoveMode(false);
+    setMarkupMode(false);
+    setLogoMode(false);
     setParams(photo.develop);
     setActivePresetId(null);
     setActivePresetRaw(null);
@@ -300,13 +317,12 @@ const MainStudioApp: React.FC = () => {
     }
   }, []);
 
-  // Initial Studio Boot: Restore persisted settings + Catalog + Presets + LUTs + Plugins + MCP Hub + Live agy-forge
+  // Initial Studio Boot: Restore persisted settings + Catalog first (<150ms canvas ready), then hydrate Presets/LUTs/Logos asynchronously
   useEffect(() => {
     const boot = async () => {
-      const [cat, colls, pr, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance, savedLang, tStatus] = await Promise.all([
+      const [cat, colls, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance, savedLang, tStatus] = await Promise.all([
         api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
         api.listCollections().catch(() => [] as CatalogCollection[]),
-        api.listAllPresets().catch(() => [] as PhotoPreset[]),
         api.listBuiltinLuts().catch(() => [] as BuiltinLutInfo[]),
         api.listPlugins().catch(() => [] as PluginInfo[]),
         api.getMcpHubInfo().catch(() => null),
@@ -353,7 +369,6 @@ const MainStudioApp: React.FC = () => {
       }
       setPhotos(cat);
       setCollections(colls);
-      setPresets(pr);
       setBuiltinLuts(luts);
       setPlugins(plugs);
       setMcpInfo(mcp);
@@ -361,13 +376,20 @@ const MainStudioApp: React.FC = () => {
       if (cat.length > 0) {
         openPhoto(cat[0]);
       }
-      // Auto-discover local agy-forge (127.0.0.1:24180/v1/models) and enable live LLM Bridge seamlessly when online
-      discoverLlm(initialEndpoint, initialApiKey, autoEnable);
-      // Discover local Photoshop (.cube/.3dl/.look) & ON1 (.cube) LUTs without re-parsing XMP presets
+      // Hydrate 544+ presets, local Adobe/ON1 LUTs, Brand Logos & live agy-forge off the main thread without blocking canvas boot
+      api
+        .listAllPresets()
+        .then(setPresets)
+        .catch(() => {});
       api
         .listLocalLuts()
         .then(setLocalLuts)
         .catch(() => {});
+      api
+        .listBrandLogos()
+        .then(setSavedLogos)
+        .catch(() => {});
+      discoverLlm(initialEndpoint, initialApiKey, autoEnable);
     };
     boot();
   }, [loadThumbnails, openPhoto, discoverLlm]);
@@ -509,12 +531,18 @@ const MainStudioApp: React.FC = () => {
       setHoverPreset(null);
       const scaled = scaleDevelopParams(preset.params, presetAmount);
       commitParams(
-        { ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] },
+        {
+          ...scaled,
+          crop: params.crop,
+          heal_spots: params.heal_spots ?? [],
+          annotations: params.annotations ?? [],
+          logo_overlay: params.logo_overlay ?? defaultLogoOverlayParams(),
+        },
         `Preset: ${preset.name}`,
       );
       notify(`Đã áp Preset "${preset.name}" (${Math.round(presetAmount)}%).`);
     },
-    [presetAmount, params.crop, params.heal_spots, commitParams, notify],
+    [presetAmount, params.crop, params.heal_spots, params.annotations, params.logo_overlay, commitParams, notify],
   );
 
   const handlePresetAmountChange = useCallback(
@@ -522,10 +550,16 @@ const MainStudioApp: React.FC = () => {
       setPresetAmount(val);
       if (activePresetRaw) {
         const scaled = scaleDevelopParams(activePresetRaw, val);
-        commitParams({ ...scaled, crop: params.crop, heal_spots: params.heal_spots ?? [] });
+        commitParams({
+          ...scaled,
+          crop: params.crop,
+          heal_spots: params.heal_spots ?? [],
+          annotations: params.annotations ?? [],
+          logo_overlay: params.logo_overlay ?? defaultLogoOverlayParams(),
+        });
       }
     },
-    [activePresetRaw, params.crop, params.heal_spots, commitParams],
+    [activePresetRaw, params.crop, params.heal_spots, params.annotations, params.logo_overlay, commitParams],
   );
 
   const handleRunPlugin = useCallback(
@@ -762,22 +796,97 @@ const MainStudioApp: React.FC = () => {
     async (strokes: BrushStroke[]) => {
       if (!activePhotoId || strokes.length === 0) return;
       setObjectRemoveBusy(true);
-      notify("Đang xoá vật thể độ phân giải gốc bằng Multi-Band PatchMatch (Rust Rayon)...");
+      notify("Đang tái tạo nền độ phân giải gốc bằng 3-Level Pyramid PatchMatch + Harmonic Blend...");
       try {
-        const created = await api.aiRemoveObjectBrush(activePhotoId, strokes);
+        const updated = await api.aiRemoveObjectBrush(activePhotoId, strokes, true);
         const fresh = await api.listCatalogPhotos();
         setPhotos(fresh);
-        loadThumbnails([created]);
-        openPhoto(created);
-        setObjectRemoveMode(false);
-        notify(`Đã xoá vật thể & lưu bản gốc mới: ${created.filename}`);
+        const prev = await api.getPhotoPreview(updated.id, 1800);
+        setActivePreviewUrl(prev.data_url);
+        loadThumbnails([updated]);
+        notify(`Đã xoá vật thể liền mạch tại chỗ (${updated.filename}) — có thể tô tiếp hoặc bấm Ảnh gốc để khôi phục.`);
       } catch (err) {
         notify(`Lỗi AI Object Removal: ${String(err)}`);
       } finally {
         setObjectRemoveBusy(false);
       }
     },
-    [activePhotoId, loadThumbnails, openPhoto, notify],
+    [activePhotoId, loadThumbnails, notify],
+  );
+
+  const handleRestoreOriginalSource = useCallback(async () => {
+    if (!activePhotoId) return;
+    setObjectRemoveBusy(true);
+    try {
+      const restored = await api.restorePhotoOriginalSource(activePhotoId);
+      const fresh = await api.listCatalogPhotos();
+      setPhotos(fresh);
+      const prev = await api.getPhotoPreview(restored.id, 1800);
+      setActivePreviewUrl(prev.data_url);
+      loadThumbnails([restored]);
+      notify(`Đã khôi phục file ảnh gốc ban đầu (${restored.filename}).`);
+    } catch (err) {
+      notify(`${String(err)}`);
+    } finally {
+      setObjectRemoveBusy(false);
+    }
+  }, [activePhotoId, loadThumbnails, notify]);
+
+  const handleImportBrandLogo = useCallback(async () => {
+    const file = await api.pickLogoFile();
+    if (!file) return;
+    try {
+      const added = await api.importBrandLogo(file);
+      const list = await api.listBrandLogos();
+      setSavedLogos(list);
+      const curLogo = params.logo_overlay ?? defaultLogoOverlayParams();
+      commitParams(
+        {
+          ...params,
+          logo_overlay: { ...curLogo, enabled: true, logo_path: added.path },
+        },
+        `Nạp Logo: ${added.name}`,
+      );
+      notify(`Đã nạp & lưu Brand Logo "${added.name}" (${added.width}×${added.height}).`);
+    } catch (err) {
+      notify(`Lỗi nạp Logo: ${String(err)}`);
+    }
+  }, [params, commitParams, notify]);
+
+  const handleDeleteBrandLogo = useCallback(
+    async (logoId: string) => {
+      try {
+        await api.deleteBrandLogo(logoId);
+        const list = await api.listBrandLogos();
+        setSavedLogos(list);
+        notify("Đã xoá Logo khỏi thư viện.");
+      } catch (err) {
+        notify(`Lỗi xoá Logo: ${String(err)}`);
+      }
+    },
+    [notify],
+  );
+
+  const handleOpenSampleInDevelop = useCallback(
+    async (filePath: string) => {
+      const existing = photos.find((p) => p.path === filePath);
+      if (existing) {
+        await openPhoto(existing);
+        setMode("develop");
+        notify(`Đang mở ảnh mẫu "${existing.filename}" — chỉnh xong bấm Batch (⌘⇧B) để áp cho cả thư mục!`);
+        return;
+      }
+      const added = await api.importPhotos([filePath]);
+      if (added.length > 0) {
+        const fresh = await api.listCatalogPhotos();
+        setPhotos(fresh);
+        loadThumbnails(added);
+        await openPhoto(added[0]);
+        setMode("develop");
+        notify(`Đã mở ảnh mẫu "${added[0].filename}" trong Develop — chỉnh màu xong bấm Batch (⌘⇧B) để chạy toàn thư mục!`);
+      }
+    },
+    [photos, openPhoto, loadThumbnails, notify],
   );
 
   // Keep mutable handlers in a ref so Tauri IPC event listeners mount ONCE and never thrash on slider drags!
@@ -938,6 +1047,9 @@ const MainStudioApp: React.FC = () => {
       } else if (meta && e.key.toLowerCase() === "e") {
         e.preventDefault();
         setExportOpen(true);
+      } else if (meta && e.shiftKey && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        setBatchStudioOpen(true);
       } else if (meta && e.shiftKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         setCommandPaletteOpen((v) => !v);
@@ -969,13 +1081,35 @@ const MainStudioApp: React.FC = () => {
         setHealMode(false);
         setMaskBrushMode(false);
         setObjectRemoveMode(false);
+        setMarkupMode(false);
+        setLogoMode(false);
         setCropMode((c) => !c);
       } else if (e.key.toLowerCase() === "h") {
         setCropMode(false);
         setWbPickerActive(false);
         setMaskBrushMode(false);
         setObjectRemoveMode(false);
+        setMarkupMode(false);
+        setLogoMode(false);
         setHealMode((h) => !h);
+      } else if (e.key.toLowerCase() === "a") {
+        setCropMode(false);
+        setWbPickerActive(false);
+        setHealMode(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
+        setLogoMode(false);
+        setMode("develop");
+        setMarkupMode((v) => !v);
+      } else if (e.key.toLowerCase() === "l") {
+        setCropMode(false);
+        setWbPickerActive(false);
+        setHealMode(false);
+        setMaskBrushMode(false);
+        setObjectRemoveMode(false);
+        setMarkupMode(false);
+        setMode("develop");
+        setLogoMode((v) => !v);
       } else if (e.key.toLowerCase() === "o") {
         setShowMaskOverlay((v) => !v);
       } else if (e.key.toLowerCase() === "b") {
@@ -986,6 +1120,8 @@ const MainStudioApp: React.FC = () => {
         setHealMode(false);
         setMaskBrushMode(false);
         setObjectRemoveMode(false);
+        setMarkupMode(false);
+        setLogoMode(false);
         setWbPickerActive((w) => !w);
       } else if (e.key === "Escape") {
         setWbPickerActive(false);
@@ -993,10 +1129,13 @@ const MainStudioApp: React.FC = () => {
         setHealMode(false);
         setMaskBrushMode(false);
         setObjectRemoveMode(false);
+        setMarkupMode(false);
+        setLogoMode(false);
         setQuickAiOpen(false);
         setShortcutsOpen(false);
         setCommandPaletteOpen(false);
         setExportOpen(false);
+        setBatchStudioOpen(false);
       } else if (e.key === "F6") {
         setShowFilmstrip((v) => !v);
       } else if (e.key === "F7") {
@@ -1184,6 +1323,10 @@ const MainStudioApp: React.FC = () => {
       { id: "tplugin-in", title: "Nhập gói mở rộng .tplugin SDK", category: "SDK", run: handleImportTplugin },
       { id: "tplugin-out", title: "Xuất Grade + Film Lab + Effect Stack ra .tplugin", category: "SDK", run: handleExportTplugin },
       { id: "import", title: "Nhập ảnh / Camera RAW vào Studio", category: "File", shortcut: "⌘O", run: handleImportFiles },
+      { id: "batch-folder", title: "Lightroom Batch Folder Studio (Auto Crop + Preset + Logo + Đổi tên)", category: "Batch", shortcut: "⌘⇧B", keywords: "folder batch rename auto crop logo preset", run: () => setBatchStudioOpen(true) },
+      { id: "markup-studio", title: "Chú thích ảnh: Mũi tên, Số 1-2-3, Che mờ Blur, Mosaic, Ô khung, Chữ", category: "Markup", shortcut: "A", keywords: "arrow blur mosaic badge text rect", run: () => { setMode("develop"); setMarkupMode(true); setLogoMode(false); setCropMode(false); setHealMode(false); setObjectRemoveMode(false); } },
+      { id: "brand-logo", title: "Gắn Logo Thương hiệu PNG / Watermark Tile", category: "Brand", shortcut: "L", keywords: "logo png watermark brand", run: () => { setMode("develop"); setLogoMode(true); setMarkupMode(false); setCropMode(false); setHealMode(false); setObjectRemoveMode(false); } },
+      { id: "restore-orig", title: "Khôi phục ảnh gốc ban đầu trước khi AI Xoá vật thể", category: "Retouch", run: () => void handleRestoreOriginalSource() },
       { id: "export", title: "Xuất ảnh (16-bit PNG/TIFF, HEIC, AVIF, HDR JPEG)", category: "File", shortcut: "⌘E", run: () => setExportOpen(true) },
       { id: "toggle-lang", title: `Chuyển ngôn ngữ giao diện (${lang === "vi" ? "Tiếng Việt → English" : "English → Tiếng Việt"})`, category: "UI", run: () => { const nxt: StudioLang = lang === "vi" ? "en" : "vi"; setLang(nxt); api.setAppSetting("studio_lang", nxt).catch(() => {}); } },
       { id: "toggle-theme", title: `Chuyển giao diện (${theme === "dark" ? "Tối → Sáng" : "Sáng → Tối"})`, category: "UI", run: () => { const nxt = theme === "dark" ? "light" : "dark"; setTheme(nxt); api.setAppSetting("studio_appearance", JSON.stringify({ theme: nxt, glassLevel })).catch(() => {}); api.syncAppearanceAcrossWindows(nxt, glassLevel).catch(() => {}); } },
@@ -1210,6 +1353,7 @@ const MainStudioApp: React.FC = () => {
     handleImportTplugin,
     handleExportTplugin,
     handleImportFiles,
+    handleRestoreOriginalSource,
     lang,
     theme,
     glassLevel,
@@ -1283,6 +1427,7 @@ const MainStudioApp: React.FC = () => {
         onUndo={handleUndo}
         onRedo={handleRedo}
         onImport={handleImportFiles}
+        onOpenBatchStudio={() => setBatchStudioOpen(true)}
         onExport={() => setExportOpen(true)}
         onShowShortcuts={() => setShortcutsOpen(true)}
         onOpenPalette={() => setCommandPaletteOpen(true)}
@@ -1461,6 +1606,7 @@ const MainStudioApp: React.FC = () => {
             notify(`Đã đồng bộ công thức màu hiện tại lên ${count} ảnh!`);
           }}
           onBatchExport={() => setExportOpen(true)}
+          onOpenBatchStudio={() => setBatchStudioOpen(true)}
           onMergeHdr={() => handleComputationalMerge("hdr")}
           onStitchPanorama={() => handleComputationalMerge("pano")}
           onMergeFocusStack={() => handleComputationalMerge("focus")}
@@ -1541,11 +1687,17 @@ const MainStudioApp: React.FC = () => {
               cropMode={cropMode}
               onToggleCropMode={() => {
                 setHealMode(false);
+                setObjectRemoveMode(false);
+                setMarkupMode(false);
+                setLogoMode(false);
                 setCropMode((c) => !c);
               }}
               wbPickerActive={wbPickerActive}
               onToggleWbPicker={() => {
                 setHealMode(false);
+                setObjectRemoveMode(false);
+                setMarkupMode(false);
+                setLogoMode(false);
                 setWbPickerActive((w) => !w);
               }}
               onWbPickAbsolute={(temperature, tint) => {
@@ -1564,6 +1716,10 @@ const MainStudioApp: React.FC = () => {
               onToggleHealMode={() => {
                 setCropMode(false);
                 setWbPickerActive(false);
+                setObjectRemoveMode(false);
+                setMaskBrushMode(false);
+                setMarkupMode(false);
+                setLogoMode(false);
                 setHealMode((h) => !h);
               }}
               onHealSpotsChange={(heal_spots, label) =>
@@ -1622,10 +1778,42 @@ const MainStudioApp: React.FC = () => {
                 setWbPickerActive(false);
                 setHealMode(false);
                 setMaskBrushMode(false);
+                setMarkupMode(false);
+                setLogoMode(false);
                 setObjectRemoveMode((v) => !v);
               }}
               onCommitObjectRemoval={handleCommitObjectRemoval}
               objectRemoveBusy={objectRemoveBusy}
+              onRestoreOriginalSource={handleRestoreOriginalSource}
+              markupMode={markupMode}
+              onToggleMarkupMode={() => {
+                setCropMode(false);
+                setWbPickerActive(false);
+                setHealMode(false);
+                setMaskBrushMode(false);
+                setObjectRemoveMode(false);
+                setLogoMode(false);
+                setMarkupMode((v) => !v);
+              }}
+              onAnnotationsChange={(annotations: AnnotationItem[], label?: string) =>
+                commitParams({ ...params, annotations }, label)
+              }
+              logoMode={logoMode}
+              onToggleLogoMode={() => {
+                setCropMode(false);
+                setWbPickerActive(false);
+                setHealMode(false);
+                setMaskBrushMode(false);
+                setObjectRemoveMode(false);
+                setMarkupMode(false);
+                setLogoMode((v) => !v);
+              }}
+              savedLogos={savedLogos}
+              onLogoOverlayChange={(logo_overlay: LogoOverlayParams, label?: string) =>
+                commitParams({ ...params, logo_overlay }, label)
+              }
+              onImportBrandLogo={handleImportBrandLogo}
+              onDeleteBrandLogo={handleDeleteBrandLogo}
             />
 
             {showRightDock && (
@@ -1830,6 +2018,24 @@ const MainStudioApp: React.FC = () => {
       )}
 
       {/* Modals */}
+      <BatchFolderStudioModal
+        open={batchStudioOpen}
+        onClose={() => setBatchStudioOpen(false)}
+        photos={photos}
+        selectedIds={selectedIds}
+        activePhoto={activePhoto}
+        currentParams={params}
+        presets={presets}
+        savedLogos={savedLogos}
+        onSavePreset={async (name, category) => {
+          await api.saveCustomPreset(name, category, "T-Photo Batch Sample Preset", params);
+          const fresh = await api.listAllPresets();
+          setPresets(fresh);
+        }}
+        onImportLogo={handleImportBrandLogo}
+        onOpenSampleInDevelop={handleOpenSampleInDevelop}
+        onNotify={notify}
+      />
       <ExportModal
         open={exportOpen}
         batchCount={selectedIds.length > 1 ? selectedIds.length : 1}

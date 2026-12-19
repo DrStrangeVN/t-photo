@@ -747,6 +747,125 @@ impl EffectLayer {
     }
 }
 
+/// Visual Markup / Annotation tool kinds (normalized post-crop 0..=1 coords, non-destructive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnnotationKind {
+    #[default]
+    Arrow,
+    StepBadge,
+    BlurBox,
+    MosaicBox,
+    Rect,
+    Ellipse,
+    Line,
+    Text,
+}
+
+/// Non-destructive interactive visual markup item (arrows, numbered steps, privacy blur/mosaic, boxes, text).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AnnotationItem {
+    pub id: String,
+    pub kind: AnnotationKind,
+    pub visible: bool,
+    /// Primary point / box corner 1 (normalized 0..=1)
+    pub x1: f32,
+    pub y1: f32,
+    /// Secondary point / box corner 2 (normalized 0..=1)
+    pub x2: f32,
+    pub y2: f32,
+    /// Hex color string (e.g. `"#F43F5E"`)
+    pub color: String,
+    /// Optional pill/badge background hex color (`""` = transparent)
+    pub bg_color: String,
+    /// Stroke thickness relative to image short edge (1..=30, default 4.5)
+    pub stroke_width: f32,
+    /// Fill opacity for Rect/Ellipse highlighter (0..=100)
+    pub fill_opacity: f32,
+    /// Blur strength or Mosaic block density (10..=100)
+    pub strength: f32,
+    /// Corner radius percentage (0..=50)
+    pub corner_radius: f32,
+    /// Step number (`1, 2, 3...`) for `StepBadge`
+    pub number: u32,
+    /// Text content for `Text` callout (full UTF-8 Vietnamese supported)
+    pub text: String,
+    /// Font / badge size percentage relative to short edge (1.5..=14.0)
+    pub font_size: f32,
+    /// Overall opacity (0..=100)
+    pub opacity: f32,
+    /// Double-ended arrow toggle
+    pub double_arrow: bool,
+}
+
+impl Default for AnnotationItem {
+    fn default() -> Self {
+        Self {
+            id: "ann-1".to_string(),
+            kind: AnnotationKind::Arrow,
+            visible: true,
+            x1: 0.3,
+            y1: 0.5,
+            x2: 0.65,
+            y2: 0.35,
+            color: "#F43F5E".to_string(),
+            bg_color: "rgba(15,17,22,0.82)".to_string(),
+            stroke_width: 4.5,
+            fill_opacity: 0.0,
+            strength: 65.0,
+            corner_radius: 8.0,
+            number: 1,
+            text: "Ghi chú".to_string(),
+            font_size: 4.2,
+            opacity: 100.0,
+            double_arrow: false,
+        }
+    }
+}
+
+/// Non-destructive Brand Image Logo overlay (PNG/WebP/JPG alpha composited at full resolution).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LogoOverlayParams {
+    pub enabled: bool,
+    /// Absolute path to saved PNG/WebP/JPG logo file
+    pub logo_path: String,
+    /// `"top_left" | "top_center" | "top_right" | "center_left" | "center" | "center_right" | "bottom_left" | "bottom_center" | "bottom_right" | "custom" | "tile"`
+    pub anchor: String,
+    /// Custom normalized center X (0..=1) used when `anchor == "custom"`
+    pub x: f32,
+    /// Custom normalized center Y (0..=1) used when `anchor == "custom"`
+    pub y: f32,
+    /// Logo width relative to image short edge (4..=65%)
+    pub scale: f32,
+    /// Opacity (5..=100%)
+    pub opacity: f32,
+    /// Rotation in degrees (-180..=180)
+    pub rotation: f32,
+    /// Edge padding percentage for anchored placements (0..=15%)
+    pub margin: f32,
+    /// `"normal" | "multiply" | "screen" | "soft_light"`
+    pub blend_mode: String,
+}
+
+impl Default for LogoOverlayParams {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            logo_path: String::new(),
+            anchor: "bottom_right".to_string(),
+            x: 0.86,
+            y: 0.88,
+            scale: 16.0,
+            opacity: 85.0,
+            rotation: 0.0,
+            margin: 3.5,
+            blend_mode: "normal".to_string(),
+        }
+    }
+}
+
 /// Complete non-destructive Lightroom PV11+ Develop parameter graph.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -805,6 +924,10 @@ pub struct DevelopParams {
     // Phase 4 True Linear Photochemical Film Lab + Modular Non-Destructive Effect Stack
     pub film_lab: FilmLabParams,
     pub effect_stack: Vec<EffectLayer>,
+
+    // Phase 5 Visual Markup Annotations (Arrows, Numbered Steps, Blur/Mosaic, Boxes, Text) & Brand Logo Overlay
+    pub annotations: Vec<AnnotationItem>,
+    pub logo_overlay: LogoOverlayParams,
 }
 
 impl Default for DevelopParams {
@@ -843,6 +966,8 @@ impl Default for DevelopParams {
             portrait: PortraitParams::default(),
             film_lab: FilmLabParams::default(),
             effect_stack: Vec::new(),
+            annotations: Vec::new(),
+            logo_overlay: LogoOverlayParams::default(),
         }
     }
 }
@@ -934,14 +1059,20 @@ impl DevelopParams {
             portrait: self.portrait.scale(f),
             film_lab: self.film_lab.scale(f),
             effect_stack: self.effect_stack.iter().map(|e| e.scale(f)).collect(),
+            annotations: self.annotations.clone(),
+            logo_overlay: self.logo_overlay.clone(),
         }
     }
 
-    /// Merge non-crop develop look onto existing photo while preserving user's crop, geometry, heal spots & detected face/depth maps.
+    /// Merge non-crop develop look onto existing photo while preserving user's crop, geometry, heal spots, annotations & detected face/depth maps.
     pub fn apply_look_preserving_crop(&self, look: &DevelopParams, amount_percent: f32) -> Self {
         let mut next = look.scaled(amount_percent);
         next.crop = self.crop;
         next.heal_spots = self.heal_spots.clone();
+        next.annotations = self.annotations.clone();
+        if !next.logo_overlay.enabled && self.logo_overlay.enabled {
+            next.logo_overlay = self.logo_overlay.clone();
+        }
         if next.portrait.face_boxes.is_empty() && !self.portrait.face_boxes.is_empty() {
             next.portrait.face_boxes = self.portrait.face_boxes.clone();
         }

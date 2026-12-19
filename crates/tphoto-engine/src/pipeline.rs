@@ -66,7 +66,7 @@ fn evaluate_heal_spots(
     base_rgb: [f32; 3],
 ) -> [f32; 3] {
     let mut col = base_rgb;
-    for spot in spots.iter().take(16) {
+    for spot in spots.iter().take(64) {
         let rad = spot.radius.clamp(0.004, 0.25);
         let dx = (nx - spot.x) * aspect;
         let dy = ny - spot.y;
@@ -85,18 +85,29 @@ fn evaluate_heal_spots(
         let donor = sample_rgb_bilinear(img, du, dv);
 
         let patched = if spot.heal_mode {
-            let rx = (rad * 1.08) / aspect.max(1e-4);
-            let ry = rad * 1.08;
+            let rx = (rad * 1.12) / aspect.max(1e-4);
+            let ry = rad * 1.12;
+            let drx = rx * std::f32::consts::FRAC_1_SQRT_2;
+            let dry = ry * std::f32::consts::FRAC_1_SQRT_2;
+            // 8-tap circular perimeter ring color/luminance match (zero blotch on smooth gradients)
             let ring_avg = |cx: f32, cy: f32| -> [f32; 3] {
-                let s0 = sample_rgb_bilinear(img, cx - rx, cy);
-                let s1 = sample_rgb_bilinear(img, cx + rx, cy);
-                let s2 = sample_rgb_bilinear(img, cx, cy - ry);
-                let s3 = sample_rgb_bilinear(img, cx, cy + ry);
-                [
-                    (s0[0] + s1[0] + s2[0] + s3[0]) * 0.25,
-                    (s0[1] + s1[1] + s2[1] + s3[1]) * 0.25,
-                    (s0[2] + s1[2] + s2[2] + s3[2]) * 0.25,
-                ]
+                let taps = [
+                    sample_rgb_bilinear(img, cx - rx, cy),
+                    sample_rgb_bilinear(img, cx + rx, cy),
+                    sample_rgb_bilinear(img, cx, cy - ry),
+                    sample_rgb_bilinear(img, cx, cy + ry),
+                    sample_rgb_bilinear(img, cx - drx, cy - dry),
+                    sample_rgb_bilinear(img, cx + drx, cy - dry),
+                    sample_rgb_bilinear(img, cx - drx, cy + dry),
+                    sample_rgb_bilinear(img, cx + drx, cy + dry),
+                ];
+                let mut acc = [0.0f32; 3];
+                for t in taps {
+                    acc[0] += t[0];
+                    acc[1] += t[1];
+                    acc[2] += t[2];
+                }
+                [acc[0] * 0.125, acc[1] * 0.125, acc[2] * 0.125]
             };
             let t_ring = ring_avg(spot.x, spot.y);
             let d_ring = ring_avg(spot.source_x, spot.source_y);
@@ -1536,6 +1547,14 @@ fn run_develop_stages_f32(
             ];
         }
     });
+
+    // Stage 6: Post-Grade Visual Markup Annotations (Arrows, Steps, Blur/Mosaic, Boxes, Text) & Brand Logo Overlay
+    if !params.annotations.is_empty() {
+        crate::annotations::apply_annotations_buf(&mut work, width, height, &params.annotations);
+    }
+    if params.logo_overlay.enabled && !params.logo_overlay.logo_path.is_empty() {
+        crate::annotations::apply_logo_overlay_buf(&mut work, width, height, &params.logo_overlay);
+    }
 
     work
 }

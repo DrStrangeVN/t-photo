@@ -207,8 +207,8 @@ uniform vec4 u_pointRange[8]; // hue_range, sat_range, lum_range, 0
 
 uniform int u_healCount;
 uniform float u_outAspect;
-uniform vec4 u_healPos[16];  // x, y, source_x, source_y
-uniform vec4 u_healMeta[16]; // radius, feather, opacity, heal_mode (>0.5 heal, <=0.5 clone)
+uniform vec4 u_healPos[64];  // x, y, source_x, source_y
+uniform vec4 u_healMeta[64]; // radius, feather, opacity, heal_mode (>0.5 heal, <=0.5 clone)
 
 ${SHARED_GLSL}
 
@@ -538,7 +538,7 @@ vec3 applyHealSpots(vec2 postUv, vec3 baseCol) {
     return baseCol;
   }
   vec3 col = baseCol;
-  for (int i = 0; i < 16; i++) {
+  for (int i = 0; i < 64; i++) {
     if (i >= u_healCount) break;
     vec4 hp = u_healPos[i];
     vec4 hm = u_healMeta[i];
@@ -555,19 +555,29 @@ vec3 applyHealSpots(vec2 postUv, vec3 baseCol) {
     vec3 donor = sampleMappedSource(donorUv);
     vec3 patched = donor;
     if (hm.w > 0.5) {
-      float rx = (rad * 1.08) / max(u_outAspect, 1e-4);
-      float ry = rad * 1.08;
-      vec3 tRing = 0.25 * (
+      float rx = (rad * 1.12) / max(u_outAspect, 1e-4);
+      float ry = rad * 1.12;
+      float drx = rx * 0.70710678;
+      float dry = ry * 0.70710678;
+      vec3 tRing = 0.125 * (
         sampleMappedSource(hp.xy + vec2(-rx, 0.0)) +
         sampleMappedSource(hp.xy + vec2( rx, 0.0)) +
         sampleMappedSource(hp.xy + vec2(0.0, -ry)) +
-        sampleMappedSource(hp.xy + vec2(0.0,  ry))
+        sampleMappedSource(hp.xy + vec2(0.0,  ry)) +
+        sampleMappedSource(hp.xy + vec2(-drx, -dry)) +
+        sampleMappedSource(hp.xy + vec2( drx, -dry)) +
+        sampleMappedSource(hp.xy + vec2(-drx,  dry)) +
+        sampleMappedSource(hp.xy + vec2( drx,  dry))
       );
-      vec3 dRing = 0.25 * (
+      vec3 dRing = 0.125 * (
         sampleMappedSource(hp.zw + vec2(-rx, 0.0)) +
         sampleMappedSource(hp.zw + vec2( rx, 0.0)) +
         sampleMappedSource(hp.zw + vec2(0.0, -ry)) +
-        sampleMappedSource(hp.zw + vec2(0.0,  ry))
+        sampleMappedSource(hp.zw + vec2(0.0,  ry)) +
+        sampleMappedSource(hp.zw + vec2(-drx, -dry)) +
+        sampleMappedSource(hp.zw + vec2( drx, -dry)) +
+        sampleMappedSource(hp.zw + vec2(-drx,  dry)) +
+        sampleMappedSource(hp.zw + vec2( drx,  dry))
       );
       patched = clamp(donor + (tRing - dRing), 0.0, 1.0);
     }
@@ -2439,6 +2449,120 @@ export class WebGLPhotoEngine {
     }
   }
 
+  /**
+   * Smart Auto-Donor Search for Spot Healing (Lightroom/Photoshop content-aware donor selection).
+   * Scans 36 candidate patches around (vx, vy) on the live 128x128 post-crop GPU frame buffer,
+   * scoring perimeter-ring color match + interior smoothness so Heal automatically samples clean
+   * matching background/skin instead of blindly jumping to x + 0.08.
+   */
+  public findBestHealDonor(vx: number, vy: number, radius: number): [number, number] {
+    const hw = this.fboHist.w;
+    const hh = this.fboHist.h;
+    const px = this.histPixels;
+    if (!px || px.length < hw * hh * 4 || hw < 16 || hh < 16) {
+      const dx = vx > 0.84 ? -Math.max(radius * 2.4, 0.06) : Math.max(radius * 2.4, 0.06);
+      return [Math.max(0.03, Math.min(0.97, vx + dx)), vy];
+    }
+
+    const sampleRgb = (nx: number, ny: number): [number, number, number] => {
+      const ix = Math.max(0, Math.min(hw - 1, Math.round(nx * (hw - 1))));
+      // WebGL readPixels row 0 is bottom -> flip Y to top-down normalized coordinates
+      const iy = Math.max(0, Math.min(hh - 1, hh - 1 - Math.round(ny * (hh - 1))));
+      const o = (iy * hw + ix) * 4;
+      return [px[o] / 255, px[o + 1] / 255, px[o + 2] / 255];
+    };
+
+    const canvas = this.gl.canvas as HTMLCanvasElement;
+    const aspect = Math.max(0.25, canvas.width / Math.max(1, canvas.height));
+    const r = Math.max(0.012, Math.min(0.18, radius));
+    const ringR = Math.max(r * 1.18, 0.02);
+
+    // Measure 8-tap target perimeter color around (vx, vy)
+    let tr = 0;
+    let tg = 0;
+    let tb = 0;
+    const targetRing: Array<[number, number, number]> = [];
+    for (let k = 0; k < 8; k++) {
+      const a = (k * Math.PI) / 4;
+      const sx = vx + (Math.cos(a) * ringR) / aspect;
+      const sy = vy + Math.sin(a) * ringR;
+      const c = sampleRgb(sx, sy);
+      targetRing.push(c);
+      tr += c[0];
+      tg += c[1];
+      tb += c[2];
+    }
+    tr /= 8;
+    tg /= 8;
+    tb /= 8;
+
+    let bestX = vx > 0.82 ? vx - Math.max(r * 2.4, 0.06) : vx + Math.max(r * 2.4, 0.06);
+    let bestY = vy;
+    let bestScore = Number.POSITIVE_INFINITY;
+
+    const ringMults = [2.15, 3.2, 4.6];
+    for (let mi = 0; mi < ringMults.length; mi++) {
+      const dist = Math.max(r * ringMults[mi], 0.032 + mi * 0.022);
+      for (let k = 0; k < 12; k++) {
+        const angle = (k * Math.PI * 2) / 12 + mi * 0.26;
+        const cx = vx + (Math.cos(angle) * dist) / aspect;
+        const cy = vy + Math.sin(angle) * dist;
+        if (cx < 0.03 || cx > 0.97 || cy < 0.03 || cy > 0.97) continue;
+
+        // Candidate interior center + 8-tap perimeter
+        const center = sampleRgb(cx, cy);
+        let cr = 0;
+        let cg = 0;
+        let cb = 0;
+        let ringMatchErr = 0;
+        let interiorVar = 0;
+        for (let t = 0; t < 8; t++) {
+          const a = (t * Math.PI) / 4;
+          const p = sampleRgb(
+            cx + (Math.cos(a) * ringR * 0.85) / aspect,
+            cy + Math.sin(a) * ringR * 0.85,
+          );
+          cr += p[0];
+          cg += p[1];
+          cb += p[2];
+          const dr = p[0] - targetRing[t][0];
+          const dg = p[1] - targetRing[t][1];
+          const db = p[2] - targetRing[t][2];
+          ringMatchErr += dr * dr + dg * dg + db * db;
+          const vr = p[0] - center[0];
+          const vg = p[1] - center[1];
+          const vb = p[2] - center[2];
+          interiorVar += vr * vr + vg * vg + vb * vb;
+        }
+        cr /= 8;
+        cg /= 8;
+        cb /= 8;
+
+        const meanDiff = (cr - tr) ** 2 + (cg - tg) ** 2 + (cb - tb) ** 2;
+        const centerToRingDiff =
+          (center[0] - tr) ** 2 + (center[1] - tg) ** 2 + (center[2] - tb) ** 2;
+        // Prefer patches whose interior AND perimeter cleanly match the target boundary & are uniform
+        const score =
+          meanDiff * 4.2 +
+          centerToRingDiff * 3.4 +
+          (ringMatchErr / 8) * 1.4 +
+          (interiorVar / 8) * 1.8 +
+          mi * 0.004;
+
+        if (score < bestScore) {
+          bestScore = score;
+          bestX = cx;
+          bestY = cy;
+        }
+      }
+    }
+
+    return [
+      Math.max(0.02, Math.min(0.98, bestX)),
+      Math.max(0.02, Math.min(0.98, bestY)),
+    ];
+  }
+
   public getLastScopeFrame(): ScopeFrame | null {
     if (!this.histPixels || this.histPixels.length === 0) return null;
     return {
@@ -2641,9 +2765,9 @@ export class WebGLPhotoEngine {
     gl.uniform4fv(this.loc(this.baseProg, "u_pointShift"), pointShift);
     gl.uniform4fv(this.loc(this.baseProg, "u_pointRange"), pointRange);
 
-    const activeHeals = (params.heal_spots ?? []).slice(0, 16);
-    const healPos = new Float32Array(64);
-    const healMeta = new Float32Array(64);
+    const activeHeals = (params.heal_spots ?? []).slice(0, 64);
+    const healPos = new Float32Array(256);
+    const healMeta = new Float32Array(256);
     activeHeals.forEach((h, i) => {
       const o = i * 4;
       healPos[o] = h.x;

@@ -1218,3 +1218,258 @@ fn phase4_computational_merge_hdr_focus_stack_and_panorama() {
     );
     assert_eq!(pano.height(), 48);
 }
+
+#[test]
+fn phase5_annotations_arrow_badge_blur_mosaic_text_and_logo_overlay() {
+    use crate::params::{AnnotationItem, AnnotationKind, LogoOverlayParams};
+    use image::{Rgba, RgbaImage};
+
+    // High-frequency checkerboard background so BlurBox and MosaicBox effects are sharply measurable
+    let checker = RgbImage::from_fn(240, 180, |x, y| {
+        if ((x / 3) + (y / 3)) % 2 == 0 {
+            Rgb([220, 224, 230])
+        } else {
+            Rgb([32, 36, 44])
+        }
+    });
+
+    // Build a temporary RGBA PNG brand logo (opaque crimson square with white cross)
+    let tmp_logo = std::env::temp_dir().join(format!("tphoto_p5_logo_{}.png", std::process::id()));
+    let logo_img = RgbaImage::from_fn(48, 48, |x, y| {
+        if (x as i32 - 24).abs() <= 4 || (y as i32 - 24).abs() <= 4 {
+            Rgba([255, 255, 255, 255])
+        } else {
+            Rgba([244, 63, 94, 235])
+        }
+    });
+    logo_img.save(&tmp_logo).expect("save temp brand logo png");
+
+    let params = DevelopParams {
+        annotations: vec![
+            // BlurBox in top-left quadrant
+            AnnotationItem {
+                id: "a-blur".into(),
+                kind: AnnotationKind::BlurBox,
+                visible: true,
+                x1: 0.05,
+                y1: 0.05,
+                x2: 0.42,
+                y2: 0.42,
+                strength: 85.0,
+                ..AnnotationItem::default()
+            },
+            // MosaicBox in top-right quadrant
+            AnnotationItem {
+                id: "a-mosaic".into(),
+                kind: AnnotationKind::MosaicBox,
+                visible: true,
+                x1: 0.55,
+                y1: 0.05,
+                x2: 0.92,
+                y2: 0.42,
+                strength: 70.0,
+                ..AnnotationItem::default()
+            },
+            // Crimson Arrow across middle
+            AnnotationItem {
+                id: "a-arrow".into(),
+                kind: AnnotationKind::Arrow,
+                visible: true,
+                x1: 0.12,
+                y1: 0.58,
+                x2: 0.52,
+                y2: 0.58,
+                color: "#F43F5E".into(),
+                stroke_width: 6.0,
+                double_arrow: true,
+                ..AnnotationItem::default()
+            },
+            // Numbered Step Badge
+            AnnotationItem {
+                id: "a-step".into(),
+                kind: AnnotationKind::StepBadge,
+                visible: true,
+                x1: 0.25,
+                y1: 0.80,
+                x2: 0.25,
+                y2: 0.80,
+                color: "#10B981".into(),
+                number: 3,
+                font_size: 7.0,
+                ..AnnotationItem::default()
+            },
+            // Highlight Rect & Ellipse & Line
+            AnnotationItem {
+                id: "a-rect".into(),
+                kind: AnnotationKind::Rect,
+                visible: true,
+                x1: 0.45,
+                y1: 0.65,
+                x2: 0.65,
+                y2: 0.88,
+                color: "#38BDF8".into(),
+                fill_opacity: 35.0,
+                stroke_width: 4.5,
+                ..AnnotationItem::default()
+            },
+            AnnotationItem {
+                id: "a-ellipse".into(),
+                kind: AnnotationKind::Ellipse,
+                visible: true,
+                x1: 0.68,
+                y1: 0.64,
+                x2: 0.86,
+                y2: 0.88,
+                color: "#F59E0B".into(),
+                stroke_width: 4.0,
+                ..AnnotationItem::default()
+            },
+            // UTF-8 Vietnamese Text Callout
+            AnnotationItem {
+                id: "a-text".into(),
+                kind: AnnotationKind::Text,
+                visible: true,
+                x1: 0.50,
+                y1: 0.52,
+                x2: 0.50,
+                y2: 0.52,
+                color: "#FFFFFF".into(),
+                bg_color: "#0F1116".into(),
+                text: "Điểm nhấn 1".into(),
+                font_size: 5.5,
+                ..AnnotationItem::default()
+            },
+        ],
+        logo_overlay: LogoOverlayParams {
+            enabled: true,
+            logo_path: tmp_logo.to_string_lossy().to_string(),
+            anchor: "bottom_right".into(),
+            scale: 22.0,
+            opacity: 95.0,
+            rotation: 0.0,
+            margin: 3.0,
+            blend_mode: "normal".into(),
+            ..LogoOverlayParams::default()
+        },
+        ..DevelopParams::default()
+    };
+
+    let out = process_image(&checker, &params).expect("phase 5 annotations + logo");
+    assert_eq!(out.dimensions(), (240, 180));
+
+    // Verify BlurBox drastically reduced local checkerboard variance inside (20..90, 16..68)
+    let region_std = |img: &RgbImage, x0: u32, y0: u32, x1: u32, y1: u32| -> f32 {
+        let mut sum = 0.0f64;
+        let mut sum2 = 0.0f64;
+        let mut n = 0.0f64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let v = img.get_pixel(x, y).0[0] as f64;
+                sum += v;
+                sum2 += v * v;
+                n += 1.0;
+            }
+        }
+        let mean = sum / n.max(1.0);
+        ((sum2 / n.max(1.0)) - mean * mean).max(0.0).sqrt() as f32
+    };
+    let before_std = region_std(&checker, 22, 16, 88, 66);
+    let after_blur_std = region_std(&out, 22, 16, 88, 66);
+    assert!(
+        after_blur_std < before_std * 0.35,
+        "BlurBox must strongly blur checkerboard: before_std={before_std:.1}, after={after_blur_std:.1}"
+    );
+
+    // Verify MosaicBox flattened adjacent pixels within a block
+    let mosaic_changed = (140..210).any(|x| out.get_pixel(x, 36).0 != checker.get_pixel(x, 36).0);
+    assert!(
+        mosaic_changed,
+        "MosaicBox must pixelate top-right target box"
+    );
+
+    // Verify Crimson Arrow shaft drew red-dominant pixels along y=104
+    let arrow_px = out.get_pixel(72, 104).0;
+    assert!(
+        arrow_px[0] > 180 && arrow_px[0] > arrow_px[1].saturating_add(80),
+        "Arrow shaft must render crimson stroke, got {arrow_px:?}"
+    );
+
+    // Verify StepBadge center rendered green circle or white numeral
+    let badge_edge = out.get_pixel(54, 144).0;
+    assert!(
+        badge_edge[1] > 120,
+        "StepBadge must render green fill/badge pixels, got {badge_edge:?}"
+    );
+
+    // Verify Brand Logo composited near bottom-right corner
+    let mut logo_red_hits = 0usize;
+    for y in 132..176 {
+        for x in 190..236 {
+            let p = out.get_pixel(x, y).0;
+            if p[0] > 190 && p[0] > p[1].saturating_add(90) {
+                logo_red_hits += 1;
+            }
+        }
+    }
+    assert!(
+        logo_red_hits > 120,
+        "Brand PNG logo must composite visibly at bottom_right, hits={logo_red_hits}"
+    );
+
+    // Verify Tile + Multiply watermark mode runs cleanly across full canvas
+    let tile_params = DevelopParams {
+        logo_overlay: LogoOverlayParams {
+            enabled: true,
+            logo_path: tmp_logo.to_string_lossy().to_string(),
+            anchor: "tile".into(),
+            scale: 18.0,
+            opacity: 60.0,
+            rotation: -20.0,
+            margin: 4.0,
+            blend_mode: "multiply".into(),
+            ..LogoOverlayParams::default()
+        },
+        ..DevelopParams::default()
+    };
+    let white_bg = RgbImage::from_pixel(160, 120, Rgb([245, 245, 245]));
+    let tiled = process_image(&white_bg, &tile_params).expect("tiled multiply logo");
+    assert_ne!(tiled.as_raw(), white_bg.as_raw());
+
+    let _ = std::fs::remove_file(&tmp_logo);
+}
+
+#[test]
+fn phase5_multiscale_pyramid_inpaint_removes_bright_object_seamlessly() {
+    use crate::ai_ops::inpaint_object_removal;
+
+    // Textured blue-teal ocean gradient with a stark bright red buoy right in the center
+    let scene = RgbImage::from_fn(140, 100, |x, y| {
+        let base_r = (32.0 + (x as f32 / 140.0) * 28.0) as u8;
+        let base_g = (96.0 + (y as f32 / 100.0) * 44.0) as u8;
+        let base_b = (158.0 + ((x as f32 * 0.25).sin() * 6.0)) as u8;
+        let dx = x as i32 - 70;
+        let dy = y as i32 - 50;
+        if dx * dx + dy * dy <= 11 * 11 {
+            Rgb([245, 24, 24])
+        } else {
+            Rgb([base_r, base_g, base_b])
+        }
+    });
+    let mut mask = vec![0u8; 140 * 100];
+    for y in 38..=62usize {
+        for x in 58..=82usize {
+            let dx = x as i32 - 70;
+            let dy = y as i32 - 50;
+            if dx * dx + dy * dy <= 12 * 12 {
+                mask[y * 140 + x] = 255;
+            }
+        }
+    }
+
+    let cleaned = inpaint_object_removal(&scene, &mask);
+    let center = cleaned.get_pixel(70, 50).0;
+    assert!(
+        center[0] < 95 && center[2] > 125,
+        "3-level Pyramid PatchMatch + Harmonic blend must erase bright red buoy into ocean gradient, got {center:?}"
+    );
+}

@@ -302,6 +302,22 @@ impl CatalogDb {
         Ok(())
     }
 
+    pub fn update_photo_path(
+        &self,
+        photo_id: &str,
+        new_path: &str,
+        width: u32,
+        height: u32,
+    ) -> Result<(), String> {
+        self.conn
+            .execute(
+                "UPDATE photos SET path = ?1, width = ?2, height = ?3, edited = 1 WHERE id = ?4",
+                params![new_path, width as i64, height as i64, photo_id],
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
     pub fn update_metadata(
         &self,
         photo_id: &str,

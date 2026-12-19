@@ -4,6 +4,7 @@ import {
   Bot,
   Command,
   Download,
+  FolderSync,
   ImagePlus,
   Keyboard,
   LayoutGrid,
@@ -32,6 +33,7 @@ interface Props {
   onUndo: () => void;
   onRedo: () => void;
   onImport: () => void;
+  onOpenBatchStudio: () => void;
   onExport: () => void;
   onShowShortcuts: () => void;
   onOpenPalette: () => void;
@@ -57,6 +59,7 @@ export const TopBar: React.FC<Props> = ({
   onUndo,
   onRedo,
   onImport,
+  onOpenBatchStudio,
   onExport,
   onShowShortcuts,
   onOpenPalette,
@@ -244,6 +247,17 @@ export const TopBar: React.FC<Props> = ({
           title={tr(lang, "top.import")}
         >
           <ImagePlus className="w-3.5 h-3.5" />
+        </button>
+
+        <button
+          type="button"
+          onClick={onOpenBatchStudio}
+          className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+          style={{ background: "var(--accent-soft)", color: "var(--accent-text)" }}
+          title="Lightroom Batch Folder Studio: Auto Crop + Preset + Logo + Đổi tên đồng loạt (⌘⇧B)"
+        >
+          <FolderSync className="w-3.5 h-3.5" />
+          <span className="hidden xl:inline">Batch</span>
         </button>
 
         <button

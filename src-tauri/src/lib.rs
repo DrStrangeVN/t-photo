@@ -1,6 +1,7 @@
 // language: Rust, file: src-tauri/src/lib.rs, target: macOS aarch64
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
 
+mod batch_pipeline;
 mod bridge;
 mod catalog_db;
 mod commands;
@@ -61,6 +62,10 @@ impl LruPreviewCache {
 
     pub fn remove(&mut self, key: &str) {
         self.entries.remove(key);
+    }
+
+    pub fn remove_matching(&mut self, needle: &str) {
+        self.entries.retain(|k, _| !k.contains(needle));
     }
 }
 
@@ -354,7 +359,14 @@ pub fn run() {
             commands::ai_auto_straighten_and_crop,
             commands::ai_analyze_portrait_faces,
             commands::ai_remove_object_brush,
+            commands::restore_photo_original_source,
             commands::ai_sync_portrait_batch,
+            batch_pipeline::scan_batch_folder,
+            batch_pipeline::run_folder_batch_pipeline,
+            batch_pipeline::import_brand_logo,
+            batch_pipeline::list_brand_logos,
+            batch_pipeline::delete_brand_logo,
+            batch_pipeline::open_folder_in_finder,
             commands::get_local_ai_models_status,
             commands::acquire_local_ai_model,
             commands::unload_local_ai_models,

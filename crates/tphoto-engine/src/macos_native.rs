@@ -80,6 +80,25 @@ extern "C" {
         height: u32,
         out_json: *mut *mut c_char,
     ) -> i32;
+    fn tphoto_render_text_rgba(
+        text_utf8: *const c_char,
+        font_size: f32,
+        bold: i32,
+        text_r: f32,
+        text_g: f32,
+        text_b: f32,
+        text_a: f32,
+        bg_r: f32,
+        bg_g: f32,
+        bg_b: f32,
+        bg_a: f32,
+        pad_x: f32,
+        pad_y: f32,
+        corner_radius: f32,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_rgba: *mut *mut u8,
+    ) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -382,4 +401,76 @@ pub fn vision_detect_faces(img: &RgbImage) -> Vec<VisionFaceLandmarks> {
 #[cfg(not(target_os = "macos"))]
 pub fn vision_detect_faces(_img: &RgbImage) -> Vec<VisionFaceLandmarks> {
     Vec::new()
+}
+
+/// Rasterize UTF-8 text (including Vietnamese diacritics) via macOS CoreText into premultiplied RGBA8 pixels.
+#[cfg(target_os = "macos")]
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_text_rgba_native(
+    text: &str,
+    font_size: f32,
+    bold: bool,
+    text_rgba: [f32; 4],
+    bg_rgba: [f32; 4],
+    pad_x: f32,
+    pad_y: f32,
+    corner_radius: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let c_text = CString::new(text.as_bytes()).ok()?;
+    let mut w = 0u32;
+    let mut h = 0u32;
+    let mut ptr: *mut u8 = std::ptr::null_mut();
+    // SAFETY: valid C string and stack out pointers; bridge allocates w*h*4 bytes via malloc.
+    let rc = unsafe {
+        tphoto_render_text_rgba(
+            c_text.as_ptr(),
+            font_size,
+            i32::from(bold),
+            text_rgba[0],
+            text_rgba[1],
+            text_rgba[2],
+            text_rgba[3],
+            bg_rgba[0],
+            bg_rgba[1],
+            bg_rgba[2],
+            bg_rgba[3],
+            pad_x,
+            pad_y,
+            corner_radius,
+            &mut w,
+            &mut h,
+            &mut ptr,
+        )
+    };
+    if rc != 0 || ptr.is_null() || w == 0 || h == 0 {
+        if !ptr.is_null() {
+            // SAFETY: ptr came from malloc in C bridge.
+            unsafe { tphoto_free_buf(ptr.cast()) };
+        }
+        return None;
+    }
+    let len = (w as usize) * (h as usize) * 4;
+    // SAFETY: bridge populated exactly w*h*4 RGBA bytes.
+    let rgba = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+    // SAFETY: free malloc buffer.
+    unsafe { tphoto_free_buf(ptr.cast()) };
+    Some((w, h, rgba))
+}
+
+#[cfg(not(target_os = "macos"))]
+#[allow(clippy::too_many_arguments)]
+pub fn rasterize_text_rgba_native(
+    _text: &str,
+    _font_size: f32,
+    _bold: bool,
+    _text_rgba: [f32; 4],
+    _bg_rgba: [f32; 4],
+    _pad_x: f32,
+    _pad_y: f32,
+    _corner_radius: f32,
+) -> Option<(u32, u32, Vec<u8>)> {
+    None
 }

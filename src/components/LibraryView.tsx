@@ -14,6 +14,7 @@ import {
   Flag,
   Folder,
   FolderPlus,
+  FolderSync,
   Grid2x2,
   ImagePlus,
   Layers,
@@ -64,6 +65,7 @@ interface Props {
   onSyncXmpSidecar: (id: string, direction: "read" | "write") => void;
   onSyncSelected: () => void;
   onBatchExport: () => void;
+  onOpenBatchStudio: () => void;
   onMergeHdr: () => Promise<void>;
   onStitchPanorama: () => Promise<void>;
   onMergeFocusStack: () => Promise<void>;
@@ -107,6 +109,7 @@ export const LibraryView: React.FC<Props> = ({
   onSyncXmpSidecar,
   onSyncSelected,
   onBatchExport,
+  onOpenBatchStudio,
   onMergeHdr,
   onStitchPanorama,
   onMergeFocusStack,
@@ -438,6 +441,15 @@ export const LibraryView: React.FC<Props> = ({
               style={{ background: "var(--control-bg)", color: "var(--ink-1)" }}
             >
               <FolderPlus className="w-3.5 h-3.5" /> Thư mục
+            </button>
+            <button
+              type="button"
+              onClick={onOpenBatchStudio}
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold cursor-pointer"
+              style={{ background: "var(--accent)", color: "#FFFFFF" }}
+              title="Xử lý hàng loạt cả thư mục: Auto Straighten + Auto Crop + Preset + Logo PNG + Đổi tên Token (⌘⇧B)"
+            >
+              <FolderSync className="w-3.5 h-3.5" /> Batch Thư mục
             </button>
             <button
               type="button"

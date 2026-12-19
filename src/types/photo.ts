@@ -322,6 +322,125 @@ export interface HealSpot {
   heal_mode: boolean;
 }
 
+export type AnnotationKind =
+  | "arrow"
+  | "step_badge"
+  | "blur_box"
+  | "mosaic_box"
+  | "rect"
+  | "ellipse"
+  | "line"
+  | "text";
+
+export interface AnnotationItem {
+  id: string;
+  kind: AnnotationKind;
+  visible: boolean;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  color: string;
+  bg_color: string;
+  stroke_width: number;
+  fill_opacity: number;
+  strength: number;
+  corner_radius: number;
+  number: number;
+  text: string;
+  font_size: number;
+  opacity: number;
+  double_arrow: boolean;
+}
+
+export type LogoAnchor =
+  | "top_left"
+  | "top_center"
+  | "top_right"
+  | "center_left"
+  | "center"
+  | "center_right"
+  | "bottom_left"
+  | "bottom_center"
+  | "bottom_right"
+  | "custom"
+  | "tile";
+
+export type LogoBlendMode = "normal" | "multiply" | "screen" | "soft_light";
+
+export interface LogoOverlayParams {
+  enabled: boolean;
+  logo_path: string;
+  anchor: LogoAnchor | string;
+  x: number;
+  y: number;
+  scale: number;
+  opacity: number;
+  rotation: number;
+  margin: number;
+  blend_mode: LogoBlendMode | string;
+}
+
+export interface BrandLogoItem {
+  id: string;
+  name: string;
+  path: string;
+  width: number;
+  height: number;
+}
+
+export interface BatchRenameConfig {
+  template: string;
+  prefix: string;
+  start_number: number;
+  find_text: string;
+  replace_text: string;
+  case_mode: "keep" | "lower" | "upper";
+}
+
+export interface BatchFolderScanItem {
+  path: string;
+  filename: string;
+  size_bytes: number;
+}
+
+export interface BatchFolderScanResult {
+  folder_path: string;
+  folder_name: string;
+  total_count: number;
+  files: BatchFolderScanItem[];
+}
+
+export interface FolderBatchPipelineRequest {
+  source_paths: string[];
+  folder_name: string;
+  output_dir: string;
+  auto_straighten: boolean;
+  auto_crop_aspect: string | null;
+  auto_enhance: boolean;
+  develop_template: DevelopParams | null;
+  preset_name: string;
+  preset_amount: number;
+  logo_overlay: LogoOverlayParams | null;
+  rename: BatchRenameConfig;
+  format: ExportFormat;
+  quality: number;
+  max_edge: number | null;
+  upscale_2x: boolean;
+  color_space: ExportColorSpace;
+  strip_metadata: boolean;
+  watermark_text: string | null;
+}
+
+export interface FolderBatchPipelineResult {
+  total: number;
+  succeeded: number;
+  failed: number;
+  output_dir: string;
+  outputs: string[];
+  errors: string[];
+}
+
 export interface DevelopParams {
   temperature: number;
   tint: number;
@@ -356,6 +475,8 @@ export interface DevelopParams {
   portrait?: PortraitParams;
   film_lab?: FilmLabParams;
   effect_stack?: EffectLayer[];
+  annotations?: AnnotationItem[];
+  logo_overlay?: LogoOverlayParams;
 }
 
 export interface ExifMetadata {
@@ -717,6 +838,23 @@ export function defaultDevelopParams(): DevelopParams {
     portrait: defaultPortraitParams(),
     film_lab: defaultFilmLabParams(),
     effect_stack: [],
+    annotations: [],
+    logo_overlay: defaultLogoOverlayParams(),
+  };
+}
+
+export function defaultLogoOverlayParams(): LogoOverlayParams {
+  return {
+    enabled: false,
+    logo_path: "",
+    anchor: "bottom_right",
+    x: 0.86,
+    y: 0.88,
+    scale: 16,
+    opacity: 85,
+    rotation: 0,
+    margin: 3.5,
+    blend_mode: "normal",
   };
 }
 
@@ -891,5 +1029,7 @@ export function scaleDevelopParams(src: DevelopParams, amountPercent: number): D
       ...layer,
       opacity: clamp(layer.opacity * f, 0, 100),
     })),
+    annotations: src.annotations ? [...src.annotations] : [],
+    logo_overlay: src.logo_overlay ? { ...src.logo_overlay } : defaultLogoOverlayParams(),
   };
 }
