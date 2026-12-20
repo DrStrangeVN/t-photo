@@ -753,7 +753,7 @@ fn phase1_native_macos_f32_decode_and_16bit_icc_export() {
     assert!(std::fs::metadata(&heic_path).expect("heic meta").len() > 100);
 
     let hdr_path = tmp_dir.join("out_hdr.jpg");
-    export_image_f32(
+    let hdr_result = export_image_f32(
         &out_f32,
         &hdr_path,
         &ExportOptions {
@@ -761,9 +761,21 @@ fn phase1_native_macos_f32_decode_and_16bit_icc_export() {
             color_space: ExportColorSpace::DisplayP3,
             ..ExportOptions::default()
         },
-    )
-    .expect("export hdr jpeg");
-    assert!(std::fs::metadata(&hdr_path).expect("hdr meta").len() > 100);
+    );
+    if hdr_result
+        .as_ref()
+        .is_err_and(|e| e.to_string().contains("requires macOS 15"))
+    {
+        assert!(!hdr_path.exists());
+    } else {
+        hdr_result.expect("export hdr jpeg");
+        let jpeg = std::fs::read(&hdr_path).expect("read hdr jpeg");
+        let iso = b"urn:iso:std:iso:ts:21496:-1";
+        assert!(
+            jpeg.windows(iso.len()).any(|w| w == iso),
+            "ISO gain map missing"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
@@ -1472,4 +1484,43 @@ fn phase5_multiscale_pyramid_inpaint_removes_bright_object_seamlessly() {
         center[0] < 95 && center[2] > 125,
         "3-level Pyramid PatchMatch + Harmonic blend must erase bright red buoy into ocean gradient, got {center:?}"
     );
+}
+
+#[test]
+fn export_avif_has_correct_container_and_protects_source() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let path = tmp.path().join("test.avif");
+    let image = image::RgbImage::from_pixel(32, 32, image::Rgb([100, 45, 11]));
+    let mut options = crate::ExportOptions {
+        format: crate::ExportFormat::Avif,
+        ..Default::default()
+    };
+    crate::export_image(&image, &path, &options).expect("AVIF export");
+    let bytes = std::fs::read(&path).expect("AVIF bytes");
+    assert_eq!(&bytes[4..12], b"ftypavif");
+    options.source_path_for_metadata = Some(path.display().to_string());
+    assert!(crate::export_image(&image, &path, &options).is_err());
+    assert_eq!(std::fs::read(path).expect("preserved"), bytes);
+}
+
+#[test]
+fn compressed_masks_cannot_reserve_unbounded_memory() {
+    assert!(crate::vision::decode_alpha_rle_b64("AA==", usize::MAX).is_none());
+}
+
+#[test]
+fn concurrent_batch_exports_preserve_previous_files() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let path = tmp.path().join("shot.jpg");
+    std::fs::write(&path, b"original").expect("seed");
+    let image = crate::io::RgbF32Image::from_rgb8(&image::RgbImage::new(12, 12));
+    let run = || {
+        crate::io::export_batch_image(&image, &path, &crate::ExportOptions::default())
+            .expect("export")
+    };
+    let (a, b) = rayon::join(run, run);
+    assert_ne!(a, b);
+    assert!(a.exists() && b.exists());
+    assert_eq!(std::fs::read(&path).expect("read"), b"original");
+    assert_eq!(tmp.path().read_dir().expect("list").count(), 3);
 }

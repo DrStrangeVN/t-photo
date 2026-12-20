@@ -50,6 +50,9 @@ pub fn encode_alpha_rle_b64(alpha: &[u8]) -> String {
 
 /// Decode PackBits-style RLE + Base64 alpha mask back to `width * height` bytes.
 pub fn decode_alpha_rle_b64(b64: &str, expected_len: usize) -> Option<Vec<u8>> {
+    if expected_len == 0 || expected_len > 64 * 1024 * 1024 {
+        return None;
+    }
     let raw = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
     let mut out = Vec::with_capacity(expected_len);
     let mut i = 0usize;

@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 use tphoto_engine::{
     analyze_image, compute_auto_enhance, detect_horizon_and_smart_crop, export_image_f32,
     is_supported_photo_path, load_image, load_image_f32, probe_image_dimensions, process_image_f32,
@@ -120,8 +119,14 @@ fn apply_aspect_crop(
     let nw = (new_px_w / fw).clamp(0.05, base_r - base_l);
     let nh = (new_px_h / fh).clamp(0.05, base_b - base_t);
     let (fx, fy) = focal.unwrap_or(((base_l + base_r) * 0.5, (base_t + base_b) * 0.5));
-    let cx = fx.clamp(base_l + nw * 0.5, base_r - nw * 0.5);
-    let cy = fy.clamp(base_t + nh * 0.5, base_b - nh * 0.5);
+    let cx = fx.clamp(
+        base_l + nw * 0.5,
+        (base_r - nw * 0.5).max(base_l + nw * 0.5),
+    );
+    let cy = fy.clamp(
+        base_t + nh * 0.5,
+        (base_b - nh * 0.5).max(base_t + nh * 0.5),
+    );
     CropTransform {
         left: (cx - nw * 0.5).clamp(0.0, 1.0 - nw),
         top: (cy - nh * 0.5).clamp(0.0, 1.0 - nh),
@@ -141,6 +146,9 @@ fn collect_photos_recursive(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>,
     let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     children.sort();
     for p in children {
+        if p.is_symlink() {
+            continue;
+        }
         if p.is_file() && is_supported_photo_path(&p) {
             out.push(p);
         } else if recursive && p.is_dir() {
@@ -223,7 +231,7 @@ pub(crate) fn list_saved_logos_json() -> Vec<Value> {
     paths.sort();
     let mut items = Vec::new();
     for p in paths {
-        if !p.is_file() {
+        if p.is_symlink() || !p.is_file() {
             continue;
         }
         let ext = p
@@ -507,7 +515,8 @@ fn handle_batch_folder_pipeline(args: &Value) -> Result<Value, String> {
         return Err("No supported photos found for batch_folder_pipeline".to_string());
     }
 
-    fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    tphoto_engine::output::validate_destination(&Path::new(output_dir).join("export"))
+        .map_err(|e| e.to_string())?;
 
     let preset_amount = args["preset_amount"].as_f64().unwrap_or(100.0) as f32;
     let (preset_name, develop_template) = if args["params"].is_object() {
@@ -552,7 +561,6 @@ fn handle_batch_folder_pipeline(args: &Value) -> Result<Value, String> {
     };
 
     let rename_cfg = args.get("rename").cloned().unwrap_or_else(|| json!({}));
-    let used_names = Mutex::new(HashSet::<String>::new());
 
     let results: Vec<Result<String, String>> = source_paths
         .par_iter()
@@ -625,27 +633,7 @@ fn handle_batch_folder_pipeline(args: &Value) -> Result<Value, String> {
                 &rename_cfg,
                 ext,
             );
-            let final_name = {
-                let mut guard = used_names.lock().map_err(|e| e.to_string())?;
-                if guard.insert(base_filename.to_lowercase()) {
-                    base_filename
-                } else {
-                    let stem = Path::new(&base_filename)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("photo");
-                    let mut n = 2u32;
-                    loop {
-                        let cand = format!("{stem}_{n}.{ext}");
-                        if guard.insert(cand.to_lowercase()) {
-                            break cand;
-                        }
-                        n += 1;
-                    }
-                }
-            };
-
-            let out_path = Path::new(output_dir).join(&final_name);
+            let out_path = Path::new(output_dir).join(base_filename);
             let opts = ExportOptions {
                 format,
                 quality,
@@ -656,7 +644,7 @@ fn handle_batch_folder_pipeline(args: &Value) -> Result<Value, String> {
                 watermark_text: watermark_text.clone(),
                 source_path_for_metadata: Some(src_path.display().to_string()),
             };
-            export_image_f32(&processed, &out_path, &opts)
+            let out_path = tphoto_engine::io::export_batch_image(&processed, &out_path, &opts)
                 .map_err(|e| format!("{orig_name}: {e}"))?;
             Ok(out_path.display().to_string())
         })
@@ -701,7 +689,8 @@ fn handle_import_brand_logo(args: &Value) -> Result<Value, String> {
     let safe_stem = sanitize_stem(stem);
     let id = format!("logo-{safe_stem}-{}", Utc::now().timestamp_millis());
     let dst = logos_dir()?.join(format!("{id}.{ext}"));
-    fs::copy(src, &dst).map_err(|e| e.to_string())?;
+    tphoto_engine::output::atomic_output(&dst, |tmp| fs::copy(src, tmp).map(|_| ()))
+        .map_err(|e| e.to_string())?;
     notify_live_bridge_async("catalog_sync", json!({ "logos_changed": true }));
     Ok(json!({
         "status": "ok",

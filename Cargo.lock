@@ -3852,7 +3852,7 @@ dependencies = [
 
 [[package]]
 name = "t-photo"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "chrono",
  "image",
@@ -4481,7 +4481,7 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tphoto-ai"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "image",
  "rayon",
@@ -4496,7 +4496,7 @@ dependencies = [
 
 [[package]]
 name = "tphoto-engine"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -4506,12 +4506,13 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "tphoto-mcp"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4532,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "tphoto-plugins"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "image",
  "serde",
@@ -4543,7 +4544,7 @@ dependencies = [
 
 [[package]]
 name = "tphoto-presets"
-version = "1.0.0"
+version = "3.7.0"
 dependencies = [
  "serde",
  "serde_json",

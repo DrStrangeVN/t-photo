@@ -1743,7 +1743,7 @@ interface FboTarget {
 
 /** Decode PackBits-style RLE + Base64 R8 alpha mask (exact mirror of Rust vision::decode_alpha_rle_b64). */
 export function decodeAlphaRleB64(b64: string, expectedLen: number): Uint8Array | null {
-  if (!b64 || expectedLen <= 0) return null;
+  if (!b64 || !Number.isSafeInteger(expectedLen) || expectedLen <= 0 || expectedLen > 64 * 1024 * 1024) return null;
   try {
     const bin = atob(b64);
     const out = new Uint8Array(expectedLen);
@@ -1970,6 +1970,9 @@ function packMaskBatch(batch: LocalMask[]): {
 
 export class WebGLPhotoEngine {
   private gl: WebGL2RenderingContext;
+  private readonly programs: WebGLProgram[] = [];
+  private readonly textures: WebGLTexture[] = [];
+  private readonly framebuffers: WebGLFramebuffer[] = [];
   private supportsFloatFbo: boolean;
 
   private baseProg: WebGLProgram;
@@ -2045,53 +2048,59 @@ export class WebGLPhotoEngine {
     const extColorHalf = gl.getExtension("EXT_color_buffer_half_float");
     this.supportsFloatFbo = Boolean(extColorFloat || extColorHalf);
 
-    this.baseProg = this.linkProgram(VERT_SRC, BASE_FRAG_SRC);
-    this.maskToneProg = this.linkProgram(VERT_SRC, MASK_TONE_FRAG_SRC);
-    this.maskAccumProg = this.linkProgram(VERT_SRC, MASK_DETAIL_ACCUM_FRAG_SRC);
-    this.blurProg = this.linkProgram(VERT_SRC, BLUR_FRAG_SRC);
-    this.stage2Prog = this.linkProgram(VERT_SRC, STAGE2_DETAIL_FRAG_SRC);
-    this.debandProg = this.linkProgram(VERT_SRC, DEBAND_FRAG_SRC);
-    this.portraitProg = this.linkProgram(VERT_SRC, PORTRAIT_FRAG_SRC);
-    this.lensBlurProg = this.linkProgram(VERT_SRC, LENS_BLUR_FRAG_SRC);
-    this.stage3aProg = this.linkProgram(VERT_SRC, STAGE3A_CLARITY_FRAG_SRC);
-    this.stage3bProg = this.linkProgram(VERT_SRC, STAGE3B_SHARPEN_FRAG_SRC);
-    this.halThreshProg = this.linkProgram(VERT_SRC, HALATION_THRESH_FRAG_SRC);
-    this.stage4aProg = this.linkProgram(VERT_SRC, STAGE4A_HALATION_FRAG_SRC);
-    this.stage4bProg = this.linkProgram(VERT_SRC, STAGE4B_ORTON_FRAG_SRC);
-    this.finalProg = this.linkProgram(VERT_SRC, FINAL_STAGE5_FRAG_SRC);
+    try {
+      this.baseProg = this.linkProgram(VERT_SRC, BASE_FRAG_SRC);
+      this.maskToneProg = this.linkProgram(VERT_SRC, MASK_TONE_FRAG_SRC);
+      this.maskAccumProg = this.linkProgram(VERT_SRC, MASK_DETAIL_ACCUM_FRAG_SRC);
+      this.blurProg = this.linkProgram(VERT_SRC, BLUR_FRAG_SRC);
+      this.stage2Prog = this.linkProgram(VERT_SRC, STAGE2_DETAIL_FRAG_SRC);
+      this.debandProg = this.linkProgram(VERT_SRC, DEBAND_FRAG_SRC);
+      this.portraitProg = this.linkProgram(VERT_SRC, PORTRAIT_FRAG_SRC);
+      this.lensBlurProg = this.linkProgram(VERT_SRC, LENS_BLUR_FRAG_SRC);
+      this.stage3aProg = this.linkProgram(VERT_SRC, STAGE3A_CLARITY_FRAG_SRC);
+      this.stage3bProg = this.linkProgram(VERT_SRC, STAGE3B_SHARPEN_FRAG_SRC);
+      this.halThreshProg = this.linkProgram(VERT_SRC, HALATION_THRESH_FRAG_SRC);
+      this.stage4aProg = this.linkProgram(VERT_SRC, STAGE4A_HALATION_FRAG_SRC);
+      this.stage4bProg = this.linkProgram(VERT_SRC, STAGE4B_ORTON_FRAG_SRC);
+      this.finalProg = this.linkProgram(VERT_SRC, FINAL_STAGE5_FRAG_SRC);
 
-    this.imgTex = this.createTex2D(gl.LINEAR);
-    this.curveTex = this.createTex2D(gl.LINEAR);
-    this.rasterMaskTex = this.createR8Tex();
-    this.depthMaskTex = this.createR8Tex();
-    this.overlayRasterTex = this.createR8Tex();
+      this.imgTex = this.createTex2D(gl.LINEAR);
+      this.curveTex = this.createTex2D(gl.LINEAR);
+      this.rasterMaskTex = this.createR8Tex();
+      this.depthMaskTex = this.createR8Tex();
+      this.overlayRasterTex = this.createR8Tex();
 
-    const lutTex = gl.createTexture();
-    if (!lutTex) throw new Error("Failed to create 3D LUT texture");
-    this.lutTex = lutTex;
-    gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
-    const idData = new Float32Array([
-      0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0,
-      0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
-    ]);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, 2, 2, 2, 0, gl.RGB, gl.FLOAT, idData);
+      const lutTex = gl.createTexture();
+      if (!lutTex) throw new Error("Failed to create 3D LUT texture");
+      this.textures.push(lutTex);
+      this.lutTex = lutTex;
+      gl.bindTexture(gl.TEXTURE_3D, this.lutTex);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+      const idData = new Float32Array([
+        0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0,
+        0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 1,
+      ]);
+      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+      gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGB16F, 2, 2, 2, 0, gl.RGB, gl.FLOAT, idData);
 
-    this.fboStateA = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboStateB = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboBlurA = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboBlurB = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboMaskA = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboMaskB = this.createFbo(4, 4, this.supportsFloatFbo);
-    this.fboHist = this.createFbo(128, 128, false);
+      this.fboStateA = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboStateB = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboBlurA = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboBlurB = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboMaskA = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboMaskB = this.createFbo(4, 4, this.supportsFloatFbo);
+      this.fboHist = this.createFbo(128, 128, false);
 
-    this.srcSampleCanvas = document.createElement("canvas");
-    this.srcSampleCtx = this.srcSampleCanvas.getContext("2d", { willReadFrequently: true });
+      this.srcSampleCanvas = document.createElement("canvas");
+      this.srcSampleCtx = this.srcSampleCanvas.getContext("2d", { willReadFrequently: true });
+    } catch (err) {
+      this.dispose();
+      throw err;
+    }
   }
 
   private compileShader(type: number, src: string): WebGLShader {
@@ -2101,7 +2110,9 @@ export class WebGLPhotoEngine {
     gl.shaderSource(sh, src);
     gl.compileShader(sh);
     if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
-      throw new Error(gl.getShaderInfoLog(sh) ?? "Shader compile error");
+      const log = gl.getShaderInfoLog(sh);
+      gl.deleteShader(sh);
+      throw new Error(log ?? "Shader compile error");
     }
     return sh;
   }
@@ -2109,24 +2120,30 @@ export class WebGLPhotoEngine {
   private linkProgram(vertSrc: string, fragSrc: string): WebGLProgram {
     const gl = this.gl;
     const vs = this.compileShader(gl.VERTEX_SHADER, vertSrc);
-    const fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc);
-    const prog = gl.createProgram();
-    if (!prog) throw new Error("Failed to create WebGL program");
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    gl.deleteShader(vs);
-    gl.deleteShader(fs);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
-      throw new Error(gl.getProgramInfoLog(prog) ?? "Shader link failed");
+    let fs: WebGLShader | null = null;
+    try {
+      fs = this.compileShader(gl.FRAGMENT_SHADER, fragSrc);
+      const prog = gl.createProgram();
+      if (!prog) throw new Error("Failed to create WebGL program");
+      this.programs.push(prog);
+      gl.attachShader(prog, vs);
+      gl.attachShader(prog, fs);
+      gl.linkProgram(prog);
+      if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+        throw new Error(gl.getProgramInfoLog(prog) ?? "Shader link failed");
+      }
+      return prog;
+    } finally {
+      gl.deleteShader(vs);
+      gl.deleteShader(fs);
     }
-    return prog;
   }
 
   private createTex2D(filter: number): WebGLTexture {
     const gl = this.gl;
     const tex = gl.createTexture();
     if (!tex) throw new Error("Texture alloc failed");
+    this.textures.push(tex);
     gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
@@ -2143,18 +2160,24 @@ export class WebGLPhotoEngine {
     return tex;
   }
 
+  private cacheMask(key: string, entry: { w: number; h: number; data: Uint8Array }): void {
+    let bytes = key.length * 2 + entry.data.byteLength;
+    for (const [id, mask] of this.rasterCache) bytes += id.length * 2 + mask.data.byteLength;
+    if (bytes > 32 * 1024 * 1024 || this.rasterCache.size >= 32) this.rasterCache.clear();
+    if (entry.data.byteLength + key.length * 2 <= 32 * 1024 * 1024) this.rasterCache.set(key, entry);
+  }
+
   private resolveMaskRaster(mask: LocalMask, aspect: number): { w: number; h: number; data: Uint8Array } | null {
     if (mask.shape.type === "raster_mask") {
       const { width, height, alpha_rle_b64 } = mask.shape;
       if (width <= 0 || height <= 0 || !alpha_rle_b64) return null;
-      const key = `r:${width}x${height}:${alpha_rle_b64.length}:${alpha_rle_b64.slice(0, 48)}:${alpha_rle_b64.slice(-24)}`;
+      const key = `r:${width}x${height}:${alpha_rle_b64}`;
       const hit = this.rasterCache.get(key);
       if (hit) return hit;
       const decoded = decodeAlphaRleB64(alpha_rle_b64, width * height);
       if (!decoded) return null;
       const entry = { w: width, h: height, data: decoded };
-      if (this.rasterCache.size > 32) this.rasterCache.clear();
-      this.rasterCache.set(key, entry);
+      this.cacheMask(key, entry);
       return entry;
     }
     if (mask.shape.type === "brush_strokes") {
@@ -2164,8 +2187,7 @@ export class WebGLPhotoEngine {
       if (hit) return hit;
       const data = rasterizeBrushStrokes(strokes, 256, 256, aspect);
       const entry = { w: 256, h: 256, data };
-      if (this.rasterCache.size > 32) this.rasterCache.clear();
-      this.rasterCache.set(key, entry);
+      this.cacheMask(key, entry);
       return entry;
     }
     return null;
@@ -2197,12 +2219,16 @@ export class WebGLPhotoEngine {
     this.allocFboStorage(tex, w, h, floatFormat);
     const fbo = gl.createFramebuffer();
     if (!fbo) throw new Error("FBO alloc failed");
+    this.framebuffers.push(fbo);
     gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
     if (floatFormat && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
       floatFormat = false;
       this.supportsFloatFbo = false;
       this.allocFboStorage(tex, w, h, false);
+    }
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+      throw new Error("Framebuffer incomplete");
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return { fbo, tex, w, h, floatFormat };
@@ -2239,6 +2265,7 @@ export class WebGLPhotoEngine {
 
   public setImage(img: HTMLImageElement): void {
     const gl = this.gl;
+    this.rasterCache.clear();
     this.imgWidth = img.naturalWidth || img.width || 1;
     this.imgHeight = img.naturalHeight || img.height || 1;
     gl.bindTexture(gl.TEXTURE_2D, this.imgTex);
@@ -3070,7 +3097,7 @@ export class WebGLPhotoEngine {
       let hasDepth = false;
       if (lb.depth_mask_rle_b64 && lb.depth_mask_w > 0 && lb.depth_mask_h > 0) {
         hasDepth = true;
-        const dKey = `${lb.depth_mask_w}x${lb.depth_mask_h}:${lb.depth_mask_rle_b64.length}:${lb.depth_mask_rle_b64.slice(0, 32)}`;
+        const dKey = `${lb.depth_mask_w}x${lb.depth_mask_h}:${lb.depth_mask_rle_b64}`;
         if (dKey !== this.lastDepthKey) {
           const decoded = decodeAlphaRleB64(lb.depth_mask_rle_b64, lb.depth_mask_w * lb.depth_mask_h);
           if (decoded) {
@@ -3378,39 +3405,51 @@ export class WebGLPhotoEngine {
     };
   }
 
-  private disposeFbo(t: FboTarget): void {
-    this.gl.deleteFramebuffer(t.fbo);
-    this.gl.deleteTexture(t.tex);
-  }
-
   public dispose(): void {
     const gl = this.gl;
-    gl.deleteTexture(this.imgTex);
-    gl.deleteTexture(this.curveTex);
-    gl.deleteTexture(this.lutTex);
-    gl.deleteTexture(this.rasterMaskTex);
-    gl.deleteTexture(this.depthMaskTex);
-    gl.deleteTexture(this.overlayRasterTex);
-    this.disposeFbo(this.fboStateA);
-    this.disposeFbo(this.fboStateB);
-    this.disposeFbo(this.fboBlurA);
-    this.disposeFbo(this.fboBlurB);
-    this.disposeFbo(this.fboMaskA);
-    this.disposeFbo(this.fboMaskB);
-    this.disposeFbo(this.fboHist);
-    gl.deleteProgram(this.baseProg);
-    gl.deleteProgram(this.maskToneProg);
-    gl.deleteProgram(this.maskAccumProg);
-    gl.deleteProgram(this.blurProg);
-    gl.deleteProgram(this.stage2Prog);
-    gl.deleteProgram(this.debandProg);
-    gl.deleteProgram(this.portraitProg);
-    gl.deleteProgram(this.lensBlurProg);
-    gl.deleteProgram(this.stage3aProg);
-    gl.deleteProgram(this.stage3bProg);
-    gl.deleteProgram(this.halThreshProg);
-    gl.deleteProgram(this.stage4aProg);
-    gl.deleteProgram(this.stage4bProg);
-    gl.deleteProgram(this.finalProg);
+    if (!gl.isContextLost()) {
+      gl.useProgram(null);
+      this.framebuffers.forEach((fbo) => gl.deleteFramebuffer(fbo));
+      this.textures.forEach((tex) => gl.deleteTexture(tex));
+      this.programs.forEach((prog) => gl.deleteProgram(prog));
+    }
+    this.framebuffers.length = this.textures.length = this.programs.length = 0;
+    this.uniformCache.clear();
+    this.rasterCache.clear();
+    if (this.srcSampleCanvas) this.srcSampleCanvas.width = this.srcSampleCanvas.height = 0;
   }
+}
+
+// A restored context invalidates every GL object, including cached uniform locations.
+export function bindPhotoEngine(
+  canvas: HTMLCanvasElement,
+  update: (engine: WebGLPhotoEngine | null, error: string | null) => void,
+): () => void {
+  let engine: WebGLPhotoEngine | null = null;
+  const lost = (event: Event) => {
+    event.preventDefault();
+    engine?.dispose();
+    engine = null;
+    update(null, "Đang khôi phục GPU…");
+  };
+  const initialize = () => {
+    engine?.dispose();
+    try {
+      engine = new WebGLPhotoEngine(canvas);
+      update(engine, null);
+    } catch (err) {
+      engine?.dispose();
+      engine = null;
+      update(null, err instanceof Error ? err.message : "WebGL2 init failed");
+    }
+  };
+  canvas.addEventListener("webglcontextlost", lost);
+  canvas.addEventListener("webglcontextrestored", initialize);
+  initialize();
+  return () => {
+    canvas.removeEventListener("webglcontextlost", lost);
+    canvas.removeEventListener("webglcontextrestored", initialize);
+    engine?.dispose();
+    engine = null;
+  };
 }

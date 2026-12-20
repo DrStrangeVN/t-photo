@@ -2,7 +2,7 @@
 use crate::error::{EngineError, Result};
 use crate::macos_native;
 use base64::Engine;
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageFormat, RgbImage};
+use image::{codecs::jpeg::JpegEncoder, DynamicImage, ImageEncoder, ImageFormat, RgbImage};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, Cursor};
@@ -334,15 +334,8 @@ pub fn load_image(path: &Path) -> Result<RgbImage> {
     // Last-resort macOS `sips` fallback
     #[cfg(target_os = "macos")]
     {
-        let tmp_name = format!(
-            "tphoto_decode_{}_{}.png",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        );
-        let tmp_path = std::env::temp_dir().join(tmp_name);
+        let scratch = tempfile::tempdir()?;
+        let tmp_path = scratch.path().join("decoded.png");
         let status = Command::new("/usr/bin/sips")
             .args(["-s", "format", "png"])
             .arg(path)
@@ -353,13 +346,11 @@ pub fn load_image(path: &Path) -> Result<RgbImage> {
         if let Ok(out) = status {
             if out.status.success() && tmp_path.exists() {
                 let decoded = image::open(&tmp_path).map(|d| d.to_rgb8());
-                let _ = std::fs::remove_file(&tmp_path);
                 if let Ok(img) = decoded {
                     return Ok(img);
                 }
             }
         }
-        let _ = std::fs::remove_file(&tmp_path);
     }
 
     Err(EngineError::UnsupportedFormat {
@@ -413,35 +404,111 @@ pub fn read_exif(path: &Path, width: u32, height: u32) -> ExifMetadata {
 
 /// Export a 32-bit float image preserving full 16-bit depth, ICC profiles, EXIF/IPTC/GPS metadata, HEIC/AVIF/HDR Gain Map & watermark.
 pub fn export_image_f32(img: &RgbF32Image, out_path: &Path, options: &ExportOptions) -> Result<()> {
+    if let Some(src) = options.source_path_for_metadata.as_deref() {
+        if let Ok(dest) = out_path.canonicalize() {
+            if Path::new(src).canonicalize().is_ok_and(|p| p == dest) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Choose a different destination from the source image",
+                )
+                .into());
+            }
+        }
+    }
+    crate::output::atomic_output(out_path, |tmp| encode_image(img, tmp, options))
+}
+
+pub fn export_batch_image(
+    img: &RgbF32Image,
+    path: &Path,
+    options: &ExportOptions,
+) -> Result<std::path::PathBuf> {
+    let temp = crate::output::staged_path(path)?;
+    encode_image(img, &temp, options)?;
+    Ok(crate::output::publish_unique(temp, path)?)
+}
+
+fn encode_image(img: &RgbF32Image, out_path: &Path, options: &ExportOptions) -> Result<()> {
+    if img.width == 0
+        || img.height == 0
+        || (img.width as usize)
+            .checked_mul(img.height as usize)
+            .and_then(|n| n.checked_mul(3))
+            != Some(img.data.len())
+    {
+        return Err(EngineError::InvalidDimensions {
+            width: img.width,
+            height: img.height,
+        });
+    }
     let mut working = if options.upscale_2x {
         let up = crate::pipeline::upscale_2x_crisp(&img.to_rgb8())?;
-        RgbF32Image::from_rgb8(&up)
+        std::borrow::Cow::Owned(RgbF32Image::from_rgb8(&up))
     } else {
-        img.clone()
+        std::borrow::Cow::Borrowed(img)
     };
 
     if let Some(max_edge) = options.max_edge {
         if max_edge > 0 && working.width.max(working.height) > max_edge {
-            working = working.resize_fit(max_edge);
+            working = std::borrow::Cow::Owned(working.resize_fit(max_edge));
         }
     }
 
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
+    if options.format != ExportFormat::Webp {
+        match macos_native::export_image_native(&working, out_path, options) {
+            Ok(()) => return Ok(()),
+            Err(e) if matches!(options.format, ExportFormat::Heic | ExportFormat::HdrJpeg) => {
+                return Err(e)
+            }
+            Err(_) => {}
         }
     }
 
-    if options.format != ExportFormat::Webp
-        && macos_native::export_image_native(&working, out_path, options).is_ok()
-    {
-        return Ok(());
-    }
-
-    // Fallback to pure-Rust encoder (WebP or non-macOS)
-    let rgb8 = working.to_rgb8();
+    let rgb8 = || working.to_rgb8();
     match options.format {
-        ExportFormat::Jpeg | ExportFormat::HdrJpeg | ExportFormat::Heic | ExportFormat::Avif => {
+        ExportFormat::Avif => {
+            let rgb8 = rgb8();
+            image::codecs::avif::AvifEncoder::new_with_speed_quality(
+                File::create(out_path)?,
+                6,
+                options.quality.clamp(1, 100),
+            )
+            .write_image(
+                rgb8.as_raw(),
+                rgb8.width(),
+                rgb8.height(),
+                image::ExtendedColorType::Rgb8,
+            )?;
+        }
+        ExportFormat::Heic | ExportFormat::HdrJpeg => {
+            return Err(EngineError::UnsupportedFormat {
+                path: out_path.display().to_string(),
+                detail: "Native encoder unavailable".into(),
+            })
+        }
+        ExportFormat::Png16 | ExportFormat::Tiff16 => {
+            let raw: Vec<u16> = working
+                .data
+                .iter()
+                .map(|v| (v.clamp(0., 1.) * 65535.).round() as u16)
+                .collect();
+            let buf = image::ImageBuffer::from_raw(working.width, working.height, raw).ok_or(
+                EngineError::InvalidDimensions {
+                    width: working.width,
+                    height: working.height,
+                },
+            )?;
+            DynamicImage::ImageRgb16(buf).save_with_format(
+                out_path,
+                if options.format == ExportFormat::Png16 {
+                    ImageFormat::Png
+                } else {
+                    ImageFormat::Tiff
+                },
+            )?;
+        }
+        ExportFormat::Jpeg => {
+            let rgb8 = rgb8();
             let mut file = File::create(out_path)?;
             let mut enc = JpegEncoder::new_with_quality(&mut file, options.quality.clamp(1, 100));
             enc.encode(
@@ -451,14 +518,14 @@ pub fn export_image_f32(img: &RgbF32Image, out_path: &Path, options: &ExportOpti
                 image::ExtendedColorType::Rgb8,
             )?;
         }
-        ExportFormat::Png | ExportFormat::Png16 => {
-            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::Png)?;
+        ExportFormat::Png => {
+            DynamicImage::ImageRgb8(rgb8()).save_with_format(out_path, ImageFormat::Png)?;
         }
         ExportFormat::Webp => {
-            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::WebP)?;
+            DynamicImage::ImageRgb8(rgb8()).save_with_format(out_path, ImageFormat::WebP)?;
         }
-        ExportFormat::Tiff | ExportFormat::Tiff16 => {
-            DynamicImage::ImageRgb8(rgb8).save_with_format(out_path, ImageFormat::Tiff)?;
+        ExportFormat::Tiff => {
+            DynamicImage::ImageRgb8(rgb8()).save_with_format(out_path, ImageFormat::Tiff)?;
         }
     }
     Ok(())

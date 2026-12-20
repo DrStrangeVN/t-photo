@@ -1,5 +1,5 @@
 // language: Rust, file: crates/tphoto-engine/src/lib.rs, target: macOS aarch64
-#![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used))]
+#![cfg_attr(test, allow(clippy::panic, clippy::expect_used, clippy::unwrap_used))]
 
 pub mod ai_ops;
 pub mod analysis;
@@ -10,6 +10,7 @@ pub mod io;
 pub mod lut;
 pub mod macos_native;
 pub mod merge;
+pub mod output;
 pub mod params;
 pub mod pipeline;
 pub mod vision;

@@ -18,7 +18,7 @@ pub(crate) fn resolve_tphoto_data_dirs() -> Vec<PathBuf> {
     if let Ok(custom) = std::env::var("TPHOTO_DATA_DIR") {
         let p = PathBuf::from(custom);
         if !p.as_os_str().is_empty() {
-            dirs.push(p);
+            return vec![p];
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -44,7 +44,7 @@ fn read_bridge_token() -> Option<String> {
     }
     for dir in resolve_tphoto_data_dirs() {
         let tok_path = dir.join("bridge.token");
-        if let Ok(raw) = fs::read_to_string(&tok_path) {
+        if let Some(raw) = crate::remote_mcp::read_private_file(&tok_path) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 return Some(trimmed.to_string());
@@ -428,6 +428,26 @@ pub(crate) fn resolve_preset_params(preset_ref: &str) -> Result<(String, Develop
 }
 
 pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
+    if let Some(out) = args["output_path"].as_str() {
+        let path = Path::new(out);
+        tphoto_engine::output::validate_destination(path).map_err(|e| e.to_string())?;
+        let ext = path
+            .extension()
+            .and_then(|v| v.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let valid = match name {
+            "export_xmp_preset" => ext == "xmp",
+            "export_cube_lut" => ext == "cube",
+            _ => matches!(
+                ext.as_str(),
+                "jpg" | "jpeg" | "png" | "heic" | "heif" | "avif" | "webp" | "tif" | "tiff"
+            ),
+        };
+        if !valid {
+            return Err("Unsupported output extension".into());
+        }
+    }
     match name {
         "list_presets" => {
             let cat_filter = args["category"].as_str().map(|s| s.to_ascii_lowercase());
@@ -692,12 +712,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 DevelopParams::default()
             };
             let xmp = export_xmp_preset(name, category, &params);
-            if let Some(parent) = Path::new(output_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-            }
-            fs::write(output_path, xmp).map_err(|e| e.to_string())?;
+            tphoto_engine::output::write_sidecar(Path::new(output_path), &xmp, "xmp")
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "status": "ok", "output_path": output_path, "name": name }))
         }
         "export_cube_lut" => {
@@ -713,12 +729,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             };
             let lut = Lut3D::bake_from_params(&params, title, size);
             let content = lut.to_cube_string();
-            if let Some(parent) = Path::new(output_path).parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-            }
-            fs::write(output_path, content).map_err(|e| e.to_string())?;
+            tphoto_engine::output::write_sidecar(Path::new(output_path), &content, "cube")
+                .map_err(|e| e.to_string())?;
             Ok(json!({ "status": "ok", "output_path": output_path, "size": size, "title": title }))
         }
         "batch_process" => {
@@ -729,12 +741,13 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let preset_opt = args["preset"].as_str().map(ToString::to_string);
             let plugin_opt = args["plugin_id"].as_str().map(ToString::to_string);
 
-            fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+            tphoto_engine::output::validate_destination(&Path::new(output_dir).join("export"))
+                .map_err(|e| e.to_string())?;
             let files: Vec<PathBuf> = fs::read_dir(input_dir)
                 .map_err(|e| e.to_string())?
                 .flatten()
                 .map(|e| e.path())
-                .filter(|p| p.is_file() && is_supported_photo_path(p))
+                .filter(|p| !p.is_symlink() && p.is_file() && is_supported_photo_path(p))
                 .collect();
 
             let base_params = if let Some(ref pr) = preset_opt {
@@ -757,8 +770,8 @@ pub fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     let out_img = process_image(&img, &params).map_err(|e| e.to_string())?;
                     let fname = src.file_stem().and_then(|s| s.to_str()).unwrap_or("photo");
                     let dst = output_dir.join(format!("{fname}_tphoto.jpg"));
-                    export_image(
-                        &out_img,
+                    let dst = tphoto_engine::io::export_batch_image(
+                        &tphoto_engine::io::RgbF32Image::from_rgb8(&out_img),
                         &dst,
                         &ExportOptions {
                             format: ExportFormat::Jpeg,

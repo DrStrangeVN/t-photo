@@ -199,7 +199,14 @@ const MainStudioApp: React.FC = () => {
   const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
-  const saveTimerRef = useRef<number | null>(null);
+  const activeId = useRef<string | null>(null);
+  const openGeneration = useRef(0);
+  const [booted, setBooted] = useState(false);
+  const pendingSaves = useRef(new Map<string, number>());
+  const cancelSave = useCallback((id: string) => {
+    window.clearTimeout(pendingSaves.current.get(id));
+    pendingSaves.current.delete(id);
+  }, []);
   const historyTimerRef = useRef<number | null>(null);
   const historyIndexRef = useRef<number>(-1);
   const toastTimerRef = useRef<number | null>(null);
@@ -260,13 +267,22 @@ const MainStudioApp: React.FC = () => {
       setLutTexture(cached);
       return;
     }
+    let cancelled = false;
+    setLutTexture(null);
     api
       .loadLutTexture(id)
       .then((payload) => {
-        lutCacheRef.current.set(id, payload);
+        if (cancelled) return;
+        const cache = lutCacheRef.current;
+        if (cache.size >= 6) {
+          const oldest = cache.keys().next().value;
+          if (oldest) cache.delete(oldest);
+        }
+        cache.set(id, payload);
         setLutTexture(payload);
       })
-      .catch(() => setLutTexture(null));
+      .catch(() => { if (!cancelled) setLutTexture(null); });
+    return () => { cancelled = true; };
   }, [displayedParams.lut_id]);
 
   // Load thumbnails via persistent disk cache (`asset://` zero-base64 pyramid!) with preview fallback
@@ -299,6 +315,14 @@ const MainStudioApp: React.FC = () => {
       window.clearTimeout(historyTimerRef.current);
       historyTimerRef.current = null;
     }
+    const generation = ++openGeneration.current;
+    const current = () => generation === openGeneration.current;
+    activeId.current = photo.id;
+    setActivePreviewUrl(null);
+    setSnapshots([]);
+    setAnalysis(null);
+    setHistogram(EMPTY_HISTOGRAM);
+    setScopeFrame(null);
     setActivePhotoId(photo.id);
     setSelectedMaskId(null);
     setFaceAnalysis(null);
@@ -322,16 +346,13 @@ const MainStudioApp: React.FC = () => {
     setHistoryIndex(0);
     api.setActivePhoto(photo.id).catch(() => {});
 
-    try {
-      const url = await loadBestPreviewUrl(photo.id);
-      setActivePreviewUrl(url);
-    } catch {
-      setActivePreviewUrl(null);
-    }
-
-    api.listSnapshots(photo.id).then(setSnapshots).catch(() => setSnapshots([]));
-    api.analyzeCatalogPhoto(photo.id).then(setAnalysis).catch(() => {});
-  }, []);
+    api.listSnapshots(photo.id).then((items) => { if (current()) setSnapshots(items); }).catch(() => {});
+    const url = await loadBestPreviewUrl(photo.id).catch(() => null);
+    if (!current()) return;
+    setActivePreviewUrl(url);
+    if (!url) notify("Không thể đọc ảnh đã chọn.");
+    api.analyzeCatalogPhoto(photo.id).then((result) => { if (current()) setAnalysis(result); }).catch(() => {});
+  }, [notify]);
 
   const discoverLlm = useCallback(async (endpoint: string, apiKey: string, autoEnable = false) => {
     try {
@@ -351,6 +372,7 @@ const MainStudioApp: React.FC = () => {
 
   // Initial Studio Boot: Restore persisted settings + Catalog first (<150ms canvas ready), then hydrate Presets/LUTs/Logos asynchronously
   useEffect(() => {
+    let cancelled = false;
     const boot = async () => {
       const [cat, colls, luts, plugs, mcp, savedLlm, savedUpscale, savedAppearance, savedLang, tStatus] = await Promise.all([
         api.listCatalogPhotos().catch(() => [] as CatalogPhoto[]),
@@ -364,6 +386,7 @@ const MainStudioApp: React.FC = () => {
         api.getAppSetting("studio_lang").catch(() => null),
         api.getTetherStatus().catch(() => ({ active: false, watch_dir: null, imported_count: 0 } as TetherStatus)),
       ]);
+      if (cancelled) return;
       if (savedLang === "vi" || savedLang === "en") setLang(savedLang);
       setTetherStatus(tStatus);
       if (savedAppearance) {
@@ -405,7 +428,8 @@ const MainStudioApp: React.FC = () => {
       setPlugins(plugs);
       setMcpInfo(mcp);
       loadThumbnails(cat);
-      if (cat.length > 0) {
+      setBooted(true);
+      if (cat.length > 0 && !activeId.current) {
         openPhoto(cat[0]);
       }
       // Hydrate 544+ presets, local Adobe/ON1 LUTs, Brand Logos & live agy-forge off the main thread without blocking canvas boot
@@ -424,7 +448,41 @@ const MainStudioApp: React.FC = () => {
       discoverLlm(initialEndpoint, initialApiKey, autoEnable);
     };
     boot();
+    return () => { cancelled = true; };
   }, [loadThumbnails, openPhoto, discoverLlm]);
+
+  useEffect(() => {
+    if (!booted) return;
+    let disposed = false;
+    let work = Promise.resolve();
+    const drain = () => {
+      work = work.then(async () => {
+        if (disposed) return;
+        const paths = await api.takeOpenDocuments();
+        if (!paths.length) return;
+        const request = openGeneration.current;
+        const added = await api.importPhotos(paths);
+        if (!added.length) { notify("Không đọc được ảnh từ Finder."); return; }
+        const fresh = await api.listCatalogPhotos();
+        if (disposed) return;
+        setPhotos(fresh);
+        void loadThumbnails(added);
+        if (request !== openGeneration.current) return;
+        setMode("develop");
+        setActiveCollectionId(null);
+        setSelectedIds(added.map((p) => p.id));
+        void openPhoto(added[0]);
+        if (added.length < paths.length) notify(`Đã mở ${added.length}/${paths.length} ảnh.`);
+      }).catch((err) => notify(String(err)));
+    };
+    // Subscribe before draining so the transition from cold launch to live opens is lossless.
+    const subscription = listen("open-documents", drain);
+    subscription.then(drain).catch((err) => notify(String(err)));
+    return () => {
+      disposed = true;
+      void subscription.then((stop) => stop()).catch(() => {});
+    };
+  }, [booted, loadThumbnails, notify, openPhoto]);
 
   const pushHistorySnapshot = useCallback((next: DevelopParams, label: string) => {
     setHistory((prev) => {
@@ -446,6 +504,7 @@ const MainStudioApp: React.FC = () => {
   // Debounced SQLite persistence + immediate OR coalesced Undo/Redo history commit (fixes Undo on ALL sliders!)
   const commitParams = useCallback(
     (next: DevelopParams, label?: string) => {
+      if (activePhotoId !== activeId.current) return;
       setParams(next);
       if (!activePhotoId) return;
 
@@ -469,13 +528,14 @@ const MainStudioApp: React.FC = () => {
         }, 420);
       }
 
-      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
       const pid = activePhotoId;
-      saveTimerRef.current = window.setTimeout(() => {
-        api.savePhotoDevelop(pid, next).catch(() => {});
-      }, 220);
+      cancelSave(pid);
+      pendingSaves.current.set(pid, window.setTimeout(() => {
+        pendingSaves.current.delete(pid);
+        api.savePhotoDevelop(pid, next).catch((err) => notify(String(err)));
+      }, 220));
     },
-    [activePhotoId, pushHistorySnapshot],
+    [activePhotoId, pushHistorySnapshot, cancelSave, notify],
   );
 
   const handleUndo = useCallback(() => {
@@ -494,9 +554,10 @@ const MainStudioApp: React.FC = () => {
       setPhotos((prev) =>
         prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
       );
+      cancelSave(activePhotoId);
       api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
     }
-  }, [history, historyIndex, activePhotoId]);
+  }, [history, historyIndex, activePhotoId, cancelSave]);
 
   const handleRedo = useCallback(() => {
     if (historyIndex >= history.length - 1) return;
@@ -510,9 +571,10 @@ const MainStudioApp: React.FC = () => {
       setPhotos((prev) =>
         prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
       );
+      cancelSave(activePhotoId);
       api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
     }
-  }, [history, historyIndex, activePhotoId]);
+  }, [history, historyIndex, activePhotoId, cancelSave]);
 
   // Actions
   const handleImportFiles = useCallback(async () => {
@@ -760,6 +822,7 @@ const MainStudioApp: React.FC = () => {
     if (!activePhotoId) return;
     try {
       const res = await api.aiAnalyzePortraitFaces(activePhotoId);
+      if (activeId.current !== activePhotoId) return;
       setFaceAnalysis(res);
       const cur = params.portrait ?? defaultPortraitParams();
       commitParams(
@@ -834,7 +897,7 @@ const MainStudioApp: React.FC = () => {
         const fresh = await api.listCatalogPhotos();
         setPhotos(fresh);
         const url = await loadBestPreviewUrl(updated.id);
-        setActivePreviewUrl(url);
+        if (activeId.current === updated.id) setActivePreviewUrl(url);
         loadThumbnails([updated]);
         notify(`Đã xoá vật thể liền mạch tại chỗ (${updated.filename}) — có thể tô tiếp hoặc bấm Ảnh gốc để khôi phục.`);
       } catch (err) {
@@ -854,7 +917,7 @@ const MainStudioApp: React.FC = () => {
       const fresh = await api.listCatalogPhotos();
       setPhotos(fresh);
       const url = await loadBestPreviewUrl(restored.id);
-      setActivePreviewUrl(url);
+      if (activeId.current === restored.id) setActivePreviewUrl(url);
       loadThumbnails([restored]);
       notify(`Đã khôi phục file ảnh gốc ban đầu (${restored.filename}).`);
     } catch (err) {
@@ -1019,7 +1082,8 @@ const MainStudioApp: React.FC = () => {
             return updated;
           });
         }
-        if (eventHandlersRef.current.activePhotoId === photo_id) {
+        cancelSave(photo_id);
+        if (activeId.current === photo_id) {
           setParams(nextParams);
           eventHandlersRef.current.pushHistorySnapshot(nextParams, label || "MCP Live Edit");
         } else {
@@ -1087,6 +1151,7 @@ const MainStudioApp: React.FC = () => {
           eventHandlersRef.current.loadThumbnails([photo]);
           if (eventHandlersRef.current.activePhotoId === photo.id) {
             const url = await loadBestPreviewUrl(photo.id).catch(() => null);
+            if (activeId.current !== photo.id) return;
             if (url) setActivePreviewUrl(url);
             setParams(photo.develop);
           }
@@ -1523,7 +1588,10 @@ const MainStudioApp: React.FC = () => {
       strip_metadata: opts.strip_metadata,
       watermark_text: opts.watermark_text ?? null,
     });
-    notify(`Hoàn tất Batch Export: ${res.succeeded} thành công, ${res.failed} lỗi.`);
+    if (res.failed) {
+      throw new Error(`Đã xuất ${res.succeeded}/${ids.length} ảnh. ${res.errors[0] ?? "Không thể ghi tệp."}`);
+    }
+    notify(`Đã xuất ${res.succeeded} ảnh.`);
   };
 
   return (
@@ -1687,6 +1755,8 @@ const MainStudioApp: React.FC = () => {
               if (remaining.length > 0) {
                 openPhoto(remaining[0]);
               } else {
+                activeId.current = null;
+                ++openGeneration.current;
                 setActivePhotoId(null);
                 setActivePreviewUrl(null);
                 setParams(defaultDevelopParams());
@@ -1794,6 +1864,7 @@ const MainStudioApp: React.FC = () => {
                     setPhotos((prev) =>
                       prev.map((p) => (p.id === activePhotoId ? { ...p, develop: target.params } : p)),
                     );
+                    cancelSave(activePhotoId);
                     api.savePhotoDevelop(activePhotoId, target.params).catch(() => {});
                   }
                 }}
@@ -1942,6 +2013,7 @@ const MainStudioApp: React.FC = () => {
 
             {showRightDock && (
               <RightInspector
+                key={activePhotoId}
                 params={params}
                 exif={activePhoto?.exif}
                 histogram={histogram}

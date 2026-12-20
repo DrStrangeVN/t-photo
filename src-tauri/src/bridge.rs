@@ -28,57 +28,18 @@ use tphoto_presets::{
 pub const BRIDGE_ADDR: &str = "127.0.0.1:37421";
 pub const MAX_BRIDGE_BODY_BYTES: usize = 4 * 1024 * 1024;
 
-/// Load or create a per-user `0600` Bearer secret at `<data_dir>/bridge.token`.
-pub fn load_or_create_bridge_token(data_dir: &Path) -> String {
-    let _ = std::fs::create_dir_all(data_dir);
-    let token_path = data_dir.join("bridge.token");
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 32 {
-            return trimmed.to_string();
-        }
-    }
-    let token = format!(
-        "{}{}",
-        uuid::Uuid::new_v4().simple(),
-        uuid::Uuid::new_v4().simple()
-    );
-    let _ = std::fs::write(&token_path, format!("{token}\n"));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-    }
-    token
-}
-
-fn constant_time_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    let bare = lower.split(':').next().unwrap_or("");
-    matches!(bare, "127.0.0.1" | "localhost" | "[::1]")
-}
-
+pub(crate) use tphoto_mcp::remote_mcp::{
+    is_loopback_host, load_bridge_token as load_or_create_bridge_token, unambiguous_headers,
+    verify_bearer,
+};
 fn is_allowed_origin(origin: &str) -> bool {
     let lower = origin.trim().to_ascii_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("https://localhost")
-        || lower == "tauri://localhost"
-        || lower == "https://tauri.localhost"
+    matches!(
+        lower.as_str(),
+        "tauri://localhost" | "https://tauri.localhost"
+    ) || lower
+        .split_once("://")
+        .is_some_and(|(scheme, host)| matches!(scheme, "http" | "https") && is_loopback_host(host))
 }
 
 /// Enforce DNS-rebinding Host check, cross-site Origin CSRF rejection, and Bearer token authentication.
@@ -87,6 +48,12 @@ pub(crate) fn validate_bridge_request(
     require_auth: bool,
     expected_token: &str,
 ) -> Result<(), (u16, Value)> {
+    if !unambiguous_headers(headers) {
+        return Err((
+            403,
+            json!({"status":"error","message":"Missing or ambiguous security headers"}),
+        ));
+    }
     let mut auth_header: Option<&str> = None;
     for (k, v) in headers {
         let key = k.to_ascii_lowercase();
@@ -108,14 +75,8 @@ pub(crate) fn validate_bridge_request(
     }
 
     if require_auth {
-        let provided = auth_header
-            .and_then(|h| {
-                h.strip_prefix("Bearer ")
-                    .or_else(|| h.strip_prefix("bearer "))
-            })
-            .map(str::trim);
-        match provided {
-            Some(tok) if !expected_token.is_empty() && constant_time_eq(tok, expected_token) => {}
+        match auth_header {
+            Some(value) if verify_bearer(expected_token, value) => {}
             _ => {
                 return Err((
                     401,
@@ -1025,88 +986,94 @@ pub fn spawn_mcp_bridge(app: AppHandle, state: Arc<AppState>) {
             return;
         };
 
-        for mut request in server.incoming_requests() {
+        // Fixed workers bound the number of concurrent decodes and body buffers.
+        let server = Arc::new(server);
+        for _ in 0..4 {
+            let server = Arc::clone(&server);
             let app_clone = app.clone();
             let state_clone = state.clone();
             std::thread::spawn(move || {
-                let url = request.url().to_string();
-                let method = request.method().clone();
-                let headers: Vec<(String, String)> = request
-                    .headers()
-                    .iter()
-                    .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
-                    .collect();
+                for mut request in server.incoming_requests() {
+                    let url = request.url().to_string();
+                    let method = request.method().clone();
+                    let headers: Vec<(String, String)> = request
+                        .headers()
+                        .iter()
+                        .map(|h| (h.field.as_str().to_string(), h.value.as_str().to_string()))
+                        .collect();
 
-                let (status_code, reply) = if method == Method::Get
-                    && (url == "/health" || url == "/api/mcp/health")
-                {
-                    if let Err(err_resp) =
-                        validate_bridge_request(&headers, false, &state_clone.bridge_token)
+                    let (status_code, reply) = if method == Method::Get
+                        && (url == "/health" || url == "/api/mcp/health")
                     {
-                        err_resp
-                    } else {
-                        let photo_count = state_clone
-                            .db
-                            .lock()
-                            .ok()
-                            .and_then(|db| db.count_photos().ok())
-                            .unwrap_or(0);
-                        let active_id = state_clone
-                            .active_photo_id
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone());
-                        let tray_status = state_clone
-                            .tray_status
-                            .lock()
-                            .ok()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        let tray_live_rect = app_clone
-                            .tray_by_id("t-photo-tray")
-                            .map(|t| format!("{:?}", t.rect()));
-                        (
-                            200u16,
-                            json!({
-                                "status": "online",
-                                "app": "T-Photo",
-                                "version": env!("CARGO_PKG_VERSION"),
-                                "bridge": BRIDGE_ADDR,
-                                "auth_required": true,
-                                "catalog_photos": photo_count,
-                                "active_photo_id": active_id,
-                                "tray_status": tray_status,
-                                "tray_live_rect": tray_live_rect
-                            }),
-                        )
-                    }
-                } else if method == Method::Post && url == "/api/mcp/command" {
-                    match validate_bridge_request(&headers, true, &state_clone.bridge_token) {
-                        Err(err_resp) => err_resp,
-                        Ok(()) => {
-                            match read_bounded_body(request.as_reader(), MAX_BRIDGE_BODY_BYTES) {
-                                Err(err_resp) => err_resp,
-                                Ok(body) => match serde_json::from_str::<Value>(&body) {
-                                    Ok(cmd) => handle_command(&app_clone, &state_clone, &cmd),
-                                    Err(e) => (
-                                        400,
-                                        json!({ "status": "error", "message": e.to_string() }),
-                                    ),
-                                },
+                        if let Err(err_resp) =
+                            validate_bridge_request(&headers, false, &state_clone.bridge_token)
+                        {
+                            err_resp
+                        } else {
+                            let photo_count = state_clone
+                                .db
+                                .lock()
+                                .ok()
+                                .and_then(|db| db.count_photos().ok())
+                                .unwrap_or(0);
+                            let active_id = state_clone
+                                .active_photo_id
+                                .lock()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            let tray_status = state_clone
+                                .tray_status
+                                .lock()
+                                .ok()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            let tray_live_rect = app_clone
+                                .tray_by_id("t-photo-tray")
+                                .map(|t| format!("{:?}", t.rect()));
+                            (
+                                200u16,
+                                json!({
+                                    "status": "online",
+                                    "app": "T-Photo",
+                                    "version": env!("CARGO_PKG_VERSION"),
+                                    "bridge": BRIDGE_ADDR,
+                                    "auth_required": true,
+                                    "catalog_photos": photo_count,
+                                    "active_photo_id": active_id,
+                                    "tray_status": tray_status,
+                                    "tray_live_rect": tray_live_rect
+                                }),
+                            )
+                        }
+                    } else if method == Method::Post && url == "/api/mcp/command" {
+                        match validate_bridge_request(&headers, true, &state_clone.bridge_token) {
+                            Err(err_resp) => err_resp,
+                            Ok(()) => {
+                                match read_bounded_body(request.as_reader(), MAX_BRIDGE_BODY_BYTES)
+                                {
+                                    Err(err_resp) => err_resp,
+                                    Ok(body) => match serde_json::from_str::<Value>(&body) {
+                                        Ok(cmd) => handle_command(&app_clone, &state_clone, &cmd),
+                                        Err(e) => (
+                                            400,
+                                            json!({ "status": "error", "message": e.to_string() }),
+                                        ),
+                                    },
+                                }
                             }
                         }
-                    }
-                } else {
-                    (404, json!({ "status": "not_found", "path": url }))
-                };
+                    } else {
+                        (404, json!({ "status": "not_found", "path": url }))
+                    };
 
-                let json_str = reply.to_string();
-                let mut resp =
-                    Response::from_string(json_str).with_status_code(StatusCode(status_code));
-                if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
-                    resp = resp.with_header(h);
+                    let json_str = reply.to_string();
+                    let mut resp =
+                        Response::from_string(json_str).with_status_code(StatusCode(status_code));
+                    if let Ok(h) = Header::from_bytes("Content-Type", "application/json") {
+                        resp = resp.with_header(h);
+                    }
+                    let _ = request.respond(resp);
                 }
-                let _ = request.respond(resp);
             });
         }
     });
@@ -1137,6 +1104,26 @@ mod tests {
         assert!((merged.detail.sharpen_radius - 1.0).abs() < 1e-4);
     }
 
+    #[test]
+    fn bridge_rejects_missing_or_duplicate_headers_and_prefix_matches() {
+        let host = ("Host".into(), "[::1]:37421".into());
+        assert!(validate_bridge_request(&[], false, "").is_err());
+        assert!(validate_bridge_request(std::slice::from_ref(&host), false, "").is_ok());
+        assert!(validate_bridge_request(&[host.clone(), host.clone()], false, "").is_err());
+        for origin in [
+            "http://localhost.example",
+            "https://127.0.0.10",
+            "http://localhost:abc",
+            "https://host.ts.net",
+        ] {
+            assert!(validate_bridge_request(
+                &[host.clone(), ("Origin".into(), origin.into())],
+                false,
+                ""
+            )
+            .is_err());
+        }
+    }
     #[test]
     fn bridge_security_enforces_bearer_origin_host_and_body_cap() {
         let tok = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";

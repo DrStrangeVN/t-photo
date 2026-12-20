@@ -1,5 +1,5 @@
 // language: Rust, file: crates/tphoto-engine/tests/gpu_cpu_parity.rs, target: macOS aarch64
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::panic, clippy::expect_used, clippy::unwrap_used)]
 //! Automated numeric pixel-parity verification comparing the real WebGL2 multi-pass FBO shader engine
 //! (`src/engine/webglPipeline.ts` running on Apple Metal / ANGLE via headless Chrome) against
 //! the authoritative Rust CPU pipeline (`tphoto_engine::process_image`).
@@ -595,8 +595,14 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
   const img = new Image();
   await new Promise((res, rej) => {{ img.onload = res; img.onerror = rej; img.src = srcUrl; }});
   const canvas = document.getElementById("c");
-  const engine = new TPhotoGpu.WebGLPhotoEngine(canvas);
-  engine.setImage(img);
+  let engine;
+  let initError;
+  const unbind = TPhotoGpu.bindPhotoEngine(canvas, (next, err) => {{
+    engine = next;
+    initError = err;
+    if (engine) engine.setImage(img);
+  }});
+  if (!engine) throw new Error(initError);
   const gl = canvas.getContext("webgl2");
   const results = [];
   for (const tc of cases) {{
@@ -625,7 +631,28 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     for (let i = 0; i < rgb.length; i++) bin += String.fromCharCode(rgb[i]);
     results.push({{ name: tc.name, width: w, height: h, rgb_b64: btoa(bin) }});
   }}
-  engine.dispose();
+  const ext = gl.getExtension("WEBGL_lose_context");
+  if (!ext) throw new Error("Missing context loss extension");
+  const current = cases.find(tc => tc.name === "lut_kodak_2383");
+  const frame = () => {{
+    engine.setLut3D(lutPayload);
+    engine.render(current.params, "off", 0.5, false, false);
+    const bytes = new Uint8Array(canvas.width * canvas.height * 4);
+    gl.readPixels(0, 0, canvas.width, canvas.height, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+    return bytes;
+  }};
+  const before = frame();
+  const once = name => new Promise(resolve => canvas.addEventListener(name,resolve,{{once:true}}));
+  const lost = once("webglcontextlost");
+  ext.loseContext();
+  if (!(await lost).defaultPrevented || engine) throw new Error("Context loss not handled");
+  const restored = once("webglcontextrestored");
+  setTimeout(() => ext.restoreContext(), 50);
+  await restored;
+  if (!engine) throw new Error(initError);
+  const after = frame();
+  if (before.length !== after.length || before.some((v,i) => v !== after[i])) throw new Error("Restored frame differs");
+  unbind();
   await fetch("/results", {{
     method: "POST",
     headers: {{ "Content-Type": "application/json" }},
@@ -744,6 +771,12 @@ fn webgl2_gpu_matches_rust_cpu_numerically_across_develop_pipeline() {
     }
     let _ = child.kill();
     let _ = child.wait();
+    // Wake accept on early browser failure so CI cannot block indefinitely.
+    if received.lock().expect("lock").is_none() {
+        if let Ok(mut socket) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = socket.write_all(b"POST /error HTTP/1.1\r\nContent-Length: 7\r\n\r\ntimeout");
+        }
+    }
     let _ = server_handle.join();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 

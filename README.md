@@ -1,14 +1,22 @@
-# T-Photo v3.6 — Native Rust Apple Silicon Pro Photo Studio
+# T-Photo v3.7.0 — Native Rust Apple Silicon Pro Photo Studio
 
 > **Native macOS Apple Silicon non-destructive RAW & 16-bit photo studio built in Rust (`Tauri v2` + `Rayon` + `WebGL2 Metal GPU` + `CoreImage` + `CoreText` + `Apple Vision ANE`) with Zero-Jank Async Architecture (`spawn_blocking` off-main-thread execution, zero-copy `Arc<RgbImage>` 256 MiB LRU cache, zero-base64 `asset://` previews, code-split frontend), Apple Tahoe Liquid Glass UI, Linear CAT16 + AgX Color Pipeline, 152 built-in presets (+ local macOS Adobe Lightroom `.xmp`/`.lrtemplate`/`.lrcat` & Photoshop/ON1 `.cube`/`.3dl`/`.look` auto-discovery), 24 one-click plugins + Open `.tplugin` SDK v1.0, Lightroom-Class Folder Batch Studio, 3-Level Pyramid PatchMatch AI Object Removal & 64-Spot Smart Heal/Clone, Non-Destructive Visual Markup Studio & Brand PNG Logo Overlay, DaVinci-class Pro Color Scopes, ICC Soft Proofing, True Linear CMY Film Lab, Computational HDR / Panorama / Focus Stack, Local Apple Silicon AI Studio (`< 1.5 GB` RAM), and a full 40-tool Rust MCP 3.0 + Concurrent Muse Remote MCP Server.**
 
 ---
 
+## New in 3.7.0
+
+- Open one or more images through Finder, the Dock, or the command line. The main window queues files during startup, opens the first image in Develop and selects the rest for batch work. T-Photo registers as an alternate editor and leaves the current default app in place.
+- Keep editing after WebGL context loss. T-Photo rebuilds the GPU resources and replays the current photo, LUT, masks and view settings. Preview and analysis responses from a previous selection are discarded.
+- Export batches without overwriting previous files. In a collision, the first available suffix starts at `_2`. Temporary files are created in the destination directory. Paths with parent traversal or symbolic links are rejected, apart from standard macOS root aliases.
+- Export a JPEG with an ISO gain map on macOS 15 or later. T-Photo derives a brighter rendition from the edited SDR image and verifies the embedded gain map before publishing. This does not recover clipped sensor detail. AVIF falls back to the Rust AV1 encoder when the native encoder is unavailable. That fallback uses 8-bit RGB and does not embed the native ICC, EXIF or text watermark.
+- See the [verification notes](docs/RELEASE-3.7.0.md) for scope and limitations.
+
 ## Architecture & Competitive Highlights
 
 See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANALYSIS.md).
 
-### 1. Dual-Engine Bit-Exact Color Pipeline (`RGBA16F` WebGL2 Metal GPU ↔ Rust `f32` CPU)
+### 1. Dual-Engine Color Pipeline (`RGBA16F` WebGL2 Metal GPU ↔ Rust `f32` CPU)
 - **Native macOS CoreImage & 16-Bit Color Engine (`crates/tphoto-engine`)**: Native FFI decoding of Camera RAW (CR3, NEF, ARW, RAF, DNG, ORF, RW2), 16-bit TIFF/PNG, HEIC, AVIF, and HDR JPEG via Apple CoreImage / ImageIO with embedded ICC color profile support (sRGB, Display P3, Adobe RGB, ProPhoto RGB) and full EXIF metadata/orientation preservation.
 - **Photometric Linear Science**: Scene-linear **CAT16 White Balance**, **AgX Filmic Highlight Roll-Off**, **8-Swatch Point Color** (`Lch` selective hue/sat/lum shift with smooth falloff), **Tetrahedral 3D LUT** interpolation (`.cube` / `.3dl` / unclamped HDR Photoshop `.look` / Adobe `crs:RGBTable` & `crs:LookTable` Z85+zlib), and optical **Lens Distortion / Chromatic Aberration / Vignette** correction.
 - **True Linear CMY Film Lab & Reorderable Effect Stack (Stage 4.5)**: Subtractive CMY printer lights in linear optical density space, Print Density, Film Highlight Compression, Optical Bloom, and RGB Silver Grain (presets: Kodak 2383, Fuji 3513, Portra 400, CineStill 800T), followed by a modular reorderable **Effect Stack** (`Bleach Bypass`, `Orton Dream`, `Film Halation`, `Matte Lift`, `Split Warmth`, `Clarity Punch`) across 5 blend modes (`Normal`, `Overlay`, `SoftLight`, `Screen`, `Multiply`).
@@ -22,7 +30,7 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 ### 3. Pro Retouching (3-Level Pyramid Inpaint & 64-Spot Smart Heal), Visual Markup, Brand Logo & Lightroom Batch Folder Studio
 - **Lightroom-Class Folder Batch Pipeline Studio (`⌘⇧B`)**: Select an entire local folder or catalog selection, optionally open any file as a sample to develop & save as a reusable preset, run per-photo **AI Auto Straighten & Saliency Aspect Auto-Crop** (`Original`, `16:9`, `3:2`, `4:3`, `4:5`, `1:1`, `9:16`), apply sample edits or any of 152+ presets (0–200%) + optional AI Auto Enhance + saved **Brand PNG Logo**, **batch rename** with Lightroom tokens (`{prefix}`, `{name}`, `{seq:03}`, `{seq:04}`, `{date}`, `{folder}`, `{preset}`, find/replace, case) + live preview table, and parallel Rayon 32-bit ICC export with live progress & Finder reveal.
 - **3-Level Pyramid PatchMatch AI Object Removal**: 2px clean-donor dilation, 3-level coarse-to-fine Gaussian pyramid, bidirectional PatchMatch with 4× edge weighting + sharp coherence voting, and 24-pass Jacobi harmonic Poisson boundary blending — running in-place at ROI resolution with **Auto-Remove on release** and instant **Restore Original** safety.
-- **64-Spot Smart Heal & Clone Brush (`H`)**: Bit-exact 8-tap perimeter ring luminance/chrominance matching in both Rust CPU and WebGL2 GPU, continuous freehand brush stroke dragging, automatic 36-candidate **Smart Auto-Donor Search**, `Option+Click` explicit donor anchor sampling, opacity control, live brush ring cursor, and `[` / `]` brush resize hotkeys.
+- **64-Spot Smart Heal & Clone Brush (`H`)**: Shared 8-tap perimeter ring luminance/chrominance matching in both Rust CPU and WebGL2 GPU, continuous freehand brush stroke dragging, automatic 36-candidate **Smart Auto-Donor Search**, `Option+Click` explicit donor anchor sampling, opacity control, live brush ring cursor, and `[` / `]` brush resize hotkeys.
 - **Non-Destructive Visual Markup Studio (`A`)**: Interactive **Arrows** (single/double), **Auto-Numbered Step Badges (`1, 2, 3...`)**, **Live 60fps Gaussian Blur & Mosaic Privacy Boxes**, **Rectangles / Highlighters**, **Ellipses**, **Lines**, and **Vietnamese UTF-8 Text Labels** rendered natively via macOS **CoreText** at full export resolution.
 - **Brand Image Logo Library (`L`)**: Persistent saved PNG/WebP/JPG logos, direct viewport drag & scale or 9 quick anchor presets + diagonal **Tile** watermark mode, opacity, rotation, and 4 blend modes (`normal`, `multiply`, `screen`, `soft_light`) across both Develop and Folder Batch Studio.
 
@@ -59,7 +67,7 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 {
   "mcpServers": {
     "t-photo": {
-      "command": "/Users/steven/.cargo/bin/t-photo-mcp",
+      "command": "/Applications/T-Photo.app/Contents/MacOS/t-photo-mcp",
       "args": []
     }
   }
@@ -68,25 +76,21 @@ See the forensic architecture teardown in [`docs/REA_ANALYSIS.md`](docs/REA_ANAL
 
 ---
 
-## Build, Verification & Apple Silicon (`arm64`) Installation
+## Build and verify on Apple Silicon
+
+Use a current Rust toolchain with the `aarch64-apple-darwin` target, Xcode command line tools, Tauri CLI v2, Node.js 22+, pnpm and Python 3. Install Google Chrome in Applications for the browser tests.
 
 ```bash
-# 1. Verify formatting, strict Clippy lints, frontend build & all 60 workspace tests (incl. 21 Chrome WebGL2 parity cases)
-pnpm install
+pnpm install --frozen-lockfile
 pnpm run build
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# 2. Build native arm64 macOS T-Photo.app & t-photo-mcp release binaries
-cargo build --release --target aarch64-apple-darwin -p t-photo --features tauri/custom-protocol -p tphoto-mcp
-cargo tauri bundle --bundles app --target aarch64-apple-darwin --no-sign --config '{"build":{"beforeBuildCommand":""}}'
-
-# 3. Install to /Applications & ~/.cargo/bin and strictly ad-hoc codesign
-rm -rf /Applications/T-Photo.app
-cp -R target/aarch64-apple-darwin/release/bundle/macos/T-Photo.app /Applications/T-Photo.app
-cp target/aarch64-apple-darwin/release/t-photo-mcp /Applications/T-Photo.app/Contents/MacOS/t-photo-mcp
-cp target/aarch64-apple-darwin/release/t-photo-mcp ~/.cargo/bin/t-photo-mcp
-codesign --force --deep --sign - /Applications/T-Photo.app
-codesign --verify --deep --strict /Applications/T-Photo.app
+cargo test --workspace -- --nocapture
+node scripts/studio-test.mjs
+./scripts/build-macos.sh
+node scripts/smoke-test.mjs
 ```
+
+The build script generates `target/aarch64-apple-darwin/release/bundle/macos/T-Photo.app`, embeds the MCP executable, verifies the generated Info.plist and checks the ad-hoc signature. This is a local build without Developer ID notarization.
+
+The smoke test runs an isolated Muse server on an ephemeral port with a temporary data directory. It never enables remote access in the desktop application. With the installed app running on its default ports, use `node scripts/smoke-test.mjs --installed` to check both installed binaries, Bridge and the current Muse policy. An authenticated disabled response is expected when remote access is off.

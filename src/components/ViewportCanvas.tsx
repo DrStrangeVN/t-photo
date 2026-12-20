@@ -43,7 +43,8 @@ import { defaultLogoOverlayParams } from "../types/photo";
 import { tr } from "../i18n";
 import {
   type LiveHistogram,
-  WebGLPhotoEngine,
+  type WebGLPhotoEngine,
+  bindPhotoEngine,
   computeCroppedDimensions,
 } from "../engine/webglPipeline";
 import { api } from "../engine/tauriApi";
@@ -358,79 +359,43 @@ export const ViewportCanvas: React.FC<Props> = ({
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    try {
-      const eng = new WebGLPhotoEngine(canvas);
-      engineRef.current = eng;
-      setWebglError(null);
-      setEngineReady(true);
+    const reset = () => {
+      if (histTimerRef.current !== null) window.clearTimeout(histTimerRef.current);
+      histTimerRef.current = null;
       uploadedImgRef.current = null;
-      if (imgRef.current) {
-        eng.setImage(imgRef.current);
-        uploadedImgRef.current = imgRef.current;
-      }
-    } catch (err) {
       engineRef.current = null;
-      setEngineReady(false);
-      setWebglError(err instanceof Error ? err.message : "WebGL2 init failed");
-    }
-    return () => {
-      if (histTimerRef.current !== null) {
-        window.clearTimeout(histTimerRef.current);
-        histTimerRef.current = null;
-      }
-      engineRef.current?.dispose();
-      engineRef.current = null;
-      uploadedImgRef.current = null;
-      setEngineReady(false);
     };
+    const unbind = bindPhotoEngine(canvas, (engine, error) => {
+      reset();
+      engineRef.current = engine;
+      setWebglError(error);
+      setEngineReady(Boolean(engine));
+      // Force a fresh upload even if loss + restore were batched into one React update.
+      if (engine) setImageLoadedSeq((n) => n + 1);
+    });
+    return () => { reset(); unbind(); };
   }, []);
 
-  // Load source image texture whenever active photo changes
+  // Only the render effect reads the current settings, never the asynchronous decoder.
+  const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
+  const [decodeError, setDecodeError] = useState(false);
   useEffect(() => {
-    if (!imageDataUrl) {
-      imgRef.current = null;
-      return;
-    }
-    let cancelled = false;
+    imgRef.current = uploadedImgRef.current = null;
+    setLoadedUrl(null);
+    setDecodeError(false);
+    if (!imageDataUrl) return;
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = () => {
-      if (cancelled) return;
       imgRef.current = img;
       setImgSize({ w: img.naturalWidth || 1200, h: img.naturalHeight || 800 });
-      if (engineRef.current) {
-        engineRef.current.setImage(img);
-        uploadedImgRef.current = img;
-        engineRef.current.setLut3D(lutTexture);
-        engineRef.current.render(
-          params,
-          compareMode,
-          splitPos,
-          showClipping,
-          cropMode,
-          showMaskOverlay ? activeMask : null,
-          softProofMode,
-          showGamutWarning,
-          hdrEdr,
-        );
-        onHistogramUpdate(engineRef.current.sampleHistogram());
-        const sf = engineRef.current.getLastScopeFrame();
-        if (sf && onScopeFrameUpdate) onScopeFrameUpdate(sf);
-      }
+      setLoadedUrl(imageDataUrl);
       setImageLoadedSeq((s) => s + 1);
     };
+    img.onerror = () => setDecodeError(true);
     img.src = imageDataUrl;
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [imageDataUrl]);
-
-  // Upload 3D LUT texture whenever active LUT changes or engine becomes ready
-  useEffect(() => {
-    if (!engineReady || !engineRef.current) return;
-    engineRef.current.setLut3D(lutTexture);
-  }, [engineReady, lutTexture]);
+    return () => { img.onload = img.onerror = null; };
+  }, [imageDataUrl, photoId]);
 
   // Re-render at 60-120fps whenever Develop params / split / clipping / cropMode / image load / engine ready change
   useEffect(() => {
@@ -460,13 +425,18 @@ export const ViewportCanvas: React.FC<Props> = ({
       window.clearTimeout(histTimerRef.current);
     }
     histTimerRef.current = window.setTimeout(() => {
-      if (engineRef.current && imgRef.current) {
+      if (engineRef.current === engine && imgRef.current === img) {
         onHistogramUpdate(engineRef.current.sampleHistogram());
         const sf = engineRef.current.getLastScopeFrame();
         if (sf && onScopeFrameUpdate) onScopeFrameUpdate(sf);
       }
     }, 60);
+    return () => {
+      if (histTimerRef.current !== null) window.clearTimeout(histTimerRef.current);
+      histTimerRef.current = null;
+    };
   }, [
+    imageDataUrl,
     engineReady,
     imageLoadedSeq,
     params,
@@ -1140,6 +1110,7 @@ export const ViewportCanvas: React.FC<Props> = ({
       style={{ background: BACKDROP_COLOR[backdrop] }}
     >
       {/* WebGL2 Diagnostic Banner (never fail silently) */}
+      {decodeError && <div role="alert">Không thể giải mã ảnh xem trước.</div>}
       {webglError && (
         <div
           className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3 py-1.5 rounded-xl text-xs"
@@ -1259,8 +1230,8 @@ export const ViewportCanvas: React.FC<Props> = ({
           height: `${stageH}px`,
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
           transition: panning ? "none" : "transform 0.08s ease-out",
-          opacity: imageDataUrl ? 1 : 0,
-          pointerEvents: imageDataUrl ? "auto" : "none",
+          opacity: engineReady && imageDataUrl && loadedUrl === imageDataUrl ? 1 : 0,
+          pointerEvents: engineReady && imageDataUrl && loadedUrl === imageDataUrl ? "auto" : "none",
         }}
       >
         <canvas

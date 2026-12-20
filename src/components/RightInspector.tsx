@@ -133,6 +133,8 @@ const SliderRow: React.FC<{
       </div>
       <input
         type="range"
+        aria-label={label}
+        aria-valuetext={formatted + unit}
         className={`lr-slider ${trackClass}`}
         min={min}
         max={max}

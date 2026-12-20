@@ -1,7 +1,7 @@
 // language: Rust, file: crates/tphoto-mcp/src/main.rs, target: macOS aarch64
 use anyhow::Result;
 use serde_json::Value;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tphoto_mcp::handle_mcp_request;
@@ -40,7 +40,9 @@ fn run_headless_muse_server(args: &[String]) -> Result<()> {
 
     let state = Arc::new(MuseRemoteMcpState::load(default_data_dir()));
     if enable_full {
-        let _ = state.update_config(Some(true), Some("full"), port_override);
+        state
+            .update_config(Some(true), Some("full"), port_override)
+            .map_err(anyhow::Error::msg)?;
     }
     let server = MuseRemoteMcpServer::start(Arc::clone(&state), port_override)
         .map_err(|e| anyhow::anyhow!(e))?;
@@ -68,13 +70,32 @@ fn main() -> Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
 
-    for line_res in stdin.lock().lines() {
-        let line = line_res?;
-        let trimmed = line.trim();
+    let mut input = stdin.lock();
+    let cap = tphoto_mcp::remote_mcp::MAX_MCP_BODY_BYTES;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input
+            .by_ref()
+            .take((cap + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            break;
+        }
+        if n > cap {
+            if !line.ends_with(b"\n") {
+                input.skip_until(b'\n')?;
+            }
+            let err = serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Request too large"}});
+            writeln!(out, "{err}")?;
+            out.flush()?;
+            continue;
+        }
+        let trimmed = line.trim_ascii();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: Value = match serde_json::from_str(trimmed) {
+        let parsed: Value = match serde_json::from_slice(trimmed) {
             Ok(v) => v,
             Err(e) => {
                 let err_resp = serde_json::json!({

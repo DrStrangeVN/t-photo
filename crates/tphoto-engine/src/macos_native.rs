@@ -27,6 +27,30 @@ pub struct VisionFaceLandmarks {
     pub face_contour: Vec<[f32; 2]>,
 }
 
+fn buffer_len<T>(w: u32, h: u32, channels: usize) -> Option<usize> {
+    let len = (w as usize)
+        .checked_mul(h as usize)?
+        .checked_mul(channels)?;
+    (len != 0 && len.checked_mul(std::mem::size_of::<T>())? <= isize::MAX as usize).then_some(len)
+}
+
+#[cfg(target_os = "macos")]
+unsafe fn copy_native<T: Copy>(ptr: *mut T, len: Option<usize>) -> Option<Vec<T>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let result = len.and_then(|n| {
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).ok()?;
+        // SAFETY: the caller supplies a successful bridge allocation of n initialized elements.
+        out.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, n) });
+        Some(out)
+    });
+    // SAFETY: this consumes the bridge allocation even on invalid lengths and allocation failures.
+    unsafe { tphoto_free_buf(ptr.cast()) };
+    result
+}
+
 #[cfg(target_os = "macos")]
 extern "C" {
     fn tphoto_free_buf(ptr: *mut c_void);
@@ -158,11 +182,13 @@ pub fn decode_image_f32_native(
         });
     }
 
-    let len = (w as usize) * (h as usize) * 3;
-    // SAFETY: bridge allocated exactly w * h * 3 f32 values.
-    let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    // SAFETY: free buffer allocated by C bridge.
-    unsafe { tphoto_free_buf(ptr.cast()) };
+    // SAFETY: successful decode owns an RGB float allocation.
+    let data = unsafe { copy_native(ptr, buffer_len::<f32>(w, h, 3)) }.ok_or(
+        EngineError::InvalidDimensions {
+            width: w,
+            height: h,
+        },
+    )?;
 
     Ok(RgbF32Image {
         width: w,
@@ -228,7 +254,11 @@ pub fn export_image_native(
         .filter(|s| !s.trim().is_empty())
         .and_then(|s| CString::new(s.as_bytes()).ok());
 
-    let expected_len = (img.width as usize) * (img.height as usize) * 3;
+    let expected_len =
+        buffer_len::<f32>(img.width, img.height, 3).ok_or(EngineError::InvalidDimensions {
+            width: img.width,
+            height: img.height,
+        })?;
     if img.data.len() < expected_len {
         return Err(EngineError::InvalidDimensions {
             width: img.width,
@@ -254,7 +284,11 @@ pub fn export_image_native(
     if rc != 0 {
         return Err(EngineError::UnsupportedFormat {
             path: out_path.display().to_string(),
-            detail: format!("macOS ImageIO export failed (code {rc})"),
+            detail: if rc == -9 {
+                "ISO HDR JPEG requires macOS 15 or newer".into()
+            } else {
+                format!("macOS ImageIO export failed (code {rc})")
+            },
         });
     }
     Ok(())
@@ -298,12 +332,8 @@ pub fn vision_segment_mask(img: &RgbImage, person_only: bool) -> Option<Vec<u8>>
         }
         return None;
     }
-    let len = (w as usize) * (h as usize);
-    // SAFETY: bridge populated w*h u8 alpha bytes.
-    let mask = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    // SAFETY: free malloc buffer.
-    unsafe { tphoto_free_buf(ptr.cast()) };
-    Some(mask)
+    // SAFETY: successful segmentation owns one alpha byte per pixel.
+    unsafe { copy_native(ptr, buffer_len::<u8>(w, h, 1)) }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -452,11 +482,8 @@ pub fn rasterize_text_rgba_native(
         }
         return None;
     }
-    let len = (w as usize) * (h as usize) * 4;
-    // SAFETY: bridge populated exactly w*h*4 RGBA bytes.
-    let rgba = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
-    // SAFETY: free malloc buffer.
-    unsafe { tphoto_free_buf(ptr.cast()) };
+    // SAFETY: successful rasterization owns four bytes per pixel.
+    let rgba = unsafe { copy_native(ptr, buffer_len::<u8>(w, h, 4)) }?;
     Some((w, h, rgba))
 }
 
@@ -473,4 +500,34 @@ pub fn rasterize_text_rgba_native(
     _corner_radius: f32,
 ) -> Option<(u32, u32, Vec<u8>)> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bridge_lengths_reject_empty_overflow_and_oversized_slices() {
+        assert_eq!(buffer_len::<u8>(10, 12, 4), Some(480));
+        assert_eq!(buffer_len::<u8>(0, 42, 1), None);
+        assert_eq!(buffer_len::<f32>(u32::MAX, u32::MAX, 3), None);
+        assert_eq!(buffer_len::<u8>(u32::MAX, u32::MAX, 1), None);
+    }
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn native_export_rejects_truncated_rgb_and_vision_rejects_empty() {
+        let img = RgbF32Image {
+            width: u32::MAX,
+            height: u32::MAX,
+            data: Vec::new(),
+        };
+        assert!(matches!(
+            export_image_native(&img, Path::new("invalid.jpg"), &ExportOptions::default()),
+            Err(EngineError::InvalidDimensions { .. })
+        ));
+        assert!(vision_segment_mask(&RgbImage::new(0, 0), false).is_none());
+        let (w, h, pixels) =
+            rasterize_text_rgba_native("Ảnh", 22., true, [1.; 4], [0.2; 4], 3., 3., 2.)
+                .expect("CoreText");
+        assert_eq!(pixels.len(), w as usize * h as usize * 4);
+    }
 }

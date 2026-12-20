@@ -123,6 +123,9 @@ fn disk_cache_file(state: &AppState, bucket: &str, photo_id: &str) -> PathBuf {
 }
 
 fn cache_is_fresh(cache_path: &Path, src_path: &Path) -> bool {
+    if cache_path.is_symlink() {
+        return false;
+    }
     let Ok(cm) = fs::metadata(cache_path).and_then(|m| m.modified()) else {
         return false;
     };
@@ -133,18 +136,15 @@ fn cache_is_fresh(cache_path: &Path, src_path: &Path) -> bool {
 }
 
 fn write_cache_jpeg(img: &image::RgbImage, path: &Path, quality: u8) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(mut file) = fs::File::create(path) {
-        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut file, quality);
-        let _ = enc.encode(
+    let _ = tphoto_engine::output::atomic_output(path, |tmp| -> image::ImageResult<()> {
+        let file = fs::File::create(tmp)?;
+        image::codecs::jpeg::JpegEncoder::new_with_quality(file, quality).encode(
             img.as_raw(),
             img.width(),
             img.height(),
             image::ExtendedColorType::Rgb8,
-        );
-    }
+        )
+    });
 }
 
 /// Shared 2-level zero-copy `Arc<RgbImage>` LRU RAM + persistent Disk Pyramid cache (320px thumb + 2048px preview).
@@ -302,6 +302,9 @@ fn collect_photos_recursive(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     let mut children: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     children.sort();
     for path in children {
+        if path.is_symlink() {
+            continue;
+        }
         if path.is_dir() {
             collect_photos_recursive(&path, out, depth + 1);
         } else if path.is_file() && is_supported_photo_path(&path) {
@@ -744,12 +747,8 @@ pub fn export_preset_to_xmp(
     params: DevelopParams,
 ) -> Result<String, String> {
     let xmp = export_xmp_preset(&name, &category, &params);
-    if let Some(parent) = Path::new(&output_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-    }
-    fs::write(&output_path, xmp).map_err(|e| e.to_string())?;
+    tphoto_engine::output::write_sidecar(Path::new(&output_path), &xmp, "xmp")
+        .map_err(|e| e.to_string())?;
     Ok(output_path)
 }
 
@@ -797,12 +796,8 @@ pub async fn export_grade_as_cube_lut(
     tauri::async_runtime::spawn_blocking(move || {
         let lut = Lut3D::bake_from_params(&params, title, size.unwrap_or(33));
         let text = lut.to_cube_string();
-        if let Some(parent) = Path::new(&output_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-            }
-        }
-        fs::write(&output_path, text).map_err(|e| e.to_string())?;
+        tphoto_engine::output::write_sidecar(Path::new(&output_path), &text, "cube")
+            .map_err(|e| e.to_string())?;
         Ok(output_path)
     })
     .await
@@ -939,7 +934,10 @@ fn save_merged_derivative(
         "{stem}_{tag}_{}.png",
         Utc::now().timestamp_millis()
     ));
-    img.save(&out_path).map_err(|e| e.to_string())?;
+    tphoto_engine::output::atomic_output(&out_path, |tmp| {
+        img.save_with_format(tmp, image::ImageFormat::Png)
+    })
+    .map_err(|e| e.to_string())?;
     import_single_path(state, &out_path)
 }
 
@@ -1486,10 +1484,20 @@ pub(crate) fn export_single_photo_sync(
         db.get_photo(photo_id)?
             .ok_or_else(|| format!("Photo not found: {photo_id}"))?
     };
-    let disk_path = resolve_disk_path(&photo.path).to_string();
-    if options.source_path_for_metadata.is_none() {
-        options.source_path_for_metadata = Some(disk_path.clone());
+    let destination = Path::new(output_path);
+    let ext = destination
+        .extension()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "jpg" | "jpeg" | "png" | "tiff" | "tif" | "heif" | "heic" | "avif" | "webp"
+    ) {
+        return Err("Đuôi tệp xuất ảnh không hợp lệ.".into());
     }
+    let disk_path = resolve_disk_path(&photo.path).to_string();
+    options.source_path_for_metadata = Some(disk_path.clone());
     let full_f32 = load_image_f32(Path::new(&disk_path), 0, false).map_err(|e| e.to_string())?;
     let processed_f32 = process_image_f32(&full_f32, params).map_err(|e| e.to_string())?;
     export_image_f32(&processed_f32, Path::new(output_path), &options)
@@ -1531,7 +1539,11 @@ pub async fn batch_export_photos(
             selected
         };
 
-        fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
+        if req.suffix.contains(['/', '\\', ':', '\0']) {
+            return Err("Invalid filename suffix".into());
+        }
+        tphoto_engine::output::validate_destination(&Path::new(&req.output_dir).join("export"))
+            .map_err(|e| e.to_string())?;
         let ext = match req.format {
             ExportFormat::Jpeg | ExportFormat::HdrJpeg => "jpg",
             ExportFormat::Png | ExportFormat::Png16 => "png",
@@ -1569,7 +1581,9 @@ pub async fn batch_export_photos(
                     watermark_text: req.watermark_text.clone(),
                     source_path_for_metadata: Some(disk_path.to_string()),
                 };
-                export_image_f32(&processed_f32, &out_path, &opts).map_err(|e| e.to_string())?;
+                let out_path =
+                    tphoto_engine::io::export_batch_image(&processed_f32, &out_path, &opts)
+                        .map_err(|e| e.to_string())?;
                 Ok(out_path.display().to_string())
             })
             .collect();
@@ -1698,7 +1712,8 @@ pub fn sync_xmp_sidecar(
         Ok(photo)
     } else {
         let xml = export_xmp_preset(&photo.filename, "T-Photo Sidecar", &photo.develop);
-        fs::write(&sidecar_path, xml).map_err(|e| e.to_string())?;
+        tphoto_engine::output::write_sidecar(Path::new(&sidecar_path), &xml, "xmp")
+            .map_err(|e| e.to_string())?;
         Ok(photo)
     }
 }
@@ -2076,7 +2091,10 @@ pub(crate) fn ai_remove_object_brush_sync(
         "{stem}_clean_{}.png",
         Utc::now().timestamp_millis()
     ));
-    working.save(&out_path).map_err(|e| e.to_string())?;
+    tphoto_engine::output::atomic_output(&out_path, |tmp| {
+        working.save_with_format(tmp, image::ImageFormat::Png)
+    })
+    .map_err(|e| e.to_string())?;
 
     if in_place {
         let mut preserved = photo.develop.clone();

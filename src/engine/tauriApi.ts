@@ -80,6 +80,7 @@ export interface BatchExportResult {
 }
 
 export const api = {
+  takeOpenDocuments: () => invoke<string[]>("take_open_documents"),
   listCatalogPhotos: () => invoke<CatalogPhoto[]>("list_catalog_photos"),
   setActivePhoto: (photoId: string | null) => invoke<void>("set_active_photo", { photoId }),
   importPhotos: (paths: string[]) => invoke<CatalogPhoto[]>("import_photos", { paths }),

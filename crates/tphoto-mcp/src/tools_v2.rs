@@ -14,11 +14,10 @@ use tphoto_ai::{
 };
 use tphoto_engine::{
     analyze_faces_and_parts, analyze_image, builtin_luts, detect_horizon_and_smart_crop,
-    encode_jpeg_data_url, export_image, export_image_f32, generate_vision_raster_mask,
-    inpaint_object_removal, is_supported_photo_path, load_image, load_image_f32,
-    probe_image_dimensions, process_image, process_image_f32, rasterize_brush_strokes, read_exif,
-    resize_fit, BrushStroke, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions,
-    MaskShape,
+    encode_jpeg_data_url, export_image, generate_vision_raster_mask, inpaint_object_removal,
+    is_supported_photo_path, load_image, load_image_f32, probe_image_dimensions, process_image,
+    process_image_f32, rasterize_brush_strokes, read_exif, resize_fit, BrushStroke, DevelopParams,
+    ExportColorSpace, ExportFormat, ExportOptions, MaskShape,
 };
 use tphoto_presets::scan_local_luts_only;
 
@@ -782,7 +781,7 @@ fn handle_ai_cull(args: &Value) -> Result<Value, String> {
     if let Some(dir) = args["input_dir"].as_str() {
         for entry in fs::read_dir(dir).map_err(|e| e.to_string())?.flatten() {
             let p = entry.path();
-            if p.is_file() && is_supported_photo_path(&p) {
+            if !p.is_symlink() && p.is_file() && is_supported_photo_path(&p) {
                 entries.push((None, p));
             }
         }
@@ -1088,7 +1087,8 @@ fn handle_apply_style(args: &Value) -> Result<Value, String> {
 
 fn handle_batch_smart_export(args: &Value) -> Result<Value, String> {
     let output_dir = Path::new(args["output_dir"].as_str().ok_or("Missing output_dir")?);
-    fs::create_dir_all(output_dir).map_err(|e| e.to_string())?;
+    tphoto_engine::output::validate_destination(&Path::new(output_dir).join("export"))
+        .map_err(|e| e.to_string())?;
     let fmt = infer_export_format(Path::new("x.jpg"), args["format"].as_str());
     let color_space = parse_color_space(args["color_space"].as_str());
     let quality = args["quality"].as_u64().unwrap_or(94).clamp(1, 100) as u8;
@@ -1171,7 +1171,8 @@ fn handle_batch_smart_export(args: &Value) -> Result<Value, String> {
                 watermark_text: watermark_text.clone(),
                 source_path_for_metadata: Some(src_p.display().to_string()),
             };
-            export_image_f32(&processed, &dst, &opts).map_err(|e| e.to_string())?;
+            let dst = tphoto_engine::io::export_batch_image(&processed, &dst, &opts)
+                .map_err(|e| e.to_string())?;
             Ok(dst.display().to_string())
         })
         .collect();

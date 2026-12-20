@@ -13,16 +13,15 @@ use chrono::Local;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 use tphoto_engine::{
-    analyze_image, compute_auto_enhance, detect_horizon_and_smart_crop, export_image_f32,
-    is_supported_photo_path, load_image_f32, probe_image_dimensions, process_image_f32, resize_fit,
-    CropTransform, DevelopParams, ExportColorSpace, ExportFormat, ExportOptions, LogoOverlayParams,
+    analyze_image, compute_auto_enhance, detect_horizon_and_smart_crop, is_supported_photo_path,
+    load_image_f32, probe_image_dimensions, process_image_f32, resize_fit, CropTransform,
+    DevelopParams, ExportColorSpace, ExportFormat, ExportOptions, LogoOverlayParams,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,6 +277,9 @@ fn collect_folder_photos(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
+        if p.is_symlink() {
+            continue;
+        }
         if p.is_file() && is_supported_photo_path(&p) {
             out.push(p);
         } else if recursive && p.is_dir() {
@@ -355,7 +357,8 @@ where
     if req.output_dir.trim().is_empty() {
         return Err("Chưa chọn thư mục đích để xuất ảnh.".to_string());
     }
-    fs::create_dir_all(&req.output_dir).map_err(|e| e.to_string())?;
+    tphoto_engine::output::validate_destination(&Path::new(&req.output_dir).join("export"))
+        .map_err(|e| e.to_string())?;
 
     let ext = match req.format {
         ExportFormat::Jpeg | ExportFormat::HdrJpeg => "jpg",
@@ -368,7 +371,6 @@ where
 
     let total = req.source_paths.len();
     let done_counter = Arc::new(AtomicUsize::new(0));
-    let used_names = Arc::new(Mutex::new(HashSet::<String>::new()));
     let target_aspect = parse_aspect_ratio(req.auto_crop_aspect.as_deref());
 
     let results: Vec<Result<String, String>> = req
@@ -459,27 +461,7 @@ where
                 &req.rename,
                 ext,
             );
-            let final_filename = {
-                let mut guard = used_names.lock().map_err(|e| e.to_string())?;
-                if guard.insert(base_filename.to_lowercase()) {
-                    base_filename
-                } else {
-                    let stem = Path::new(&base_filename)
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("photo");
-                    let mut n = 2u32;
-                    loop {
-                        let cand = format!("{stem}_{n}.{ext}");
-                        if guard.insert(cand.to_lowercase()) {
-                            break cand;
-                        }
-                        n += 1;
-                    }
-                }
-            };
-
-            let out_path = Path::new(&req.output_dir).join(&final_filename);
+            let out_path = Path::new(&req.output_dir).join(base_filename);
             let opts = ExportOptions {
                 format: req.format,
                 quality: req.quality,
@@ -490,11 +472,19 @@ where
                 watermark_text: req.watermark_text.clone(),
                 source_path_for_metadata: Some(disk_path.to_string()),
             };
-            export_image_f32(&processed_f32, &out_path, &opts)
+            let out_path = tphoto_engine::io::export_batch_image(&processed_f32, &out_path, &opts)
                 .map_err(|e| format!("{orig_name}: {e}"))?;
 
             let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
-            on_progress(done, total, &orig_name, &final_filename);
+            on_progress(
+                done,
+                total,
+                &orig_name,
+                out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default(),
+            );
 
             Ok(out_path.display().to_string())
         })
@@ -571,11 +561,8 @@ pub fn import_brand_logo_sync(data_dir: &Path, source_path: &str) -> Result<Bran
         chrono::Utc::now().timestamp_millis()
     );
     let dst = logos_dir_path(data_dir).join(format!("{id}.{ext}"));
-    if ext == "png" || ext == "webp" || ext == "jpg" || ext == "jpeg" {
-        fs::copy(src, &dst).map_err(|e| e.to_string())?;
-    } else {
-        decoded.to_rgba8().save(&dst).map_err(|e| e.to_string())?;
-    }
+    tphoto_engine::output::atomic_output(&dst, |tmp| fs::copy(src, tmp).map(|_| ()))
+        .map_err(|e| e.to_string())?;
 
     Ok(BrandLogoItem {
         id,
@@ -595,6 +582,9 @@ pub fn list_brand_logos_sync(data_dir: &Path) -> Vec<BrandLogoItem> {
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
     for p in paths {
+        if p.is_symlink() {
+            continue;
+        }
         if !p.is_file() {
             continue;
         }
@@ -651,12 +641,24 @@ pub async fn list_brand_logos(
         .map_err(|e| format!("List logos failed: {e}"))?
 }
 
+fn valid_logo_path(dir: &Path, target: &Path) -> bool {
+    target.parent() == Some(dir)
+        && !dir.is_symlink()
+        && !target.is_symlink()
+        && target
+            .file_name()
+            .is_some_and(|s| s.to_string_lossy().starts_with("logo-"))
+}
+
 /// Delete a saved Brand Logo from `<data_dir>/logos/`.
 #[tauri::command]
 pub fn delete_brand_logo(logo_path: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let dir = logos_dir_path(&state.data_dir);
     let target = Path::new(&logo_path);
-    if target.starts_with(&dir) && target.exists() {
+    if !valid_logo_path(&dir, target) {
+        return Err("Invalid library logo path".into());
+    }
+    if target.is_file() {
         fs::remove_file(target).map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -666,12 +668,12 @@ pub fn delete_brand_logo(logo_path: String, state: State<'_, Arc<AppState>>) -> 
 #[tauri::command]
 pub fn open_folder_in_finder(path: String) -> Result<(), String> {
     let target = Path::new(&path);
-    if !target.exists() {
+    if !target.is_dir() {
         return Err(format!("Đường dẫn không tồn tại: {path}"));
     }
     std::process::Command::new("open")
-        .arg(target)
-        .spawn()
+        .arg(target.canonicalize().map_err(|e| e.to_string())?)
+        .status()
         .map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -679,6 +681,14 @@ pub fn open_folder_in_finder(path: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logo_deletion_is_confined_to_direct_children() {
+        let dir = Path::new("logos");
+        assert!(valid_logo_path(dir, Path::new("logos/logo-1.png")));
+        assert!(!valid_logo_path(dir, Path::new("logos/../logo-1.png")));
+        assert!(!valid_logo_path(dir, Path::new("logos/sub/logo-1.png")));
+    }
 
     #[test]
     fn batch_rename_formats_tokens_find_replace_and_case() {

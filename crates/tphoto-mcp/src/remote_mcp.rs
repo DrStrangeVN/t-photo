@@ -127,16 +127,35 @@ pub fn is_tool_allowed_for_remote(tool_name: &str, perm: RemoteMcpPermission) ->
                 | "catalog_query"
                 | "catalog_semantic_search"
         ),
-        RemoteMcpPermission::SafeControl => !matches!(
-            tool_name,
-            "batch_process"
-                | "batch_folder_pipeline"
-                | "batch_smart_export"
-                | "import_xmp_preset"
-                | "catalog_import_lrcat"
-                | "catalog_import_photos"
-                | "studio_live_command"
-        ),
+        RemoteMcpPermission::SafeControl => {
+            is_tool_allowed_for_remote(tool_name, RemoteMcpPermission::ReadOnly)
+                || matches!(
+                    tool_name,
+                    "apply_preset"
+                        | "apply_plugin"
+                        | "develop_image"
+                        | "ai_auto_enhance"
+                        | "ai_edit_by_prompt"
+                        | "export_xmp_preset"
+                        | "export_cube_lut"
+                        | "color_match"
+                        | "catalog_update_metadata"
+                        | "ai_cull_folder"
+                        | "ai_create_mask"
+                        | "ai_remove_object"
+                        | "ai_match_look_nondestructive"
+                        | "train_personal_style"
+                        | "apply_personal_style"
+                        | "apply_lut"
+                        | "ai_auto_horizon_crop"
+                        | "import_brand_logo"
+                        | "apply_logo_overlay"
+                        | "add_markup_annotations"
+                        | "clear_markup_annotations"
+                        | "save_custom_preset"
+                        | "catalog_manage_collections"
+                )
+        }
     }
 }
 
@@ -197,19 +216,12 @@ pub fn verify_bearer(expected_token: &str, auth_header: &str) -> bool {
         return false;
     }
     let trimmed = auth_header.trim();
-    let Some(rest) = trimmed
-        .strip_prefix("Bearer ")
-        .or_else(|| trimmed.strip_prefix("bearer "))
-        .or_else(|| {
-            if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-                Some(&trimmed[7..])
-            } else {
-                None
-            }
-        })
-    else {
+    let Some((scheme, rest)) = trimmed.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
     let candidate = rest.trim();
     !candidate.is_empty() && constant_time_eq(candidate, expected_token)
 }
@@ -238,29 +250,52 @@ pub fn config_store_path(data_dir: &Path) -> PathBuf {
 }
 
 fn write_owner_only_file(path: &Path, content: &str) -> Result<(), String> {
+    tphoto_engine::output::validate_destination(path).map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed creating security dir: {e}"))?;
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| e.to_string())?;
         }
     }
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, content).map_err(|e| format!("Failed writing temp file: {e}"))?;
+    // tempfile creates the file as 0600 before writing the first byte.
+    tphoto_engine::output::atomic_output(path, |tmp| std::fs::write(tmp, content))
+        .map_err(|e| e.to_string())
+}
+
+pub(crate) fn read_private_file(path: &Path) -> Option<String> {
+    tphoto_engine::output::validate_destination(path).ok()?;
+    let meta = path.metadata().ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if meta.nlink() != 1 {
+            return None;
+        }
+        if meta.mode() & 0o777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).ok()?;
+        }
     }
-    std::fs::rename(&tmp, path).map_err(|e| format!("Failed replacing file: {e}"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    std::fs::read_to_string(path).ok()
+}
+
+pub fn load_bridge_token(data_dir: &Path) -> String {
+    let path = data_dir.join("bridge.token");
+    if let Some(token) = read_private_file(&path) {
+        if token.trim().len() >= 32 {
+            return token.trim().to_owned();
+        }
     }
-    Ok(())
+    let fresh = generate_token_hex();
+    if write_owner_only_file(&path, &format!("{fresh}\n")).is_err() {
+        return String::new();
+    }
+    fresh
 }
 
 fn is_valid_token_string(raw: &str) -> bool {
@@ -278,20 +313,22 @@ fn load_or_create_token(data_dir: &Path, honor_env: bool) -> String {
         }
     }
     let path = token_store_path(data_dir);
-    if let Ok(existing) = std::fs::read_to_string(&path) {
+    if let Some(existing) = read_private_file(&path) {
         let trimmed = existing.trim();
         if is_valid_token_string(trimmed) {
             return trimmed.to_ascii_lowercase();
         }
     }
     let fresh = generate_token_hex();
-    let _ = write_owner_only_file(&path, &format!("{fresh}\n"));
+    if write_owner_only_file(&path, &format!("{fresh}\n")).is_err() {
+        return String::new();
+    }
     fresh
 }
 
 fn load_config(data_dir: &Path) -> MuseRemoteMcpConfig {
     let path = config_store_path(data_dir);
-    if let Ok(raw) = std::fs::read_to_string(&path) {
+    if let Some(raw) = read_private_file(&path) {
         if let Ok(mut cfg) = serde_json::from_str::<MuseRemoteMcpConfig>(&raw) {
             if cfg.port < MIN_REMOTE_MCP_PORT {
                 cfg.port = DEFAULT_MUSE_MCP_PORT;
@@ -329,7 +366,7 @@ fn parse_host_bare(host: &str) -> Option<String> {
             || after
                 .strip_prefix(':')
                 .is_some_and(|p| p.parse::<u16>().is_ok());
-        if !port_ok || bracketed.is_empty() {
+        if !port_ok || bracketed.parse::<Ipv6Addr>().is_err() {
             return None;
         }
         return Some(bracketed.to_ascii_lowercase());
@@ -885,6 +922,21 @@ fn read_bounded_body<R: Read>(reader: R, max_bytes: usize) -> Result<String, (u1
     })
 }
 
+pub fn unambiguous_headers(headers: &[(String, String)]) -> bool {
+    let count = |name: &str| {
+        headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .count()
+    };
+    count("Host") == 1
+        && count("Authorization") <= 1
+        && count("Origin") <= 1
+        && !headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("origin") && v.trim().is_empty())
+}
+
 fn handle_http_request(mut req: tiny_http::Request, state: &MuseRemoteMcpState) {
     let raw_url = req.url().to_string();
     let path = raw_url.split('?').next().unwrap_or("");
@@ -902,6 +954,15 @@ fn handle_http_request(mut req: tiny_http::Request, state: &MuseRemoteMcpState) 
         })
         .collect();
 
+    if !unambiguous_headers(&headers) {
+        respond_json(
+            req,
+            403,
+            &json!({"error":"Missing or ambiguous security headers"}),
+            &[],
+        );
+        return;
+    }
     // 1. Strict Host allowlist on all requests
     let host_val = headers
         .iter()
@@ -934,7 +995,9 @@ fn handle_http_request(mut req: tiny_http::Request, state: &MuseRemoteMcpState) 
         return;
     }
 
-    let strict_muse = is_muse_route || is_remote_tailscale_request(&headers);
+    // A browser Origin must not inherit the trusted, origin-less local CLI route.
+    let strict_muse =
+        is_muse_route || !origin_val.is_empty() || is_remote_tailscale_request(&headers);
 
     // 3. Bearer auth required when strict Muse guard applies
     if strict_muse {
@@ -1126,6 +1189,31 @@ mod tests {
             status,
             headers,
             body: body_out,
+        }
+    }
+
+    #[test]
+    fn credentials_and_permissions_fail_closed() {
+        assert!(!verify_bearer("test", "𝄞𝄞𝄞"));
+        assert!(!is_allowed_host("[localhost]:54834"));
+        assert!(!is_tool_allowed_for_remote(
+            "unknown",
+            RemoteMcpPermission::SafeControl
+        ));
+        assert_eq!(
+            allowed_tool_names(RemoteMcpPermission::SafeControl).len(),
+            33
+        );
+        let dir = tempfile::tempdir().expect("dir");
+        let token = load_bridge_token(dir.path());
+        assert_eq!(token.len(), 64);
+        assert_eq!(token, load_bridge_token(dir.path()));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("security");
+            std::os::unix::fs::symlink(dir.path(), &link).expect("symlink");
+            assert!(load_or_create_token(dir.path(), false).is_empty());
+            assert!(!dir.path().join(REMOTE_MCP_TOKEN_FILE).exists());
         }
     }
 

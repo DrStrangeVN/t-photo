@@ -237,6 +237,7 @@ export const LeftPresetDock: React.FC<Props> = ({
     if (viewMode !== "cards" || tab !== "presets" || !previewImageUrl) return;
     let cancelled = false;
 
+    const sourceChanged = thumbSourceUrlRef.current !== previewImageUrl;
     const renderVisibleCards = (img: HTMLImageElement) => {
       if (cancelled) return;
       const visiblePresets: PhotoPreset[] = [];
@@ -246,7 +247,7 @@ export const LeftPresetDock: React.FC<Props> = ({
           if (visiblePresets.length < 48) visiblePresets.push(it);
         }
       }
-      const pending = visiblePresets.filter((p) => !cardThumbs[p.id]);
+      const pending = visiblePresets.filter((p) => sourceChanged || !cardThumbs[p.id]);
       if (pending.length === 0) return;
 
       const offCanvas = document.createElement("canvas");
@@ -257,6 +258,7 @@ export const LeftPresetDock: React.FC<Props> = ({
         engine = new WebGLPhotoEngine(offCanvas);
         engine.setImage(img);
       } catch {
+        engine?.dispose();
         return;
       }
 
@@ -291,7 +293,8 @@ export const LeftPresetDock: React.FC<Props> = ({
       window.requestAnimationFrame(step);
     };
 
-    if (thumbSourceUrlRef.current !== previewImageUrl) {
+    if (sourceChanged || !thumbImgRef.current) {
+      thumbImgRef.current = null;
       thumbSourceUrlRef.current = previewImageUrl;
       setCardThumbs({});
       const img = new Image();
@@ -306,11 +309,13 @@ export const LeftPresetDock: React.FC<Props> = ({
         ctx?.drawImage(img, 0, 0, tmp.width, tmp.height);
         const small = new Image();
         small.onload = () => {
+          if (cancelled) return;
           thumbImgRef.current = small;
           renderVisibleCards(small);
         };
         small.src = tmp.toDataURL("image/jpeg", 0.85);
       };
+      img.crossOrigin = "anonymous";
       img.src = previewImageUrl;
     } else if (thumbImgRef.current) {
       renderVisibleCards(thumbImgRef.current);

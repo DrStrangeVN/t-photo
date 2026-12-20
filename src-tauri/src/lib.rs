@@ -5,6 +5,7 @@ mod batch_pipeline;
 mod bridge;
 mod catalog_db;
 mod commands;
+mod documents;
 
 use catalog_db::CatalogDb;
 use image::RgbImage;
@@ -67,6 +68,9 @@ impl LruPreviewCache {
         let bytes = img.as_raw().len();
         if let Some((_, old_bytes, _)) = self.entries.remove(&key) {
             self.current_bytes = self.current_bytes.saturating_sub(old_bytes);
+        }
+        if bytes > self.max_bytes {
+            return;
         }
         while !self.entries.is_empty()
             && (self.entries.len() >= self.capacity || self.current_bytes + bytes > self.max_bytes)
@@ -222,7 +226,10 @@ pub fn run() {
         muse_remote_mcp_server: Mutex::new(None),
     });
 
+    let pending = documents::PendingDocuments::default();
+    pending.enqueue(documents::cli_paths(std::env::args_os().skip(1)));
     let app_result = tauri::Builder::default()
+        .manage(pending)
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .manage(state.clone())
@@ -371,6 +378,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            documents::take_open_documents,
             commands::list_catalog_photos,
             commands::set_active_photo,
             commands::import_photos,
@@ -458,10 +466,16 @@ pub fn run() {
             commands::trigger_quick_action_from_popover,
             commands::quit_app,
         ])
-        .run(tauri::generate_context!());
+        .build(tauri::generate_context!());
 
-    if let Err(err) = app_result {
-        eprintln!("Error while running T-Photo: {err}");
+    match app_result {
+        Ok(app) => app.run(|handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = event {
+                documents::opened(handle, urls);
+            }
+        }),
+        Err(err) => eprintln!("Error while running T-Photo: {err}"),
     }
 }
 
@@ -489,6 +503,8 @@ mod cache_tests {
         assert!(cache.current_bytes() <= 4 * 1024 * 1024);
         assert_eq!(Arc::strong_count(&b), 1);
 
+        cache.insert("oversized".into(), RgbImage::new(2048, 1024));
+        assert!(cache.get("oversized").is_none());
         cache.remove_matching("a");
         assert_eq!(cache.len(), 1);
     }

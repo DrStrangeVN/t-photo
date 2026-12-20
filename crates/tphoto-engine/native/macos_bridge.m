@@ -12,6 +12,11 @@
 #include <string.h>
 #include <math.h>
 
+// RGBAf is the widest layout used by the bridge. Bound all narrower layouts too.
+static BOOL tphoto_valid_extent(size_t w, size_t h) {
+    return w && h && w <= PTRDIFF_MAX / (4 * sizeof(float)) / h;
+}
+
 static CIContext *tphoto_shared_ci_context(void) {
     static CIContext *ctx = nil;
     static dispatch_once_t onceToken;
@@ -38,7 +43,7 @@ static BOOL tphoto_is_raw_extension(NSString *ext) {
     return [rawExts containsObject:[ext lowercaseString]];
 }
 
-static CGColorSpaceRef tphoto_create_colorspace(int32_t cs_id, BOOL linear) {
+static CGColorSpaceRef CF_RETURNS_RETAINED tphoto_create_colorspace(int32_t cs_id, BOOL linear) {
     if (linear) {
         switch (cs_id) {
             case 1: return CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
@@ -76,12 +81,12 @@ int32_t tphoto_probe_dimensions(const char *path, uint32_t *out_w, uint32_t *out
         NSNumber *wNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
         NSNumber *hNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
         NSNumber *oriNum = (__bridge NSNumber *)CFDictionaryGetValue(props, kCGImagePropertyOrientation);
-        uint32_t w = wNum ? [wNum unsignedIntValue] : 0;
-        uint32_t h = hNum ? [hNum unsignedIntValue] : 0;
+        uint64_t w = wNum.unsignedLongLongValue;
+        uint64_t h = hNum.unsignedLongLongValue;
         int ori = oriNum ? [oriNum intValue] : 1;
         CFRelease(props);
 
-        if (w == 0 || h == 0) return -4;
+        if (w > UINT32_MAX || h > UINT32_MAX || !tphoto_valid_extent(w,h)) return -4;
         if (ori >= 5 && ori <= 8) {
             uint32_t tmp = w;
             w = h;
@@ -170,9 +175,12 @@ int32_t tphoto_decode_image_f32(
             }
         }
 
+        if (!isfinite(extent.size.width) || !isfinite(extent.size.height) ||
+            extent.size.width < 0.5 || extent.size.height < 0.5 ||
+            extent.size.width > UINT32_MAX || extent.size.height > UINT32_MAX) return -4;
         uint32_t w = (uint32_t)llround(extent.size.width);
         uint32_t h = (uint32_t)llround(extent.size.height);
-        if (w == 0 || h == 0) return -4;
+        if (!tphoto_valid_extent(w,h)) return -4;
 
         size_t rgbaCount = (size_t)w * (size_t)h * 4;
         float *rgba = (float *)malloc(rgbaCount * sizeof(float));
@@ -180,6 +188,7 @@ int32_t tphoto_decode_image_f32(
 
         CGColorSpaceRef cs = tphoto_create_colorspace(0, linear_space != 0);
         CIContext *ctx = tphoto_shared_ci_context();
+        if (!ctx || !cs) { if (cs) CGColorSpaceRelease(cs); free(rgba); return -5; }
         [ctx render:ciImage
            toBitmap:rgba
            rowBytes:(size_t)w * 4 * sizeof(float)
@@ -225,7 +234,7 @@ int32_t tphoto_decode_image_f32(
     }
 }
 
-static CGImageRef tphoto_overlay_watermark(CGImageRef baseImg, NSString *text) {
+static CGImageRef CF_RETURNS_RETAINED tphoto_overlay_watermark(CGImageRef baseImg, NSString *text) {
     if (!baseImg || text.length == 0) {
         return baseImg ? CGImageRetain(baseImg) : NULL;
     }
@@ -234,6 +243,7 @@ static CGImageRef tphoto_overlay_watermark(CGImageRef baseImg, NSString *text) {
     CGColorSpaceRef cs = CGImageGetColorSpace(baseImg);
     if (!cs) cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     else CGColorSpaceRetain(cs);
+    if (!cs) return CGImageRetain(baseImg);
 
     size_t bpc = CGImageGetBitsPerComponent(baseImg);
     CGBitmapInfo bmpInfo = (bpc == 16)
@@ -251,12 +261,26 @@ static CGImageRef tphoto_overlay_watermark(CGImageRef baseImg, NSString *text) {
     CGColorRef shadowColor = CGColorCreateGenericRGB(0.0, 0.0, 0.0, 0.55);
     CGColorRef textColor = CGColorCreateGenericRGB(1.0, 1.0, 1.0, 0.72);
 
+    if (!font || !shadowColor || !textColor) {
+        if (font) CFRelease(font);
+        if (shadowColor) CGColorRelease(shadowColor);
+        if (textColor) CGColorRelease(textColor);
+        CGContextRelease(ctx);
+        return CGImageRetain(baseImg);
+    }
     NSDictionary *attrs = @{
         (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
         (__bridge NSString *)kCTForegroundColorAttributeName: (__bridge id)textColor,
     };
     NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:text attributes:attrs];
     CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
+    if (!line) {
+        CFRelease(font);
+        CGColorRelease(shadowColor);
+        CGColorRelease(textColor);
+        CGContextRelease(ctx);
+        return CGImageRetain(baseImg);
+    }
     CGRect bounds = CTLineGetBoundsWithOptions(line, 0);
 
     CGFloat padX = fmax(18.0, (CGFloat)w * 0.025);
@@ -295,7 +319,7 @@ int32_t tphoto_export_image_ex(
     int32_t strip_metadata,
     const char *watermark_text
 ) {
-    if (!rgb_f32 || width == 0 || height == 0 || !out_path) return -1;
+    if (!rgb_f32 || !tphoto_valid_extent(width, height) || !out_path) return -1;
 
     @autoreleasepool {
         NSString *nsOutPath = [NSString stringWithUTF8String:out_path];
@@ -339,43 +363,14 @@ int32_t tphoto_export_image_ex(
         metaProps[(__bridge NSString *)kCGImagePropertyOrientation] = @1;
         metaProps[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(fminf(fmaxf(quality, 0.05f), 1.0f));
 
-        // Special path: ISO HDR Gain Map JPEG (macOS 14+ CoreImage HDR JPEG)
-        if (format == 7) {
-            size_t pixels = (size_t)width * (size_t)height;
-            float *rgba = (float *)malloc(pixels * 4 * sizeof(float));
-            if (!rgba) return -5;
-            for (size_t i = 0; i < pixels; i++) {
-                // Lift bright highlights slightly into HDR headroom (>1.0) so EDR displays render luminous speculars
-                float r = fmaxf(rgb_f32[i * 3 + 0], 0.0f);
-                float g = fmaxf(rgb_f32[i * 3 + 1], 0.0f);
-                float b = fmaxf(rgb_f32[i * 3 + 2], 0.0f);
-                rgba[i * 4 + 0] = r;
-                rgba[i * 4 + 1] = g;
-                rgba[i * 4 + 2] = b;
-                rgba[i * 4 + 3] = 1.0f;
-            }
-            NSData *data = [NSData dataWithBytesNoCopy:rgba length:pixels * 4 * sizeof(float) freeWhenDone:YES];
-            CGColorSpaceRef srcCS = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-            CIImage *ci = [CIImage imageWithBitmapData:data
-                                           bytesPerRow:(size_t)width * 4 * sizeof(float)
-                                                  size:CGSizeMake((CGFloat)width, (CGFloat)height)
-                                                format:kCIFormatRGBAf
-                                            colorSpace:srcCS];
-            CGColorSpaceRelease(srcCS);
-
-            CGColorSpaceRef dstCS = tphoto_create_colorspace(color_space == 0 ? 1 : color_space, NO);
-            CIContext *ctx = tphoto_shared_ci_context();
-            NSMutableDictionary *opts = [NSMutableDictionary dictionary];
-            opts[(__bridge NSString *)kCGImageDestinationLossyCompressionQuality] = @(fminf(fmaxf(quality, 0.1f), 1.0f));
-            NSError *err = nil;
-            BOOL ok = [ctx writeJPEGRepresentationOfImage:ci toURL:outURL colorSpace:dstCS options:opts error:&err];
-            CGColorSpaceRelease(dstCS);
-            return ok ? 0 : -6;
-        }
-
-        BOOL is16Bit = (format == 2 || format == 4);
+        BOOL is16Bit = (format == 2 || format == 4 || format == 7);
         CGColorSpaceRef srgbCS = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         CGColorSpaceRef dstCS = tphoto_create_colorspace(color_space, NO);
+        if (!srgbCS || !dstCS) {
+            if (srgbCS) CGColorSpaceRelease(srgbCS);
+            if (dstCS) CGColorSpaceRelease(dstCS);
+            return -5;
+        }
 
         size_t pixels = (size_t)width * (size_t)height;
         CGImageRef baseImg = NULL;
@@ -468,7 +463,43 @@ int32_t tphoto_export_image_ex(
             }
         }
 
-        CFStringRef uti = (__bridge CFStringRef)UTTypeJPEG.identifier;
+        // Develop produces display-referred pixels. Preserve the graded SDR base and
+        // derive a one-stop highlight expansion in Core Image's linear working space.
+        if (format == 7) {
+            if (@available(macOS 15.0, *)) {
+                CIImage *base = [CIImage imageWithCGImage:workImg];
+                CGImageRelease(workImg);
+                if (!base) return -6;
+                base = [base imageBySettingProperties:metaProps];
+                CIVector *curve = [CIVector vectorWithX:0 Y:1 Z:0 W:1];
+                CIImage *hdr = [base imageByApplyingFilter:@"CIColorPolynomial" withInputParameters:@{
+                    @"inputRedCoefficients":curve, @"inputGreenCoefficients":curve, @"inputBlueCoefficients":curve
+                }];
+                CIContext *ctx = tphoto_shared_ci_context();
+                if (!ctx || !base || !hdr) return -6;
+                CGColorSpaceRef outputCS = tphoto_create_colorspace(color_space, NO);
+                if (!outputCS) return -5;
+                NSDictionary *opts = @{
+                    kCIImageRepresentationHDRImage:hdr,
+                    (__bridge NSString *)kCGImageDestinationLossyCompressionQuality:@(fminf(fmaxf(quality, 0.1f), 1.0f))
+                };
+                BOOL ok = [ctx writeJPEGRepresentationOfImage:base toURL:outURL colorSpace:outputCS options:opts error:NULL];
+                CGColorSpaceRelease(outputCS);
+                if (!ok) return -6;
+                // Never report success if ImageIO silently dropped the gain map.
+                CGImageSourceRef check = CGImageSourceCreateWithURL((__bridge CFURLRef)outURL,NULL);
+                if (!check) return -7;
+                CFDictionaryRef gain = CGImageSourceCopyAuxiliaryDataInfoAtIndex(check,0,kCGImageAuxiliaryDataTypeISOGainMap);
+                CFRelease(check);
+                if (!gain) return -8;
+                CFRelease(gain);
+                return 0;
+            }
+            CGImageRelease(workImg);
+            return -9;
+        }
+
+        CFStringRef uti;
         switch (format) {
             case 0: uti = (__bridge CFStringRef)UTTypeJPEG.identifier; break;
             case 1:
@@ -481,10 +512,6 @@ int32_t tphoto_export_image_ex(
         }
 
         CGImageDestinationRef dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)outURL, uti, 1, NULL);
-        if (!dest && format == 6) {
-            // Fallback to HEIC if public.avif encoder is unavailable on older macOS
-            dest = CGImageDestinationCreateWithURL((__bridge CFURLRef)outURL, (__bridge CFStringRef)UTTypeHEIC.identifier, 1, NULL);
-        }
         if (!dest) {
             CGImageRelease(workImg);
             return -7;
@@ -502,7 +529,8 @@ int32_t tphoto_export_image_ex(
 // APPLE VISION ZERO-DOWNLOAD NATIVE AI FFI (Phase 2)
 // ============================================================================
 
-static CGImageRef tphoto_cgimage_from_rgb8(const uint8_t *rgb8, uint32_t w, uint32_t h) {
+static CGImageRef CF_RETURNS_RETAINED tphoto_cgimage_from_rgb8(const uint8_t *rgb8, uint32_t w, uint32_t h) {
+    if (!rgb8 || !tphoto_valid_extent(w,h)) return NULL;
     size_t pixels = (size_t)w * (size_t)h;
     uint8_t *rgba = (uint8_t *)malloc(pixels * 4);
     if (!rgba) return NULL;
@@ -513,6 +541,7 @@ static CGImageRef tphoto_cgimage_from_rgb8(const uint8_t *rgb8, uint32_t w, uint
         rgba[i * 4 + 3] = 255;
     }
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (!cs) { free(rgba); return NULL; }
     CGContextRef ctx = CGBitmapContextCreate(
         rgba, w, h, 8, (size_t)w * 4, cs,
         (CGBitmapInfo)(kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big)
@@ -525,7 +554,7 @@ static CGImageRef tphoto_cgimage_from_rgb8(const uint8_t *rgb8, uint32_t w, uint
 }
 
 static int32_t tphoto_pixelbuffer_to_u8_mask(CVPixelBufferRef pb, uint32_t target_w, uint32_t target_h, uint8_t **out_mask) {
-    if (!pb || !out_mask) return -1;
+    if (!pb || !out_mask || !tphoto_valid_extent(target_w,target_h)) return -1;
     CIImage *maskCI = [CIImage imageWithCVPixelBuffer:pb];
     if (!maskCI) return -2;
 
@@ -541,6 +570,7 @@ static int32_t tphoto_pixelbuffer_to_u8_mask(CVPixelBufferRef pb, uint32_t targe
 
     CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
     CIContext *ctx = tphoto_shared_ci_context();
+    if (!ctx || !cs || !maskCI) { if (cs) CGColorSpaceRelease(cs); free(rgba); return -5; }
     [ctx render:maskCI
        toBitmap:rgba
        rowBytes:(size_t)target_w * 4
@@ -813,8 +843,10 @@ int32_t tphoto_render_text_rgba(
         if (!font) return -3;
 
         CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) { CFRelease(font); return -3; }
         CGFloat fgComps[4] = { text_r, text_g, text_b, text_a };
         CGColorRef fgColor = CGColorCreate(cs, fgComps);
+        if (!fgColor) { CFRelease(font); CGColorSpaceRelease(cs); return -3; }
 
         NSDictionary *attrs = @{
             (__bridge NSString *)kCTFontAttributeName: (__bridge id)font,
@@ -823,6 +855,7 @@ int32_t tphoto_render_text_rgba(
         NSAttributedString *attrStr = [[NSAttributedString alloc] initWithString:nsText attributes:attrs];
         CTLineRef line = CTLineCreateWithAttributedString((__bridge CFAttributedStringRef)attrStr);
 
+        if (!line) { CGColorRelease(fgColor); CFRelease(font); CGColorSpaceRelease(cs); return -3; }
         CGFloat ascent = 0.0, descent = 0.0, leading = 0.0;
         double lineW = CTLineGetTypographicBounds(line, &ascent, &descent, &leading);
         CGFloat shadowMargin = ceil(fSize * 0.16) + 3.0;
@@ -871,21 +904,23 @@ int32_t tphoto_render_text_rgba(
 
             CGContextSaveGState(ctx);
             CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -2.0), fmax(3.0, fSize * 0.14), shColor);
-            CGContextSetFillColorWithColor(ctx, bgColor);
+            if (bgColor) CGContextSetFillColorWithColor(ctx, bgColor);
             CGFloat cr = fmin(fmax(0.0, (CGFloat)corner_radius), fmin(boxW, boxH) * 0.5);
             CGPathRef pill = CGPathCreateWithRoundedRect(pillRect, cr, cr, NULL);
-            CGContextAddPath(ctx, pill);
-            CGContextFillPath(ctx);
-            CGPathRelease(pill);
+            if (pill) {
+                CGContextAddPath(ctx, pill);
+                if (bgColor) CGContextFillPath(ctx);
+                CGPathRelease(pill);
+            }
             CGContextRestoreGState(ctx);
 
-            CGColorRelease(bgColor);
-            CGColorRelease(shColor);
+            if (bgColor) CGColorRelease(bgColor);
+            if (shColor) CGColorRelease(shColor);
         } else {
             CGFloat shComps[4] = { 0.0, 0.0, 0.0, 0.72 };
             CGColorRef shColor = CGColorCreate(cs, shComps);
             CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, -1.5), fmax(2.5, fSize * 0.12), shColor);
-            CGColorRelease(shColor);
+            if (shColor) CGColorRelease(shColor);
         }
 
         CGFloat textX = shadowMargin + px;

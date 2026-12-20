@@ -17,7 +17,7 @@ const FORMAT_ITEMS: Array<{ id: ExportFormat; label: string; hint: string }> = [
   { id: "jpeg", label: "JPEG", hint: "8-bit · Universal" },
   { id: "heic", label: "HEIC", hint: "Apple macOS/iOS" },
   { id: "avif", label: "AVIF", hint: "Next-gen Web" },
-  { id: "hdrjpeg", label: "HDR JPG", hint: "ISO Gain Map" },
+  { id: "hdrjpeg", label: "HDR JPG", hint: "ISO Gain Map · macOS 15+" },
   { id: "png", label: "PNG 8b", hint: "Lossless" },
   { id: "png16", label: "PNG 16b", hint: "16-bit Master" },
   { id: "tiff", label: "TIFF 8b", hint: "Print" },
@@ -51,9 +51,11 @@ export const ExportModal: React.FC<Props> = ({
   const [watermarkText, setWatermarkText] = useState("");
   const [suffix, setSuffix] = useState("_tphoto");
   const [exporting, setExporting] = useState(false);
+  const [failure, setFailure] = useState("");
 
   useEffect(() => {
     if (open) {
+      setFailure("");
       setUpscale2x(defaultUpscale2x);
     }
   }, [open, defaultUpscale2x]);
@@ -64,6 +66,7 @@ export const ExportModal: React.FC<Props> = ({
   const showsQuality = format === "jpeg" || format === "heic" || format === "avif" || format === "hdrjpeg";
 
   const run = async () => {
+    setFailure("");
     setExporting(true);
     try {
       const opts: ExportOptions = {
@@ -81,6 +84,8 @@ export const ExportModal: React.FC<Props> = ({
         await onExportSingle(opts);
       }
       onClose();
+    } catch (error) {
+      setFailure(String(error));
     } finally {
       setExporting(false);
     }
@@ -240,6 +245,12 @@ export const ExportModal: React.FC<Props> = ({
           )}
         </div>
 
+        {isBatch && (
+          <p className="text-[11px]" style={{ color: "var(--ink-2)" }}>
+            Khi trùng tên, T-Photo tự thêm _2, _3… để giữ lại các bản đã xuất.
+          </p>
+        )}
+        {failure && <p role="alert" className="text-xs break-words text-red-400">{failure}</p>}
         <div className="flex items-center justify-end gap-2 pt-2">
           <button
             type="button"
